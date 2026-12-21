@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setSupplementalPath } from '../core/env/host-env.js';
@@ -46,6 +47,7 @@ import { TaskPrefs } from '../core/app/prefs.js';
 import { OpenProjectManager, type WorkbenchEntry } from '../core/app/open-projects.js';
 import { localApfsProbe, RecordStore, VolumeNotSupportedError, WriterLockedError, type OpenOptions } from '../core/persistence/index.js';
 import { chatgptCompanion } from './chatgpt-companion.js';
+import { createMainWindowState, createWillQuitHandler, showOpenDialogSafely } from './lifecycle.js';
 
 /**
  * 持久化服务的打开选项（ADR 0005）：数据目录必须在本地 APFS；取不到数据目录租约时最多等 12 秒
@@ -54,14 +56,21 @@ import { chatgptCompanion } from './chatgpt-companion.js';
 const STORE_OPTS: OpenOptions = { volumeProbe: localApfsProbe, lockWaitMs: 12_000 };
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-let win: BrowserWindow | null = null;
+const windowState = createMainWindowState<BrowserWindow>();
+const openRequestContext = new AsyncLocalStorage<{ ownerWin: BrowserWindow; reqEpoch: number }>();
 /** 已打开项目表：键为项目 id（沿用 recent.ts 的 id），值为该项目的 TaskController 与 RecordStore。 */
 const openProjects = new OpenProjectManager<RecordStore>();
 let latestHealth: (HealthReport & { firstRun?: boolean }) | null = null;
 let healthUpdatedAt = new Date().toISOString();
 let onboardingInSession: boolean | null = null;
-/** 等待用户确认“创建版本记录”的非 Git 文件夹。确认前不会打开，也不会改动任何东西。 */
-let pendingInit: string | null = null;
+
+function showOpenDialogForMain(options: Electron.OpenDialogOptions, explicitParent?: BrowserWindow) {
+  return showOpenDialogSafely(
+    () => (explicitParent ? (windowState.isActiveWindow(explicitParent) ? explicitParent : null) : windowState.getActiveWindow()),
+    (parent, opts) => dialog.showOpenDialog(parent, opts),
+    options,
+  );
+}
 
 const dataDir = () => app.getPath('userData');
 const recent = () => new RecentProjects(dataDir(), {}, STORE_OPTS);
@@ -155,21 +164,40 @@ async function probeSubscriptionCli(
   return detect;
 }
 
-async function detectCodexAvailability(explicitCommand?: string): Promise<{ available: boolean; note?: string }> {
+async function detectCodexAvailability(
+  explicitCommand?: string,
+  opts: { strict?: boolean } = {},
+): Promise<{ available: boolean; note?: string }> {
   try {
     const command = explicitCommand ?? (await resolveTool('codex', {}))?.path ?? 'codex';
     return await new CodexThinker({ command }).detect();
   } catch (e) {
+    if (opts.strict) throw e;
     return { available: false, note: e instanceof Error ? e.message : String(e) };
   }
 }
 
-async function getVerifiedExecutorsForMain(explicitCodexCmd?: string, onlyIfEnabled = false) {
+async function getVerifiedExecutorsForMain(
+  explicitCodexCmd?: string,
+  onlyIfEnabled = false,
+  opts: { strictProbes?: boolean } = {},
+) {
+  let probeError: unknown = null;
   const [codex, profiles, subscriptions] = await Promise.all([
-    detectCodexAvailability(explicitCodexCmd),
+    detectCodexAvailability(explicitCodexCmd, { strict: opts.strictProbes === true }),
     providerProfileStore().listProfiles(),
-    subscriptionCliStore().listViews((cliId) => probeSubscriptionCli(cliId, { onlyIfEnabled })),
+    subscriptionCliStore().listViews(async (cliId) => {
+      try {
+        return await probeSubscriptionCli(cliId, { onlyIfEnabled });
+      } catch (err) {
+        if (opts.strictProbes && probeError === null) probeError = err;
+        throw err;
+      }
+    }),
   ]);
+  if (opts.strictProbes && probeError !== null) {
+    throw probeError;
+  }
   return {
     codex,
     profiles,
@@ -234,7 +262,7 @@ openProjects.setHealthProbe(async (): Promise<WorkbenchEntry[]> => {
 });
 
 function createWindow() {
-  win = new BrowserWindow({
+  const created = new BrowserWindow({
     width: 1280,
     height: 860,
     minWidth: 960,
@@ -247,14 +275,18 @@ function createWindow() {
       webviewTag: false,
     },
   });
-  win.webContents.setWindowOpenHandler(({ url }) => {
+  windowState.setWindow(created);
+  created.on('closed', () => {
+    windowState.onWindowClosed(created);
+  });
+  created.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://')) void shell.openExternal(url);
     return { action: 'deny' };
   });
-  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  created.webContents.on('will-navigate', (e) => e.preventDefault());
   const devUrl = process.env.STUDIO_DEV_URL;
-  if (devUrl && !app.isPackaged) void win.loadURL(devUrl);
-  else void win.loadFile(path.join(here, '../../dist-renderer/index.html'));
+  if (devUrl && !app.isPackaged) void created.loadURL(devUrl);
+  else void created.loadFile(path.join(here, '../../dist-renderer/index.html'));
 }
 
 function requireProject(): string {
@@ -276,7 +308,8 @@ async function createController(dir: string): Promise<TaskController> {
   return new TaskController({
     repo: dir,
     makeExecutor: () => new CodexExecutor({ command: codexPath }),
-    getVerifiedExecutors: async () => (await getVerifiedExecutorsForMain(codexPath, true)).verified,
+    getVerifiedExecutors: async () =>
+      (await getVerifiedExecutorsForMain(codexPath, true, { strictProbes: true })).verified,
     ...(standalone.runner ? { fallbackSandboxRunner: standalone.runner } : {}),
     resolveExecutor: async (executorId?: string) => {
       const target = executorId ?? (await aiSettingsStore().getDefaultExecutor());
@@ -381,11 +414,11 @@ async function createController(dir: string): Promise<TaskController> {
           })
         : new CodexThinker({ command: codexPath }),
     pickDirectory: async () => {
-      const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'], title: '选择允许 AI 修改的另一个文件夹' });
+      const r = await showOpenDialogForMain({ properties: ['openDirectory'], title: '选择允许 AI 修改的另一个文件夹' });
       return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
     },
     pickReportFile: async () => {
-      const r = await dialog.showOpenDialog(win!, {
+      const r = await showOpenDialogForMain({
         properties: ['openFile'],
         title: '选择外部工具生成的任务报告',
         filters: [{ name: '任务报告（.md / .txt）', extensions: ['md', 'txt'] }],
@@ -407,7 +440,8 @@ async function createController(dir: string): Promise<TaskController> {
     },
     onSaveProgress: (ev) => {
       const entry = openProjects.findByPath(dir);
-      if (win && !win.isDestroyed()) {
+      const win = windowState.getActiveWindow();
+      if (win) {
         win.webContents.send('acceptance:saveProgress', {
           ...ev,
           ...(entry ? { projectId: entry.id } : {}),
@@ -477,21 +511,32 @@ async function registerOpenedRepo(dir: string): Promise<OpenResult> {
   return { kind: 'opened', status: await projectStatus(rec.id) };
 }
 
-/** 校验 → 判断是否 Git 项目 → 打开或进入“等待确认创建版本记录”。所有入口（对话框、最近项目）都经过这里。 */
-async function openValidated(input: string): Promise<OpenResult> {
-  pendingInit = null;
+async function validateAndOpenProject(input: string, ownerWin: BrowserWindow, reqEpoch: number): Promise<OpenResult> {
+  if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
   const v = await validateProjectPath(input);
+  if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
   if (!v.ok) return { kind: 'rejected', reason: v.reason };
   if (!(await resolveTool('git', {}))) return { kind: 'rejected', reason: '没有找到 Git，请先在“你的电脑准备好了吗”里按提示安装 Git。' };
+  if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
   const root = await G.repoRoot(v.path);
+  if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
   if (root && root !== v.path) {
     return { kind: 'rejected', reason: `这个文件夹在另一个版本记录（${path.basename(root)}）的内部。请选择项目的最外层文件夹。` };
   }
   if (!root) {
-    pendingInit = v.path;
+    if (!windowState.commitPendingInit(reqEpoch, ownerWin, v.path)) {
+      return { kind: 'cancelled' };
+    }
     return { kind: 'needs_init', name: path.basename(v.path), path: v.path };
   }
   return registerOpenedRepo(v.path);
+}
+
+/** 校验 → 判断是否 Git 项目 → 打开或进入“等待确认创建版本记录”。所有入口（对话框、最近项目）都经过这里。 */
+async function openValidated(input: string): Promise<OpenResult> {
+  const ctx = openRequestContext.getStore();
+  if (!ctx) return { kind: 'cancelled' };
+  return validateAndOpenProject(input, ctx.ownerWin, ctx.reqEpoch);
 }
 
 async function health(): Promise<HealthReport & { firstRun?: boolean }> {
@@ -605,16 +650,28 @@ ipcMain.handle('acceptance:reworkConflict', (_e, projectId: unknown, id: unknown
 ipcMain.handle('project:reveal', () => {
   shell.showItemInFolder(requireProject());
 });
-ipcMain.handle('project:choose', async (): Promise<OpenResult> => {
-  const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'], title: '选择你的项目文件夹' });
-  if (r.canceled || !r.filePaths[0]) return { kind: 'cancelled' };
-  return openValidated(r.filePaths[0]);
+ipcMain.handle('project:choose', async (_e): Promise<OpenResult> => {
+  const ownerWin = BrowserWindow.fromWebContents(_e.sender);
+  if (!ownerWin) return { kind: 'cancelled' };
+  const reqEpoch = windowState.beginPendingInitRequest(ownerWin);
+  if (reqEpoch === null) return { kind: 'cancelled' };
+  return openRequestContext.run({ ownerWin, reqEpoch }, async () => {
+    const r = await showOpenDialogForMain({ properties: ['openDirectory'], title: '选择你的项目文件夹' }, ownerWin);
+    if (r.canceled || !r.filePaths[0]) return { kind: 'cancelled' };
+    return openValidated(r.filePaths[0]);
+  });
 });
 ipcMain.handle('project:recent', () => recent().list());
 ipcMain.handle('project:openRecent', async (_e, id: unknown): Promise<OpenResult> => {
-  const r = await recent().resolve(id);
-  if (!r.ok) return { kind: 'rejected', reason: r.reason };
-  return openValidated(r.path);
+  const ownerWin = BrowserWindow.fromWebContents(_e.sender);
+  if (!ownerWin) return { kind: 'cancelled' };
+  const reqEpoch = windowState.beginPendingInitRequest(ownerWin);
+  if (reqEpoch === null) return { kind: 'cancelled' };
+  return openRequestContext.run({ ownerWin, reqEpoch }, async () => {
+    const r = await recent().resolve(id);
+    if (!r.ok) return { kind: 'rejected', reason: r.reason };
+    return openValidated(r.path);
+  });
 });
 ipcMain.handle('project:status', (_e, projectId: unknown) => projectStatus(projectId));
 ipcMain.handle('project:saveHistory', (_e, projectId: unknown) => controllerFor(projectId).getSaveHistory());
@@ -626,8 +683,9 @@ ipcMain.handle('project:saveRoles', (_e, projectId: unknown, mode: unknown, chie
 ipcMain.handle('project:saveExecutor', (_e, projectId: unknown, mode: unknown, id: unknown) => controllerFor(projectId).saveProjectExecutor(mode, id));
 ipcMain.handle('tasks:setExecutor', (_e, projectId: unknown, id: unknown, executorId: unknown) => controllerFor(projectId).setTaskExecutor(id, executorId));
 ipcMain.handle('project:init', async (_e, consent: unknown): Promise<OpenResult> => {
-  const target = pendingInit;
-  pendingInit = null;
+  const callerWin = BrowserWindow.fromWebContents(_e.sender);
+  if (!callerWin) throw new Error('无法确认发起确认请求的窗口。');
+  const target = windowState.consumePendingInit(callerWin);
   if (!target) throw new Error('没有等待确认的文件夹。');
   if (consent !== true) return { kind: 'declined' };
   await G.initRepo(target);
@@ -748,9 +806,10 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.focus();
+    const activeWin = windowState.getActiveWindow();
+    if (activeWin) {
+      if (activeWin.isMinimized()) activeWin.restore();
+      activeWin.focus();
     }
   });
   app.whenReady().then(() => {
@@ -758,8 +817,13 @@ if (!gotSingleInstanceLock) {
     app.on('activate', () => BrowserWindow.getAllWindows().length === 0 && createWindow());
   });
 }
-// 退出时释放数据目录租约（异常退出时租约会在一段时间后过期）
-app.on('will-quit', () => {
-  void RecordStore.closeAll();
+// 退出时通过防重入异步清理等待释放数据目录租约（附带超时兜底，防止永久挂起）
+const willQuit = createWillQuitHandler({
+  closeAll: () => RecordStore.closeAll(),
+  quit: () => app.quit(),
+  timeoutMs: 5_000,
+});
+app.on('will-quit', (event) => {
+  willQuit.handleWillQuit(event);
 });
 app.on('window-all-closed', () => process.platform !== 'darwin' && app.quit());

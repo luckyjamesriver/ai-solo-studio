@@ -138,6 +138,8 @@ interface ReplayState {
 
 export class RecordStore {
   private static readonly opened = new Map<string, Promise<RecordStore>>();
+  private static readonly instances = new Map<string, RecordStore>();
+  private static readonly closing = new Set<Promise<void>>();
 
   /** 打开（取得租约并对账）。同一进程里同一目录只会有一个 RecordStore：同一进程就是同一个写入者。 */
   static async open(root: string, opts: OpenOptions = {}): Promise<RecordStore> {
@@ -152,10 +154,24 @@ export class RecordStore {
     return p;
   }
 
-  /** 关闭本进程打开的所有记录库（释放数据目录租约）。应用退出时调用。 */
+  /** 关闭本进程打开及正在关闭中的所有记录库（同步拒绝新写入并并发等待写队列排空与租约释放）。应用退出时调用。 */
   static async closeAll(): Promise<void> {
-    const all = [...RecordStore.opened.values()];
-    for (const p of all) await p.then((s) => s.close()).catch(() => undefined);
+    while (
+      RecordStore.instances.size > 0 ||
+      RecordStore.opened.size > 0 ||
+      RecordStore.closing.size > 0
+    ) {
+      // 同步触发所有已打开实例进入关闭态，避免逐库串行等待期间其他记录库继续接受新写入
+      const live = [...RecordStore.instances.values()];
+      const syncCloses = live.map((s) => s.close().catch(() => undefined));
+      // 并发等待仍在打开途中的记录库初始化完成后立即关闭
+      const pendingOpens = [...RecordStore.opened.values()].map((p) =>
+        p.then((s) => s.close()).catch(() => undefined),
+      );
+      // 等待全部在途关闭（写队列排空 + 租约释放）彻底完成
+      const inFlightCloses = [...RecordStore.closing].map((c) => c.catch(() => undefined));
+      await Promise.all([...syncCloses, ...pendingOpens, ...inFlightCloses]);
+    }
   }
 
   private static async create(root: string, opts: OpenOptions): Promise<RecordStore> {
@@ -182,12 +198,14 @@ export class RecordStore {
       await store.close();
       throw e;
     }
+    RecordStore.instances.set(root, store);
     return store;
   }
 
   private release: (() => Promise<void>) | undefined;
   private compromised: Error | undefined;
   private closed = false;
+  private closePromise: Promise<void> | undefined;
   private seq = 0;
   private queue: Promise<unknown> = Promise.resolve();
   /** 最近一次（打开时）对账的结果 */
@@ -206,21 +224,31 @@ export class RecordStore {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
+    RecordStore.instances.delete(this.root);
     RecordStore.opened.delete(this.root);
-    await this.release?.().catch(() => undefined);
+    const p = (async () => {
+      await this.queue.catch(() => undefined);
+      await this.release?.().catch(() => undefined);
+    })();
+    this.closePromise = p;
+    RecordStore.closing.add(p);
+    void p.finally(() => {
+      RecordStore.closing.delete(p);
+    });
+    return p;
   }
 
   /** 串行执行：同一个数据目录的所有写入排队（进程内互斥） */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new WriterLockedError(this.root, '数据目录已关闭'));
     const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
     return run;
   }
 
   private assertWritable(): void {
-    if (this.closed) throw new WriterLockedError(this.root, '数据目录已关闭');
     if (this.compromised) throw new WriterLockedError(this.root, `租约已丢失（${this.compromised.message}）`);
   }
 
