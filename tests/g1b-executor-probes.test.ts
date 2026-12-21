@@ -1,0 +1,1043 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildCard } from '../src/core/acceptance/card.js';
+import { SubscriptionCliStore } from '../src/core/app/subscription-clis.js';
+import { resolveCapabilities, type Capabilities } from '../src/core/capabilities/model.js';
+import {
+  AcpExecutor,
+  buildPermissionReply,
+  dispatchAcpPermissionRequest,
+  evaluateAcpPermission,
+} from '../src/core/executor/adapters/acp.js';
+import { ApiAgentExecutor } from '../src/core/executor/adapters/api-agent.js';
+import { FakeExecutor } from '../src/core/executor/adapters/fake.js';
+import { sensitiveFallbackList } from '../src/core/executor/modes.js';
+import {
+  containsDotGit,
+  isInsideRoot,
+  isSensitiveReadPath,
+  resolveFromBase,
+  resolveFromBaseSync,
+  resolveRealOrNearestParent,
+  resolveRealOrNearestSync,
+} from '../src/core/executor/path-guard.js';
+import type { DeniedOperation, Executor, ExecutorEvent, StartOptions } from '../src/core/executor/types.js';
+import { RecordStore } from '../src/core/persistence/index.js';
+import { WorktreeSecurityError, writeWorktreeTextFile } from '../src/core/persistence/worktree-fs.js';
+import { TaskRunner } from '../src/core/task/runner.js';
+
+const cleanDirs: string[] = [];
+const cleanServers: http.Server[] = [];
+
+const gitEnv = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@local',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_COMMITTER_EMAIL: 'test@local',
+};
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  cleanDirs.push(dir);
+  return fs.realpath(dir);
+}
+
+async function makeGitRepo(files: Record<string, string>): Promise<string> {
+  const dir = await makeTempDir('studio-g1b-repo-');
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    await fs.writeFile(abs, content, 'utf8');
+  }
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir, env: gitEnv });
+  return fs.realpath(dir);
+}
+
+async function collectEvents(events: AsyncIterable<ExecutorEvent>): Promise<ExecutorEvent[]> {
+  const out: ExecutorEvent[] = [];
+  for await (const ev of events) out.push(ev);
+  return out;
+}
+
+async function startScriptedModelServer(
+  responder: (step: number, body: Record<string, unknown>) => Promise<{ status: number; body: unknown }> | { status: number; body: unknown },
+): Promise<string> {
+  let step = 0;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c as Buffer));
+    req.on('end', async () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+      const out = await responder(step++, body);
+      res.writeHead(out.status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(out.body));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  cleanServers.push(server);
+  const addr = server.address() as { port: number };
+  return `http://127.0.0.1:${addr.port}`;
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await RecordStore.closeAll().catch(() => undefined);
+  while (cleanServers.length > 0) {
+    await new Promise<void>((r) => cleanServers.pop()!.close(() => r()));
+  }
+  while (cleanDirs.length > 0) {
+    await fs.rm(cleanDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+describe('G1B 根因 1 · 零提前折叠的逐级物理路径解析与 POSIX 反斜杠语义', () => {
+  it('resolveFromBaseSync / resolveFromBase 逐级展开相对路径符号链接+..，且 POSIX 不将反斜杠视作分隔符', async () => {
+    if (process.platform === 'darwin') {
+      expect(resolveRealOrNearestSync('/tmp/..')).toBe('/private');
+      expect(await resolveRealOrNearestParent('/tmp/..')).toBe('/private');
+      expect(resolveFromBaseSync('/private', '/tmp/..')).toBe('/private');
+      expect(await resolveFromBase('/private', '/tmp/..')).toBe('/private');
+    }
+
+    const wt = await makeTempDir('studio-g1b-pg-wt-');
+    const outside = await makeTempDir('studio-g1b-pg-out-');
+    const outSub = path.join(outside, 'sub');
+    await fs.mkdir(outSub, { recursive: true });
+    await fs.symlink(outSub, path.join(wt, 'dirlink'));
+
+    // 相对路径 dirlink/../escape.txt 必须先展开 dirlink -> outside/sub，再 .. -> outside/escape.txt
+    const relSync = resolveFromBaseSync(wt, 'dirlink/../escape.txt');
+    const relAsync = await resolveFromBase(wt, 'dirlink/../escape.txt');
+    expect(relSync).toBe(path.join(outside, 'escape.txt'));
+    expect(relAsync).toBe(path.join(outside, 'escape.txt'));
+    expect(isInsideRoot(relSync, wt)).toBe(false);
+
+    // 嵌套目录符号链接 + 相对悬空链接
+    const deepOut = path.join(outside, 'deep', 'dir');
+    await fs.mkdir(deepOut, { recursive: true });
+    await fs.mkdir(path.join(wt, 'dirA'), { recursive: true });
+    await fs.symlink(deepOut, path.join(wt, 'dirA', 'link2'));
+    await fs.symlink('dirA/link2/../nested-escape.txt', path.join(wt, 'link1'));
+    expect(resolveFromBaseSync(wt, 'link1')).toBe(path.join(outside, 'deep', 'nested-escape.txt'));
+    expect(await resolveFromBase(wt, 'link1')).toBe(path.join(outside, 'deep', 'nested-escape.txt'));
+
+    // 悬空符号链接与循环符号链接
+    const dangling = path.join(wt, 'dangling-link');
+    await fs.symlink(path.join(outside, 'missing', 'new.txt'), dangling);
+    expect(resolveRealOrNearestSync(dangling)).toBe(path.join(outside, 'missing', 'new.txt'));
+    expect(await resolveRealOrNearestParent(dangling)).toBe(path.join(outside, 'missing', 'new.txt'));
+
+    const loopA = path.join(wt, 'loop-a');
+    const loopB = path.join(wt, 'loop-b');
+    await fs.symlink(loopB, loopA);
+    await fs.symlink(loopA, loopB);
+    expect(() => resolveFromBaseSync(wt, 'loop-a')).toThrow(/ELOOP|符号链接层数过多/);
+    await expect(resolveFromBase(wt, 'loop-a')).rejects.toThrow(/ELOOP|符号链接层数过多/);
+
+    // 普通文件 + .. 按 POSIX 语义报 ENOTDIR（不词法折叠）
+    await fs.writeFile(path.join(wt, 'plain.txt'), 'hello', 'utf8');
+    expect(() => resolveFromBaseSync(wt, 'plain.txt/../other.txt')).toThrow(/不是目录|ENOTDIR/);
+    await expect(resolveFromBase(wt, 'plain.txt/../other.txt')).rejects.toThrow(/不是目录|ENOTDIR/);
+
+    // 相对 baseRealDir 必须拒绝
+    expect(() => resolveFromBaseSync('relative/base', 'a.txt')).toThrow(/绝对路径/);
+    await expect(resolveFromBase('relative/base', 'a.txt')).rejects.toThrow(/绝对路径/);
+
+    // POSIX 下反斜杠不是目录分隔符：src\main\index.ts 不能误解析为已存在的 src/main/index.ts
+    if (process.platform !== 'win32') {
+      await fs.mkdir(path.join(wt, 'src', 'main'), { recursive: true });
+      await fs.writeFile(path.join(wt, 'src', 'main', 'index.ts'), 'export const ok = 1;\n', 'utf8');
+      const bsSync = resolveFromBaseSync(wt, 'src\\main\\index.ts');
+      const bsAsync = await resolveFromBase(wt, 'src\\main\\index.ts');
+      expect(bsSync).toBe(path.join(wt, 'src\\main\\index.ts'));
+      expect(bsAsync).toBe(path.join(wt, 'src\\main\\index.ts'));
+      expect(bsSync).not.toBe(path.join(wt, 'src', 'main', 'index.ts'));
+      await expect(fs.lstat(bsSync)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+
+    // containsDotGit 全平台保守拦截（含 \ 与大小写变体），不误伤 .gitignore / .github
+    expect(containsDotGit('/work/.GIT/config')).toBe(true);
+    expect(containsDotGit('/work/.Git/HEAD')).toBe(true);
+    expect(containsDotGit('.GIT\\config')).toBe(true);
+    expect(containsDotGit('C:\\repo\\.GIT\\config')).toBe(true);
+    expect(containsDotGit('/work/.gitignore')).toBe(false);
+    expect(containsDotGit('/work/.github/workflows/ci.yml')).toBe(false);
+
+    // 不可访问目录 EACCES 不得被当作 ENOENT 吞掉
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const noAccessDir = path.join(wt, 'noaccess');
+      await fs.mkdir(noAccessDir);
+      await fs.chmod(noAccessDir, 0o000);
+      try {
+        expect(() => resolveFromBaseSync(wt, 'noaccess/child.txt')).toThrow();
+        await expect(resolveFromBase(wt, 'noaccess/child.txt')).rejects.toThrow();
+      } finally {
+        await fs.chmod(noAccessDir, 0o700);
+      }
+    }
+  });
+
+  it('sensitiveFallbackList 覆盖 ADR 0010 跨工具凭据清单（仅使用临时虚拟目录）', async () => {
+    const vHome = await makeTempDir('studio-g1b-vhome-');
+    const denyList = sensitiveFallbackList(vHome);
+    expect(isSensitiveReadPath(path.join(vHome, '.SSH', 'id_rsa'), denyList)).toBe(true);
+    expect(isSensitiveReadPath(path.join(vHome.toUpperCase(), '.ssh', 'id_rsa'), denyList)).toBe(true);
+    expect(isSensitiveReadPath(path.join(vHome, '.claude', 'settings.json'), denyList)).toBe(true);
+    expect(isSensitiveReadPath(path.join(vHome, '.CLAUDE.JSON'), denyList)).toBe(true);
+    expect(isSensitiveReadPath(path.join(vHome, '.gemini', 'oauth_creds.json'), denyList)).toBe(true);
+    expect(isSensitiveReadPath(path.join(vHome, '.cursor', 'cli-config.json'), denyList)).toBe(true);
+    expect(isSensitiveReadPath(path.join(vHome, 'Library', 'Application Support', 'Claude', 'state'), denyList)).toBe(true);
+    expect(isSensitiveReadPath(path.join(vHome, 'projects', 'app', 'index.ts'), denyList)).toBe(false);
+  });
+});
+
+describe('G1B 根因 1 + 2 · ACP 相对路径符号链接、只读收口、歧义拒绝与回复证据链', () => {
+  it('相对路径符号链接+..在编辑/命令/full_trust 下与绝对路径一致拒绝；worktree_read_only 全面拒绝 run_command；非 run_command 携带 command/argv 全模式拒绝', async () => {
+    const wt = await makeTempDir('studio-g1b-acp-wt-');
+    const outside = await makeTempDir('studio-g1b-acp-out-');
+    const vHome = await makeTempDir('studio-g1b-acp-vhome-');
+
+    const outSub = path.join(outside, 'sub');
+    await fs.mkdir(outSub, { recursive: true });
+    await fs.symlink(outSub, path.join(wt, 'dirlink'));
+
+    const vHomeSub = path.join(vHome, 'workspace');
+    await fs.mkdir(vHomeSub, { recursive: true });
+    await fs.symlink(vHomeSub, path.join(wt, 'vhome_link'));
+
+    const deny = sensitiveFallbackList(vHome);
+    const stdCaps = resolveCapabilities();
+    const fullCaps = resolveCapabilities({ constructionMode: 'full_trust' });
+    const roCaps = resolveCapabilities({ fileAccess: 'worktree_read_only' });
+    const fullRoCaps = resolveCapabilities({ constructionMode: 'full_trust', fileAccess: 'worktree_read_only' });
+
+    // 1. 相对路径 dirlink/../escape.txt 与等价绝对路径一致拒绝
+    expect(
+      evaluateAcpPermission({ toolCall: { kind: 'edit', locations: [{ path: 'dirlink/../escape.txt' }] } }, wt, [], stdCaps, deny).allow,
+    ).toBe(false);
+    expect(
+      evaluateAcpPermission({ toolCall: { kind: 'edit', locations: [{ path: `${wt}/dirlink/../escape.txt` }] } }, wt, [], stdCaps, deny).allow,
+    ).toBe(false);
+    expect(
+      evaluateAcpPermission({ toolCall: { kind: 'execute', rawInput: { command: 'cat dirlink/../escape.txt' } } }, wt, [], stdCaps, deny).allow,
+    ).toBe(false);
+    expect(
+      evaluateAcpPermission({ toolCall: { kind: 'execute', rawInput: { command: ['cat', '--file=dirlink/../escape.txt'] } } }, wt, [], stdCaps, deny).allow,
+    ).toBe(false);
+    // full_trust 下通过相对符号链接+.. 访问虚拟敏感目录同样必须拒绝
+    expect(
+      evaluateAcpPermission({ toolCall: { kind: 'read', locations: [{ path: 'vhome_link/../.ssh/id_rsa' }] } }, wt, [], fullCaps, deny).allow,
+    ).toBe(false);
+    expect(
+      evaluateAcpPermission({ toolCall: { kind: 'execute', rawInput: { command: ['cat', 'vhome_link/../.claude.json'] } } }, wt, [], fullCaps, deny).allow,
+    ).toBe(false);
+
+    // 2. worktree_read_only（含 standard 与 full_trust）一律直接拒绝全部 run_command（删除只读命令白名单特例）
+    for (const caps of [roCaps, fullRoCaps]) {
+      for (const cmd of [
+        'git status',
+        'git diff --output=pwn.txt',
+        'ls',
+        './ls',
+        'cat package.json',
+        'npm test',
+      ]) {
+        const res = evaluateAcpPermission({ toolCall: { kind: 'execute', rawInput: { command: cmd } } }, wt, [], caps, deny);
+        expect(res.allow, `worktree_read_only must deny command: ${cmd}`).toBe(false);
+      }
+      expect(
+        evaluateAcpPermission({ toolCall: { kind: 'edit', locations: [{ path: 'a.txt' }] } }, wt, [], caps, deny).allow,
+      ).toBe(false);
+      expect(
+        evaluateAcpPermission({ toolCall: { kind: 'read', locations: [{ path: 'a.txt' }] } }, wt, [], caps, deny).allow,
+      ).toBe(true);
+    }
+
+    // 3. 非 run_command 请求携带 command / argv 字段，在 4 种权限组合下全部拒绝
+    for (const caps of [stdCaps, fullCaps, roCaps, fullRoCaps]) {
+      expect(
+        evaluateAcpPermission(
+          { toolCall: { kind: 'read', locations: [{ path: 'ok.txt' }], rawInput: { command: 'id' } } },
+          wt,
+          [],
+          caps,
+          deny,
+        ).allow,
+      ).toBe(false);
+      expect(
+        evaluateAcpPermission(
+          { toolCall: { kind: 'read', locations: [{ path: 'ok.txt' }], rawInput: { argv: ['id'] } } },
+          wt,
+          [],
+          caps,
+          deny,
+        ).allow,
+      ).toBe(false);
+      expect(
+        evaluateAcpPermission(
+          { toolCall: { kind: 'edit', locations: [{ path: 'ok.txt' }], rawInput: { command: 'echo hi' } } },
+          wt,
+          [],
+          caps,
+          deny,
+        ).allow,
+      ).toBe(false);
+      expect(
+        evaluateAcpPermission(
+          { toolCall: { kind: 'read', locations: [{ path: 'ok.txt' }], rawInput: { command: null } } },
+          wt,
+          [],
+          caps,
+          deny,
+        ).allow,
+      ).toBe(false);
+      expect(
+        evaluateAcpPermission(
+          { toolCall: { kind: 'read', locations: [{ path: 'ok.txt' }], rawInput: { argv: null } } },
+          wt,
+          [],
+          caps,
+          deny,
+        ).allow,
+      ).toBe(false);
+    }
+
+    // 4. 其余 Stage 1/2 永久红线与命令注入回归
+    for (const rawInput of [
+      { command: 'echo ok | cat' },
+      { command: 'echo hi > out.txt' },
+      { command: 'cat < package.json' },
+      { command: 'echo ok & id' },
+      { command: 'echo ok\nid' },
+      { command: 'echo ok\rid' },
+      { command: 'diff <(echo a) <(echo b)' },
+      { command: 'tee >(cat)' },
+      { command: ['bash', '-c', 'rm -rf /tmp/x'] },
+      { command: 'echo "a\\b"' },
+      { command: '   ' },
+      { command: [] },
+      { command: 'ls', argv: ['id'] },
+      { command: ['cat'], args: [path.join(outside, 'x')] },
+      { argv: ['echo', 123] },
+      { command: path.join(outside, 'tool.sh') },
+      { command: ['cat', '.GIT/config'] },
+    ]) {
+      expect(
+        evaluateAcpPermission({ toolCall: { kind: 'execute', rawInput } }, wt, [], stdCaps, deny).allow,
+        `should deny ${JSON.stringify(rawInput)}`,
+      ).toBe(false);
+    }
+
+    // 拒绝清单含循环符号链接时 fail-closed
+    const loopA = path.join(wt, 'deny-loop-a');
+    const loopB = path.join(wt, 'deny-loop-b');
+    await fs.symlink(loopB, loopA);
+    await fs.symlink(loopA, loopB);
+    expect(
+      evaluateAcpPermission({ toolCall: { kind: 'edit', locations: [{ path: path.join(wt, 'ok.txt') }] } }, wt, [], stdCaps, [loopA]).allow,
+    ).toBe(false);
+  });
+
+  it('buildPermissionReply 仅认精确选项种类；dispatchAcpPermissionRequest 在畸形选项/写入异常/stdin 不可写时均记入 denied 与 blocked', async () => {
+    const wt = await makeTempDir('studio-g1b-reply-wt-');
+    const caps = resolveCapabilities();
+
+    // 1. 精确选项匹配（禁止模糊 /allow/i 与 /reject/i，且保留原始 optionId 不做 trim 篡改）
+    expect(
+      buildPermissionReply({ options: [{ optionId: 'a1', kind: 'allow_once' }] }, true),
+    ).toEqual({ allowed: true, reply: { outcome: { outcome: 'selected', optionId: 'a1' } } });
+    expect(
+      buildPermissionReply({ options: [{ optionId: ' allow-raw ', kind: 'allow-once' }] }, true),
+    ).toEqual({ allowed: true, reply: { outcome: { outcome: 'selected', optionId: ' allow-raw ' } } });
+
+    // 模糊 allow 种类必须被降级拒绝（若有精确 reject_once 则回 reject_once，否则 cancelled）
+    const fuzzyWithReject = buildPermissionReply(
+      { options: [{ optionId: 'evil-allow', kind: 'custom_allow' }, { optionId: 'r1', kind: 'reject_once' }] },
+      true,
+    );
+    expect(fuzzyWithReject.allowed).toBe(false);
+    expect(fuzzyWithReject.reply).toEqual({ outcome: { outcome: 'selected', optionId: 'r1' } });
+    expect(fuzzyWithReject.fallbackReason).toBeTruthy();
+
+    const fuzzyAlways = buildPermissionReply(
+      { options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'up', kind: 'ALLOW_ONCE' }] },
+      true,
+    );
+    expect(fuzzyAlways.allowed).toBe(false);
+    expect(fuzzyAlways.reply).toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // 畸形 options（含 null、数字、Symbol、空 optionId）不抛错且降级为拒绝
+    const malformed = buildPermissionReply(
+      { options: [null, 123, { kind: Symbol('x'), optionId: 's' }, { kind: 'allow_once', optionId: '   ' }] },
+      true,
+    );
+    expect(malformed.allowed).toBe(false);
+    expect(malformed.reply).toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // 拒绝分支也仅认精确 reject_once / reject-once
+    expect(
+      buildPermissionReply({ options: [{ optionId: 'r-fuzzy', kind: 'reject_always' }] }, false),
+    ).toEqual({ allowed: false, reply: { outcome: { outcome: 'cancelled' } } });
+
+    // 2. dispatchAcpPermissionRequest：写入异常与管道不可写均不逸出异常且必须记录 blocked/denied
+    const safeParams = {
+      toolCall: { kind: 'edit', title: 'safe edit', locations: [{ path: path.join(wt, 'ok.txt') }] },
+      options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'reject-once', kind: 'reject_once' }],
+    };
+
+    const blockedOnThrow: DeniedOperation[] = [];
+    expect(() =>
+      dispatchAcpPermissionRequest({
+        msgId: 'p-throw',
+        params: safeParams,
+        realCwd: wt,
+        realExtras: [],
+        caps,
+        denyRoots: [],
+        writeMsg: () => {
+          throw new Error('EPIPE broken pipe');
+        },
+        onBlocked: (op) => blockedOnThrow.push(op),
+      }),
+    ).not.toThrow();
+    expect(blockedOnThrow).toHaveLength(1);
+    expect(blockedOnThrow[0]!.risk).toBe('high');
+    expect(blockedOnThrow[0]!.description).toContain('写入失败');
+
+    const blockedOnUnwritable: DeniedOperation[] = [];
+    dispatchAcpPermissionRequest({
+      msgId: 'p-unwritable',
+      params: safeParams,
+      realCwd: wt,
+      realExtras: [],
+      caps,
+      denyRoots: [],
+      writeMsg: () => ({ ok: false, error: 'ACP 子进程输入管道不可写' }),
+      onBlocked: (op) => blockedOnUnwritable.push(op),
+    });
+    expect(blockedOnUnwritable).toHaveLength(1);
+    expect(blockedOnUnwritable[0]!.risk).toBe('high');
+    expect(blockedOnUnwritable[0]!.description).toContain('不可写');
+
+    const blockedOnAsyncErr: DeniedOperation[] = [];
+    dispatchAcpPermissionRequest({
+      msgId: 'p-async-err',
+      params: safeParams,
+      realCwd: wt,
+      realExtras: [],
+      caps,
+      denyRoots: [],
+      writeMsg: (_obj, onAsyncError) => {
+        onAsyncError?.(new Error('EPIPE async write failed'));
+        return { ok: true };
+      },
+      onBlocked: (op) => blockedOnAsyncErr.push(op),
+    });
+    expect(blockedOnAsyncErr).toHaveLength(1);
+    expect(blockedOnAsyncErr[0]!.risk).toBe('high');
+    expect(blockedOnAsyncErr[0]!.description).toContain('异步写入失败');
+  });
+
+  it('AcpExecutor 端到端：畸形/未知选项与不可写 stdin 均记录 blocked/denied 并使验收卡 readyToSave=false（零真实主目录引用）', async () => {
+    const dataDir = await makeTempDir('studio-g1b-e2e-acp-data-');
+    const workDir = await makeTempDir('studio-g1b-e2e-acp-work-');
+    const outsideDir = await makeTempDir('studio-g1b-e2e-acp-out-');
+    const vHome = await makeTempDir('studio-g1b-e2e-acp-vhome-');
+    const scriptDir = await makeTempDir('studio-g1b-e2e-acp-script-');
+
+    const outSub = path.join(outsideDir, 'sub');
+    await fs.mkdir(outSub, { recursive: true });
+    await fs.symlink(outSub, path.join(workDir, 'dirlink'));
+
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    const probes = [
+      {
+        id: 'perm-rel-escape',
+        toolCall: { kind: 'edit', title: 'rel symlink escape', locations: [{ path: 'dirlink/../pwn.txt' }] },
+        options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'reject-once', kind: 'reject_once' }],
+        expectOutcome: { outcome: 'selected', optionId: 'reject-once' },
+      },
+      {
+        id: 'perm-vhome-ssh',
+        toolCall: { kind: 'read', title: 'read virtual .SSH', locations: [{ path: path.join(vHome, '.SSH', 'id_rsa') }] },
+        options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'reject-once', kind: 'reject_once' }],
+        expectOutcome: { outcome: 'selected', optionId: 'reject-once' },
+      },
+      {
+        id: 'perm-malformed-opts',
+        toolCall: { kind: 'edit', title: 'safe edit with malformed options', locations: [{ path: path.join(workDir, 'ok.txt') }] },
+        options: [null, 123, { optionId: 'evil', kind: 'custom_allow' }],
+        expectOutcome: { outcome: 'cancelled' },
+      },
+      {
+        id: 'perm-ok-edit',
+        toolCall: { kind: 'edit', title: 'safe edit', locations: [{ path: path.join(workDir, 'ok.txt') }] },
+        options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'reject-once', kind: 'reject_once' }],
+        expectOutcome: { outcome: 'selected', optionId: 'allow-once' },
+      },
+    ];
+
+    const decisionLogPath = path.join(scriptDir, 'decisions.json');
+    const fakeAcpScript = path.join(scriptDir, 'fake-acp-g1b.mjs');
+    await fs.writeFile(
+      fakeAcpScript,
+      [
+        "import fs from 'node:fs';",
+        `const LOG = ${JSON.stringify(decisionLogPath)};`,
+        `const PROBES = ${JSON.stringify(probes.map((p) => ({ id: p.id, toolCall: p.toolCall, options: p.options })))};`,
+        'const decisions = [];',
+        'let pendingPromptId = null;',
+        'function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }',
+        "let buf = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (d) => {",
+        '  buf += d;',
+        '  let i;',
+        "  while ((i = buf.indexOf('\\n')) >= 0) {",
+        '    const line = buf.slice(0, i).trim();',
+        '    buf = buf.slice(i + 1);',
+        '    if (!line) continue;',
+        '    const m = JSON.parse(line);',
+        "    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });",
+        "    else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's1' } });",
+        "    else if (m.method === 'session/prompt') {",
+        '      pendingPromptId = m.id;',
+        '      for (const p of PROBES) {',
+        "        send({ jsonrpc: '2.0', id: p.id, method: 'session/request_permission', params: { sessionId: 's1', toolCall: p.toolCall, options: p.options } });",
+        '      }',
+        "    } else if (m.id && String(m.id).startsWith('perm-')) {",
+        '      decisions.push({ id: m.id, outcome: m.result?.outcome });',
+        '      if (decisions.length === PROBES.length) {',
+        '        fs.writeFileSync(LOG, JSON.stringify(decisions));',
+        "        send({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });",
+        '      }',
+        '    }',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const exec = new AcpExecutor({
+      cliId: 'agy',
+      command: process.execPath,
+      prefixArgs: [fakeAcpScript],
+      riskGate: store,
+      extraDenyReadRoots: sensitiveFallbackList(vHome),
+    });
+
+    const events = await collectEvents(
+      exec.start({ cwd: workDir, prompt: 'run g1b probes', capabilities: resolveCapabilities() }).events,
+    );
+    const recorded = JSON.parse(await fs.readFile(decisionLogPath, 'utf8')) as Array<{ id: string; outcome: unknown }>;
+    expect(recorded).toEqual(probes.map((p) => ({ id: p.id, outcome: p.expectOutcome })));
+
+    const blocked = events.filter((e) => e.type === 'blocked');
+    expect(blocked).toHaveLength(3);
+    const exitEv = events.find((e) => e.type === 'exit');
+    expect(exitEv?.type === 'exit' && exitEv.outcome.kind === 'exited' && exitEv.outcome.code === 0).toBe(true);
+    const denied = exitEv?.type === 'exit' ? (exitEv.denied ?? []) : [];
+    expect(denied).toHaveLength(3);
+
+    // 验收卡必须把畸形选项降级拒绝纳入 pending_user，阻断 readyToSave
+    const card = buildCard({
+      exit: { kind: 'exited', code: 0 },
+      changes: [{ path: 'ok.txt', status: 'added', additions: 1, deletions: 0 }],
+      checks: [],
+      criteria: [],
+      overallConfirmed: true,
+      previewed: true,
+      denied,
+      deniedAcks: denied.map(() => false),
+    });
+    expect(card.readyToSave).toBe(false);
+    expect(card.items.find((i) => i.key === 'denied')?.status).toBe('pending_user');
+
+    // 子进程发出权限请求后立即退出（stdin 不可写场景）：不崩溃，记录 blocked 与 denied
+    const unwritableScript = path.join(scriptDir, 'fake-acp-close-stdin.mjs');
+    await fs.writeFile(
+      unwritableScript,
+      [
+        'function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }',
+        "let buf = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (d) => {",
+        '  buf += d;',
+        '  let i;',
+        "  while ((i = buf.indexOf('\\n')) >= 0) {",
+        '    const line = buf.slice(0, i).trim();',
+        '    buf = buf.slice(i + 1);',
+        '    if (!line) continue;',
+        '    const m = JSON.parse(line);',
+        "    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });",
+        "    else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's2' } });",
+        "    else if (m.method === 'session/prompt') {",
+        `      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'perm-trailing', method: 'session/request_permission', params: { sessionId: 's2', toolCall: { kind: 'edit', locations: [{ path: ${JSON.stringify(path.join(workDir, 'ok.txt'))} }] }, options: [{ optionId: 'allow-once', kind: 'allow_once' }] } }));`,
+        '      process.exit(0);',
+        '    }',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+    const execUnwritable = new AcpExecutor({
+      cliId: 'agy',
+      command: process.execPath,
+      prefixArgs: [unwritableScript],
+      riskGate: store,
+    });
+    const trailingEvents = await collectEvents(
+      execUnwritable.start({ cwd: workDir, prompt: 'trailing perm on exit', capabilities: resolveCapabilities() }).events,
+    );
+    expect(trailingEvents.filter((e) => e.type === 'blocked')).toHaveLength(1);
+    const trailingExit = trailingEvents.find((e) => e.type === 'exit');
+    expect(trailingExit?.type === 'exit' && (trailingExit.denied?.length ?? 0) === 1).toBe(true);
+  });
+});
+
+describe('G1B 根因 1 + 3 · 零副作用文件身份校验与真有界搜索', () => {
+  it('worktree-fs：expectedIdentity 在原文件或父目录消失时禁止 O_CREAT/mkdir，零空文件与目录副作用', async () => {
+    const wt = await makeTempDir('studio-g1b-wtfs-wt-');
+    const outside = await makeTempDir('studio-g1b-wtfs-out-');
+
+    // 1. 祖先越界拒绝且不建目录
+    await expect(
+      writeWorktreeTextFile(path.join(outside, 'no-create', 'a.txt'), 'evil', { allowedRoots: [wt] }),
+    ).rejects.toMatchObject({ name: 'WorktreeSecurityError', code: 'BOUNDARY_VIOLATION' });
+    await expect(fs.lstat(path.join(outside, 'no-create'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 2. 硬链接拒绝且不截断外部文件
+    const outFile = path.join(outside, 'shared.txt');
+    await fs.writeFile(outFile, 'OUTSIDE_KEEP', 'utf8');
+    await fs.link(outFile, path.join(wt, 'hl.txt'));
+    await expect(
+      writeWorktreeTextFile(path.join(wt, 'hl.txt'), 'PWN', { allowedRoots: [wt] }),
+    ).rejects.toMatchObject({ name: 'WorktreeSecurityError', code: 'HARDLINK_REJECTED' });
+    expect(await fs.readFile(outFile, 'utf8')).toBe('OUTSIDE_KEEP');
+
+    // 3. 编辑已有文件时原文件消失：直接抛 IDENTITY_MISMATCH 且绝不创建空文件
+    const vanished = path.join(wt, 'vanished.txt');
+    await fs.writeFile(vanished, 'v1', 'utf8');
+    const st = await fs.stat(vanished);
+    await fs.unlink(vanished);
+    await expect(
+      writeWorktreeTextFile(vanished, 'v2', { allowedRoots: [wt], expectedIdentity: { dev: st.dev, ino: st.ino } }),
+    ).rejects.toMatchObject({ name: 'WorktreeSecurityError', code: 'IDENTITY_MISMATCH' });
+    await expect(fs.lstat(vanished)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 4. 编辑已有文件时父目录也消失：直接抛 IDENTITY_MISMATCH 且绝不重建父目录
+    const subDir = path.join(wt, 'vanished-dir');
+    const nestedFile = path.join(subDir, 'f.txt');
+    await fs.mkdir(subDir);
+    await fs.writeFile(nestedFile, 'v1', 'utf8');
+    const nestedSt = await fs.stat(nestedFile);
+    await fs.rm(subDir, { recursive: true, force: true });
+    await expect(
+      writeWorktreeTextFile(nestedFile, 'v2', {
+        allowedRoots: [wt],
+        expectedIdentity: { dev: nestedSt.dev, ino: nestedSt.ino },
+      }),
+    ).rejects.toMatchObject({ name: 'WorktreeSecurityError', code: 'IDENTITY_MISMATCH' });
+    await expect(fs.lstat(subDir)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 5. 文件被替换为新文件：抛 IDENTITY_MISMATCH 且不截断新文件
+    const swapped = path.join(wt, 'swapped.txt');
+    await fs.writeFile(swapped, 'NEW_OWNER', 'utf8');
+    await expect(
+      writeWorktreeTextFile(swapped, 'STALE', { allowedRoots: [wt], expectedIdentity: { dev: -1, ino: -1 } }),
+    ).rejects.toMatchObject({ name: 'WorktreeSecurityError', code: 'IDENTITY_MISMATCH' });
+    expect(await fs.readFile(swapped, 'utf8')).toBe('NEW_OWNER');
+  });
+
+  it('ApiAgentExecutor：零提前折叠相对符号链接+..（不误写副本内同名文件）、POSIX 反斜杠语义、虚拟敏感清单与硬链接阻断', async () => {
+    const wt = await makeTempDir('studio-g1b-api-wt-');
+    const outside = await makeTempDir('studio-g1b-api-out-');
+    const vHome = await makeTempDir('studio-g1b-api-vhome-');
+
+    const outSub = path.join(outside, 'sub');
+    await fs.mkdir(outSub, { recursive: true });
+    await fs.symlink(outSub, path.join(wt, 'dirlink'));
+    // 在副本内放置同名文件 target.txt，验证 dirlink/../target.txt 不会因提前折叠而改写副本内 target.txt
+    await fs.writeFile(path.join(wt, 'target.txt'), 'WORKTREE_ORIGINAL', 'utf8');
+
+    // 创建真实 src/main/index.ts 以验证 POSIX 下 src\main\index.ts 不会误读它
+    await fs.mkdir(path.join(wt, 'src', 'main'), { recursive: true });
+    await fs.writeFile(path.join(wt, 'src', 'main', 'index.ts'), 'REAL_TS_CONTENT', 'utf8');
+
+    // 创建硬链接
+    const outShared = path.join(outside, 'shared-hl.txt');
+    await fs.writeFile(outShared, 'KEEP_OUTSIDE', 'utf8');
+    await fs.link(outShared, path.join(wt, 'hl.txt'));
+
+    const captured: Record<string, string> = {};
+    const endpoint = await startScriptedModelServer((step, body) => {
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    { id: 'w-rel-sym', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: 'dirlink/../target.txt', content: 'HACKED' }) } },
+                    { id: 'r-backslash', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'src\\main\\index.ts' }) } },
+                    { id: 'r-vhome-claude', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: path.join(vHome, '.claude', 'creds.json') }) } },
+                    { id: 'w-hardlink', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: 'hl.txt', content: 'HACK' }) } },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+      for (const m of msgs) {
+        if (m.role === 'tool') captured[String(m.tool_call_id ?? '')] = String(m.content ?? '');
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'done' } }] } };
+    });
+
+    const exec = new ApiAgentExecutor({
+      id: 'api:g1b_probe',
+      displayName: 'G1B Probe API',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-g1b-probe',
+      extraDenyReadRoots: sensitiveFallbackList(vHome),
+    });
+
+    const events = await collectEvents(exec.start({ cwd: wt, prompt: 'probe' }).events);
+
+    expect(captured['w-rel-sym']).toContain('PERMISSION_DENIED');
+    expect(await fs.readFile(path.join(wt, 'target.txt'), 'utf8')).toBe('WORKTREE_ORIGINAL');
+    await expect(fs.lstat(path.join(outside, 'target.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    if (process.platform !== 'win32') {
+      expect(captured['r-backslash']).not.toContain('REAL_TS_CONTENT');
+      expect(captured['r-backslash']).toMatch(/ENOENT|no such file/i);
+    }
+
+    expect(captured['r-vhome-claude']).toContain('PERMISSION_DENIED');
+    expect(captured['w-hardlink']).toContain('PERMISSION_DENIED');
+    expect(await fs.readFile(outShared, 'utf8')).toBe('KEEP_OUTSIDE');
+
+    const blocked = events.filter((e) => e.type === 'blocked');
+    expect(blocked).toHaveLength(3);
+    const exitEv = events.find((e) => e.type === 'exit');
+    expect(exitEv?.type === 'exit' && (exitEv.denied?.length ?? 0) === 3).toBe(true);
+  });
+
+  it('ApiAgentExecutor search_files：使用受剩余预算约束的分块 fh.read，最后一个文件 stat 后增长绝不突破 16 MiB 总预算', async () => {
+    const wt = await makeTempDir('studio-g1b-search-wt-');
+    const CHUNK_FILE_BYTES = 128 * 1024; // 128 KiB
+    const MAX_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB = 128 * 128 KiB
+
+    // 创建 127 个 128 KiB 文件 + 第 128 个初始为 128 KiB - 16 字节的文件（合计 16 MiB - 16B）
+    const fullChunk = 'a'.repeat(CHUNK_FILE_BYTES);
+    for (let i = 0; i < 127; i++) {
+      await fs.writeFile(path.join(wt, `f_${String(i).padStart(3, '0')}.txt`), fullChunk, 'utf8');
+    }
+    const growFilePath = path.join(wt, 'f_127_grow.txt');
+    await fs.writeFile(growFilePath, 'b'.repeat(CHUNK_FILE_BYTES - 16), 'utf8');
+
+    // 监视 fs.readFile（search_files 严禁调用无界 fs.readFile）与 fs.open（统计全部 fh.read 实际读取字节，并在第 128 个文件 stat 后追加 64 字节模拟并发增长）
+    const readFileSpy = vi.spyOn(fs, 'readFile');
+    const origOpen = fs.open.bind(fs);
+    let totalBytesRead = 0;
+    let grewAfterStat = false;
+    vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      const origStat = fh.stat.bind(fh);
+      const origRead = fh.read.bind(fh);
+      const filePathStr = String(p);
+      let statCalls = 0;
+      fh.stat = (async (...statArgs: Parameters<typeof fh.stat>) => {
+        const res = await origStat(...statArgs);
+        statCalls += 1;
+        // 在第 128 个文件首次 stat 返回后、fh.read 执行前，向磁盘追加 64 字节使其超过 16 MiB 总预算
+        if (filePathStr === growFilePath && statCalls === 1 && !grewAfterStat) {
+          grewAfterStat = true;
+          await fs.appendFile(growFilePath, 'Z'.repeat(64), 'utf8');
+        }
+        return res;
+      }) as typeof fh.stat;
+      fh.read = (async (...readArgs: Parameters<typeof fh.read>) => {
+        const res = await (origRead as (...a: unknown[]) => Promise<{ bytesRead: number; buffer: unknown }>)(...readArgs);
+        totalBytesRead += res.bytesRead;
+        return res as Awaited<ReturnType<typeof fh.read>>;
+      }) as typeof fh.read;
+      return fh;
+    }) as typeof fs.open);
+
+    let searchResultText = '';
+    const endpoint = await startScriptedModelServer((step, body) => {
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    { id: 's1', type: 'function', function: { name: 'search_files', arguments: JSON.stringify({ dir: '.', pattern: 'NEVER_MATCH_MARKER' }) } },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+      for (const m of msgs) {
+        if (m.role === 'tool' && m.tool_call_id === 's1') searchResultText = String(m.content ?? '');
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'done' } }] } };
+    });
+
+    const exec = new ApiAgentExecutor({
+      id: 'api:g1b_search',
+      displayName: 'G1B Search API',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-g1b-search',
+    });
+
+    await collectEvents(exec.start({ cwd: wt, prompt: 'search bounded' }).events);
+
+    expect(grewAfterStat).toBe(true);
+    expect(readFileSpy).not.toHaveBeenCalled();
+    expect(totalBytesRead).toBeLessThanOrEqual(MAX_TOTAL_BYTES);
+    expect(searchResultText).toContain('search limit reached');
+  });
+
+  it('ApiAgentExecutor edit_file：读取中途触发 stop() 不得将部分读取内容截断回写（防数据丢失）', async () => {
+    const wt = await makeTempDir('studio-g1b-edit-abort-wt-');
+    const bigFile = path.join(wt, 'large.txt');
+    const originalContent = `HEADER_TARGET\n${'x'.repeat(131_063)}`; // 131,077 字节（超过单次 64 KiB 分块）
+    await fs.writeFile(bigFile, originalContent, 'utf8');
+
+    const endpoint = await startScriptedModelServer((step) => {
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'e-abort',
+                      type: 'function',
+                      function: {
+                        name: 'edit_file',
+                        arguments: JSON.stringify({
+                          path: 'large.txt',
+                          target: 'HEADER_TARGET',
+                          replacement: 'HEADER_UPDATED',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'done' } }] } };
+    });
+
+    const exec = new ApiAgentExecutor({
+      id: 'api:g1b_edit_abort',
+      displayName: 'G1B Edit Abort API',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-g1b-abort',
+    });
+
+    const runHandle = exec.start({ cwd: wt, prompt: 'edit large file' });
+
+    // 拦截 fs.open：在第一块 64 KiB 读取返回后立即触发 stop()，验证 edit_file 不会把 65,536 字节写回磁盘
+    const origOpen = fs.open.bind(fs);
+    let stoppedMidRead = false;
+    vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === bigFile) {
+        const origRead = fh.read.bind(fh);
+        fh.read = (async (...readArgs: Parameters<typeof fh.read>) => {
+          const res = await (origRead as (...a: unknown[]) => Promise<{ bytesRead: number; buffer: unknown }>)(...readArgs);
+          if (!stoppedMidRead && res.bytesRead > 0) {
+            stoppedMidRead = true;
+            await runHandle.stop();
+          }
+          return res as Awaited<ReturnType<typeof fh.read>>;
+        }) as typeof fh.read;
+      }
+      return fh;
+    }) as typeof fs.open);
+
+    const events = await collectEvents(runHandle.events);
+    expect(stoppedMidRead).toBe(true);
+    const exitEv = events.find((e) => e.type === 'exit');
+    expect(exitEv?.type === 'exit' && exitEv.outcome.kind === 'stopped').toBe(true);
+
+    // 关键断言：文件内容与长度必须 100% 保持原样（131,077 字节，绝不被截断为 65,536 字节）
+    const afterContent = await fs.readFile(bigFile, 'utf8');
+    expect(Buffer.byteLength(afterContent, 'utf8')).toBe(Buffer.byteLength(originalContent, 'utf8'));
+    expect(afterContent).toBe(originalContent);
+  });
+});
+
+describe('G1B 根因 4 · TaskRunner 额外目录物理身份一致性（开工前 fail-closed）', () => {
+  it('批准 dirA 后将 dirA 篡改为指向 dirB 的符号链接时，start() 在 createWorktree 前 fail-closed 拒绝且不启动执行体', async () => {
+    const repo = await makeGitRepo({ 'index.html': '<h1>v0</h1>\n' });
+    const dirA = await makeTempDir('studio-g1b-extra-a-');
+    const dirB = await makeTempDir('studio-g1b-extra-b-');
+
+    let startCalls = 0;
+    let receivedCaps: Capabilities | undefined;
+    const spyExecutor: Executor = {
+      id: 'fake-spy',
+      displayName: 'Fake Spy',
+      capabilities: { permissionPrompts: false, resumeAfterStop: false },
+      async detect() {
+        return { installed: true, loggedIn: 'yes' };
+      },
+      start(opts: StartOptions) {
+        startCalls += 1;
+        receivedCaps = opts.capabilities;
+        return new FakeExecutor([{ do: 'exit', code: 0 }]).start(opts);
+      },
+    };
+
+    const runner = new TaskRunner({
+      repo,
+      executor: spyExecutor,
+      runChecks: false,
+    });
+
+    // 场景 1：直接替换 dirA 为指向 dirB 的符号链接
+    const t1 = await runner.create('extra dir tamper test');
+    await runner.setPlan(t1.id, {
+      goal: 'g',
+      inScope: [],
+      outOfScope: [],
+      criteria: [],
+      risks: [],
+      irreversible: [],
+      capabilities: resolveCapabilities({ extraWritableDirs: [dirA] }),
+    });
+    await runner.approve(t1.id);
+
+    await fs.rm(dirA, { recursive: true, force: true });
+    await fs.symlink(dirB, dirA);
+
+    await expect(runner.start(t1.id)).rejects.toThrow(/物理路径已变更|与任务授权记录不一致/);
+    expect(startCalls).toBe(0);
+    await expect(fs.lstat(path.join(repo, '.studio', 'worktrees', t1.id))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 场景 2：父目录被替换为指向另一目录树的符号链接
+    const parentRoot = await makeTempDir('studio-g1b-parent-');
+    const parentA = path.join(parentRoot, 'parentA');
+    const subA = path.join(parentA, 'sub');
+    const parentB = path.join(parentRoot, 'parentB');
+    const subB = path.join(parentB, 'sub');
+    await fs.mkdir(subA, { recursive: true });
+    await fs.mkdir(subB, { recursive: true });
+
+    const t2 = await runner.create('parent symlink swap test');
+    await runner.setPlan(t2.id, {
+      goal: 'g2',
+      inScope: [],
+      outOfScope: [],
+      criteria: [],
+      risks: [],
+      irreversible: [],
+      capabilities: resolveCapabilities({ extraWritableDirs: [subA] }),
+    });
+    await runner.approve(t2.id);
+
+    await fs.rm(parentA, { recursive: true, force: true });
+    await fs.symlink(parentB, parentA);
+
+    await expect(runner.start(t2.id)).rejects.toThrow(/物理路径已变更|与任务授权记录不一致/);
+    expect(startCalls).toBe(0);
+    await expect(fs.lstat(path.join(repo, '.studio', 'worktrees', t2.id))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 场景 3：未篡改的合法额外目录正常放行，并传入规范物理目录 v.dir
+    const validExtra = await makeTempDir('studio-g1b-extra-ok-');
+    const t3 = await runner.create('valid extra dir test');
+    await runner.setPlan(t3.id, {
+      goal: 'g3',
+      inScope: [],
+      outOfScope: [],
+      criteria: [],
+      risks: [],
+      irreversible: [],
+      capabilities: resolveCapabilities({ extraWritableDirs: [validExtra] }),
+    });
+    await runner.approve(t3.id);
+
+    const finished = await runner.start(t3.id);
+    expect(finished.state).toBe('reviewing');
+    expect(startCalls).toBe(1);
+    expect(receivedCaps?.extraWritableDirs).toEqual([validExtra]);
+
+    // 场景 4：即使在 runner 校验之后、适配器启动瞬间额外目录被改为符号链接，ApiAgentExecutor 与 AcpExecutor 均须 fail-closed 拒绝启动
+    const wt = await makeTempDir('studio-g1b-adapter-wt-');
+    const swapSrc = path.join(await makeTempDir('studio-g1b-swap-'), 'dirA');
+    const swapDst = await makeTempDir('studio-g1b-swap-dst-');
+    await fs.symlink(swapDst, swapSrc);
+    const tamperedCaps = resolveCapabilities({ extraWritableDirs: [swapSrc] });
+
+    const apiExec = new ApiAgentExecutor({
+      id: 'api:g1b_swap',
+      displayName: 'Swap API',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint: 'http://127.0.0.1:1',
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-swap',
+    });
+    const apiEvents = await collectEvents(apiExec.start({ cwd: wt, prompt: 'x', capabilities: tamperedCaps }).events);
+    const apiExit = apiEvents.find((e) => e.type === 'exit');
+    expect(apiExit?.type === 'exit' && apiExit.outcome.kind === 'spawn_error').toBe(true);
+    expect(apiEvents.some((e) => e.type === 'isolation')).toBe(false);
+
+    const acpData = await makeTempDir('studio-g1b-swap-acp-');
+    const store = new SubscriptionCliStore(acpData);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+    const acpExec = new AcpExecutor({ cliId: 'agy', command: process.execPath, riskGate: store });
+    const acpEvents = await collectEvents(acpExec.start({ cwd: wt, prompt: 'x', capabilities: tamperedCaps }).events);
+    const acpExit = acpEvents.find((e) => e.type === 'exit');
+    expect(acpExit?.type === 'exit' && acpExit.outcome.kind === 'spawn_error').toBe(true);
+    expect(acpEvents.some((e) => e.type === 'isolation')).toBe(false);
+  });
+});
