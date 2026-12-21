@@ -61,6 +61,8 @@ export interface AcpExecutorOptions {
   extraDenyReadRoots?: readonly string[];
   /** 退出前排空在途权限回复写入的等待上限（毫秒，默认 2000）。 */
   permissionWriteDrainMs?: number;
+  /** 发送 SIGTERM 后等待子进程退出再升级 SIGKILL 的宽限时间（毫秒，默认 2500）。 */
+  killGraceMs?: number;
   /** 仅供单测注入可控子进程替身（生产路径始终使用 node:child_process spawn）。 */
   spawnImpl?: typeof spawn;
 }
@@ -901,11 +903,15 @@ export class AcpExecutor implements Executor {
     let timedOut = false;
     let finished = false;
     let promptCompleted = false;
+    let childExited = false;
+    let terminateRequested = false;
+    let closingDeadChild = false;
     let sessionId: string | null = null;
     let nextRpcId = 1;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let forceFinishTimer: NodeJS.Timeout | undefined;
+    let exitOrphanTimer: NodeJS.Timeout | undefined;
     const pendingRpc = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
     interface PendingPermissionWrite {
       promise: Promise<void>;
@@ -918,6 +924,12 @@ export class AcpExecutor implements Executor {
       this.options.permissionWriteDrainMs >= 0
         ? this.options.permissionWriteDrainMs
         : 2000;
+    const killGraceMs =
+      typeof this.options.killGraceMs === 'number' &&
+      Number.isFinite(this.options.killGraceMs) &&
+      this.options.killGraceMs >= 0
+        ? this.options.killGraceMs
+        : 2500;
     let resolveDone!: () => void;
     const done = new Promise<void>((r) => (resolveDone = r));
 
@@ -1015,6 +1027,30 @@ export class AcpExecutor implements Executor {
       });
     };
 
+    const destroyChildStdio = () => {
+      for (const stream of [child?.stdin, child?.stdout, child?.stderr]) {
+        try {
+          if (stream && !stream.destroyed && typeof stream.destroy === 'function') {
+            stream.destroy();
+          }
+        } catch {}
+      }
+    };
+
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
+    const clearExitOrphanTimer = () => {
+      if (exitOrphanTimer) {
+        clearTimeout(exitOrphanTimer);
+        exitOrphanTimer = undefined;
+      }
+    };
+
     const finish = (outcome: ExitOutcome, errorText?: string) => {
       if (finished) return;
       for (const entry of [...pendingPermissionWrites]) {
@@ -1025,14 +1061,14 @@ export class AcpExecutor implements Executor {
         clearTimeout(timeoutTimer);
         timeoutTimer = undefined;
       }
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = undefined;
-      }
+      // 核心不变量 1：finish() 绝不 clearTimeout(killTimer)，仅 unref 以免阻塞进程退出；
+      // killTimer 仅由 child 'exit'/'close' 清理，确保迟到握手提前 finish() 后顽固子进程仍必收 SIGKILL。
+      killTimer?.unref?.();
       if (forceFinishTimer) {
         clearTimeout(forceFinishTimer);
         forceFinishTimer = undefined;
       }
+      clearExitOrphanTimer();
       for (const p of pendingRpc.values()) p.reject(new Error('ACP 会话已结束'));
       pendingRpc.clear();
       if (errorText) ch.push({ type: 'message', source: 'host', text: errorText });
@@ -1041,37 +1077,71 @@ export class AcpExecutor implements Executor {
       resolveDone();
     };
 
-    const isChildAlive = () => Boolean(child && child.exitCode == null && child.signalCode == null);
+    const isChildAlive = () => Boolean(child && !childExited && child.exitCode == null && child.signalCode == null);
 
     const killChild = () => {
-      if (!isChildAlive()) return;
-      if (sessionId) {
-        writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
-      }
-      try {
-        child?.kill('SIGTERM');
-      } catch {}
-      if (!killTimer) {
-        killTimer = setTimeout(() => {
-          killTimer = undefined;
+      if (!child) return;
+      if (isChildAlive()) {
+        if (!terminateRequested) {
+          terminateRequested = true;
+          if (sessionId) {
+            writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+          }
           try {
-            if (isChildAlive()) child?.kill('SIGKILL');
+            child.kill('SIGTERM');
           } catch {}
-          if (!finished && !forceFinishTimer) {
-            forceFinishTimer = setTimeout(() => {
-              forceFinishTimer = undefined;
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            try {
+              if (isChildAlive()) child?.kill('SIGKILL');
+            } catch {}
+            destroyChildStdio();
+          }, killGraceMs);
+          if (finished) killTimer.unref?.();
+        }
+        if (!finished && !forceFinishTimer) {
+          forceFinishTimer = setTimeout(() => {
+            forceFinishTimer = undefined;
+            if (finished) return;
+            void waitPendingPermissionWrites(Math.min(200, drainMs)).finally(() => {
               if (finished) return;
+              destroyChildStdio();
               finish(
                 timedOut
                   ? { kind: 'timed_out' }
                   : stopRequested
                     ? { kind: 'stopped' }
-                    : { kind: 'exited', code: 1 },
+                    : { kind: 'exited', code: child?.exitCode && child.exitCode !== 0 ? child.exitCode : 1 },
               );
-            }, 500);
-          }
-        }, 2500);
+            });
+          }, killGraceMs + 500);
+        }
+        return;
       }
+
+      // 核心不变量 2：子进程已退出但 stdio 管道可能仍被孙进程占用导致 'close' 未触发，绝不跳过收口
+      clearKillTimer();
+      clearExitOrphanTimer();
+      if (finished) {
+        destroyChildStdio();
+        return;
+      }
+      if (closingDeadChild) return;
+      closingDeadChild = true;
+      void waitPendingPermissionWrites(Math.min(200, drainMs)).finally(() => {
+        if (finished) {
+          destroyChildStdio();
+          return;
+        }
+        destroyChildStdio();
+        finish(
+          timedOut
+            ? { kind: 'timed_out' }
+            : stopRequested
+              ? { kind: 'stopped' }
+              : { kind: 'exited', code: child?.exitCode && child.exitCode !== 0 ? child.exitCode : 1 },
+        );
+      });
     };
 
     const model = opts.model ?? this.options.model;
@@ -1099,7 +1169,7 @@ export class AcpExecutor implements Executor {
           }
         }
 
-        if (timedOut || stopRequested) {
+        if (finished || timedOut || stopRequested) {
           finish(timedOut ? { kind: 'timed_out' } : { kind: 'stopped' });
           return;
         }
@@ -1176,6 +1246,8 @@ export class AcpExecutor implements Executor {
           return;
         }
         child.stdin?.on('error', () => undefined);
+        child.stdout?.on('error', () => undefined);
+        child.stderr?.on('error', () => undefined);
 
         if (opts.timeoutMs && opts.timeoutMs > 0) {
           timeoutTimer = setTimeout(() => {
@@ -1285,8 +1357,34 @@ export class AcpExecutor implements Executor {
           const cleaned = chunk.trim();
           if (cleaned) ch.push({ type: 'log', stream: 'stderr', text: cleaned });
         });
+        const flushStdoutBuf = () => {
+          const trailing = stdoutBuf.trim();
+          stdoutBuf = '';
+          if (trailing) onLine(trailing);
+        };
+        child.on('exit', (code, signal) => {
+          childExited = true;
+          clearKillTimer();
+          if (finished || promptCompleted || exitOrphanTimer) return;
+          exitOrphanTimer = setTimeout(() => {
+            exitOrphanTimer = undefined;
+            if (finished || promptCompleted) return;
+            flushStdoutBuf();
+            void waitPendingPermissionWrites(Math.min(200, drainMs)).finally(() => {
+              if (finished || promptCompleted) return;
+              destroyChildStdio();
+              if (timedOut) finish({ kind: 'timed_out' });
+              else if (stopRequested) finish({ kind: 'stopped' });
+              else if (signal) finish({ kind: 'signaled', signal }, `${label} 进程被信号终止。`);
+              else finish({ kind: 'exited', code: code && code !== 0 ? code : 1 }, `${label} 在任务结束前退出（退出码 ${code}）。`);
+            });
+          }, 200);
+        });
         child.on('close', (code, signal) => {
-          if (stdoutBuf.trim()) onLine(stdoutBuf.trim());
+          childExited = true;
+          clearKillTimer();
+          clearExitOrphanTimer();
+          flushStdoutBuf();
           if (finished || promptCompleted) return;
           void waitPendingPermissionWrites(Math.min(500, drainMs)).finally(() => {
             if (finished || promptCompleted) return;
@@ -1333,8 +1431,8 @@ export class AcpExecutor implements Executor {
             if (timedOut) finish({ kind: 'timed_out' });
             else if (stopRequested) finish({ kind: 'stopped' });
             else {
-              killChild();
               finish({ kind: 'exited', code: 1 }, `${label} 执行出错：${err.message}`);
+              killChild();
             }
           });
         });

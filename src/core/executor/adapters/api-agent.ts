@@ -196,6 +196,16 @@ class AsyncEventQueue<T> implements AsyncIterable<T> {
   }
 }
 
+class FatalToolWriteError extends Error {
+  readonly causeErr: unknown;
+
+  constructor(message: string, causeErr: unknown) {
+    super(message);
+    this.name = 'FatalToolWriteError';
+    this.causeErr = causeErr;
+  }
+}
+
 /**
  * 内置通用 AI API 执行体（Stage 8A · ADR 0010）：
  * - 基于 Node 内置 fetch 兼容 OpenAI Compatible / Anthropic Messages / Google Gemini 三协议；
@@ -617,7 +627,15 @@ export class ApiAgentExecutor implements Executor {
                   isError: true,
                 };
               }
-              throw err;
+              const detail = err instanceof Error ? err.message : String(err);
+              const code =
+                typeof err === 'object' && err !== null && typeof (err as NodeJS.ErrnoException).code === 'string'
+                  ? (err as NodeJS.ErrnoException).code
+                  : undefined;
+              throw new FatalToolWriteError(
+                `写入文件「${rawPath}」时发生底层存储错误${code ? `（${code}）` : ''}：${detail}`,
+                err,
+              );
             }
             return { text: `Wrote ${path.relative(realCwd, resolved) || rawPath} (${content.length} chars).` };
           }
@@ -716,7 +734,15 @@ export class ApiAgentExecutor implements Executor {
                 isError: true,
               };
             }
-            throw err;
+            const detail = err instanceof Error ? err.message : String(err);
+            const code =
+              typeof err === 'object' && err !== null && typeof (err as NodeJS.ErrnoException).code === 'string'
+                ? (err as NodeJS.ErrnoException).code
+                : undefined;
+            throw new FatalToolWriteError(
+              `写入文件「${rawPath}」时发生底层存储错误${code ? `（${code}）` : ''}：${detail}`,
+              err,
+            );
           }
           return { text: `Updated ${path.relative(realCwd, resolved) || rawPath}.` };
         };
@@ -798,6 +824,9 @@ export class ApiAgentExecutor implements Executor {
               try {
                 result = await runTool(tc.name, tc.arguments);
               } catch (toolErr) {
+                if (toolErr instanceof FatalToolWriteError) {
+                  throw toolErr;
+                }
                 result = {
                   text: redactApiSecrets(toolErr instanceof Error ? toolErr.message : String(toolErr), secret),
                   isError: true,
@@ -838,7 +867,11 @@ export class ApiAgentExecutor implements Executor {
       } catch (err) {
         const msg = redactApiSecrets(err instanceof Error ? err.message : String(err), secret);
         queue.push({ type: 'message', text: msg, source: 'host' });
-        queue.push({ type: 'exit', outcome: { kind: 'spawn_error', message: msg }, denied });
+        if (err instanceof FatalToolWriteError) {
+          queue.push({ type: 'exit', outcome: { kind: 'exited', code: 1 }, denied });
+        } else {
+          queue.push({ type: 'exit', outcome: { kind: 'spawn_error', message: msg }, denied });
+        }
       } finally {
         queue.close();
       }

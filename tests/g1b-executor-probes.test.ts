@@ -1547,3 +1547,475 @@ describe('G1B-R4 · ACP 权限写排空超时、任务超时优先与子进程�
     expect(denied[0]!.description).toContain('未能完成写入确认');
   });
 });
+
+describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写保护', () => {
+  it('子进程已退出但 stdio 未关闭时调用 stop() 立即收敛并销毁三路管道；exit 后孤儿管道自动收口', async () => {
+    const dataDir = await makeTempDir('studio-g1b-r5-orphan-data-');
+    const workDir = await makeTempDir('studio-g1b-r5-orphan-work-');
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    const createHangingPipeChild = (onPrompt: (child: EventEmitter & {
+      stdout: PassThrough;
+      stderr: PassThrough;
+      stdin: Writable;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      kill: (sig?: NodeJS.Signals | number) => boolean;
+    }) => void) => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: null as unknown as Writable,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill: (_sig?: NodeJS.Signals | number) => true,
+      });
+      const send = (obj: Record<string, unknown>) => {
+        if (!child.stdout.destroyed) child.stdout.write(`${JSON.stringify(obj)}\n`);
+      };
+      child.stdin = new Writable({
+        write(chunk, _enc, cb) {
+          const msg = JSON.parse(chunk.toString('utf8')) as Record<string, unknown>;
+          cb();
+          if (msg.method === 'initialize') {
+            setImmediate(() => send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+          } else if (msg.method === 'session/new') {
+            setImmediate(() => send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-orphan' } }));
+          } else if (msg.method === 'session/prompt') {
+            setImmediate(() => onPrompt(child));
+          }
+        },
+      });
+      return child;
+    };
+
+    // 子场景 A：子进程已退出（exitCode=0）但孙进程继承 stdio 导致不发 close，调用 stop() 必须立即收敛并销毁三路 stdio
+    let childA!: ReturnType<typeof createHangingPipeChild>;
+    let promptEnteredResolve!: () => void;
+    const promptEntered = new Promise<void>((r) => {
+      promptEnteredResolve = r;
+    });
+    const execA = new AcpExecutor({
+      cliId: 'agy',
+      riskGate: store,
+      killGraceMs: 50,
+      permissionWriteDrainMs: 50,
+      spawnImpl: (() => {
+        childA = createHangingPipeChild((c) => {
+          c.exitCode = 0;
+          promptEnteredResolve();
+        });
+        return childA as unknown as ChildProcess;
+      }) as unknown as NonNullable<ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']>,
+    });
+
+    const runA = execA.start({ cwd: workDir, prompt: 'dead child with open stdio', capabilities: resolveCapabilities() });
+    const eventsAPromise = collectEvents(runA.events);
+    await promptEntered;
+    const t0 = Date.now();
+    await runA.stop();
+    const elapsed = Date.now() - t0;
+    const eventsA = await eventsAPromise;
+
+    expect(elapsed).toBeLessThan(1000);
+    const exitA = eventsA.find((e) => e.type === 'exit');
+    expect(exitA?.type === 'exit' && exitA.outcome.kind === 'stopped').toBe(true);
+    expect(childA.stdin.destroyed).toBe(true);
+    expect(childA.stdout.destroyed).toBe(true);
+    expect(childA.stderr.destroyed).toBe(true);
+
+    // 子场景 B：子进程触发 exit(1) 但不触发 close（未调用 stop），200ms 孤儿管道定时器应自动销毁 stdio 并收口
+    let childB!: ReturnType<typeof createHangingPipeChild>;
+    const execB = new AcpExecutor({
+      cliId: 'agy',
+      riskGate: store,
+      killGraceMs: 50,
+      permissionWriteDrainMs: 50,
+      spawnImpl: (() => {
+        childB = createHangingPipeChild((c) => {
+          c.exitCode = 1;
+          c.emit('exit', 1, null);
+        });
+        return childB as unknown as ChildProcess;
+      }) as unknown as NonNullable<ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']>,
+    });
+
+    const eventsB = await collectEvents(
+      execB.start({ cwd: workDir, prompt: 'orphan pipe after exit', capabilities: resolveCapabilities() }).events,
+    );
+    const exitB = eventsB.find((e) => e.type === 'exit');
+    expect(exitB?.type === 'exit' && exitB.outcome.kind === 'exited' && exitB.outcome.code === 1).toBe(true);
+    expect(childB.stdin.destroyed).toBe(true);
+    expect(childB.stdout.destroyed).toBe(true);
+    expect(childB.stderr.destroyed).toBe(true);
+  });
+
+  it('initialize / session/new 迟到握手触发 finish() 后，顽固子进程在 killGraceMs 到期后仍必收 SIGKILL', async () => {
+    const dataDir = await makeTempDir('studio-g1b-r5-kill-data-');
+    const workDir = await makeTempDir('studio-g1b-r5-kill-work-');
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    const runCase = async (phase: 'initialize' | 'session/new', trigger: 'timeout' | 'stop') => {
+      const signals: Array<NodeJS.Signals | number | undefined> = [];
+      let respondLate!: () => void;
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: null as unknown as Writable,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill(sig?: NodeJS.Signals | number) {
+          signals.push(sig);
+          if (sig === 'SIGKILL') {
+            child.signalCode = 'SIGKILL';
+            setImmediate(() => {
+              child.emit('exit', null, 'SIGKILL');
+              child.emit('close', null, 'SIGKILL');
+            });
+          }
+          return true;
+        },
+      });
+      const send = (obj: Record<string, unknown>) => {
+        if (!child.stdout.destroyed) child.stdout.write(`${JSON.stringify(obj)}\n`);
+      };
+      let phaseEnteredResolve!: () => void;
+      const phaseEntered = new Promise<void>((r) => {
+        phaseEnteredResolve = r;
+      });
+      child.stdin = new Writable({
+        write(chunk, _enc, cb) {
+          const msg = JSON.parse(chunk.toString('utf8')) as Record<string, unknown>;
+          cb();
+          if (msg.method === 'initialize') {
+            if (phase === 'initialize') {
+              respondLate = () => send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+              phaseEnteredResolve();
+            } else {
+              setImmediate(() => send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+            }
+          } else if (msg.method === 'session/new' && phase === 'session/new') {
+            respondLate = () => send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-late-kill' } });
+            phaseEnteredResolve();
+          }
+        },
+      });
+
+      const killGraceMs = 60;
+      const exec = new AcpExecutor({
+        cliId: 'agy',
+        riskGate: store,
+        killGraceMs,
+        permissionWriteDrainMs: 30,
+        spawnImpl: (() => child as unknown as ChildProcess) as unknown as NonNullable<
+          ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']
+        >,
+      });
+      const run = exec.start({
+        cwd: workDir,
+        prompt: `late ${phase} ${trigger}`,
+        timeoutMs: trigger === 'timeout' ? 25 : 2000,
+        capabilities: resolveCapabilities(),
+      });
+      const eventsPromise = collectEvents(run.events);
+
+      await phaseEntered;
+      if (trigger === 'stop') {
+        void run.stop();
+      } else {
+        await new Promise((r) => setTimeout(r, 35));
+      }
+      // 此时已发 SIGTERM 且尚在 killGraceMs 内，发送迟到握手响应触发 finish() 提前结单
+      expect(signals).toEqual(['SIGTERM']);
+      respondLate();
+      const events = await eventsPromise;
+      const exits = events.filter((e) => e.type === 'exit');
+      expect(exits).toHaveLength(1);
+      expect(
+        exits[0]?.type === 'exit' && exits[0].outcome.kind === (trigger === 'timeout' ? 'timed_out' : 'stopped'),
+      ).toBe(true);
+
+      // 等待超过 killGraceMs：即便 finish() 已完成，拒不退出的子进程仍必须收到 SIGKILL 且三路 stdio 被销毁
+      await new Promise((r) => setTimeout(r, killGraceMs + 60));
+      expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(child.stdin.destroyed).toBe(true);
+      expect(child.stdout.destroyed).toBe(true);
+      expect(child.stderr.destroyed).toBe(true);
+    };
+
+    await Promise.all([
+      runCase('initialize', 'timeout'),
+      runCase('initialize', 'stop'),
+      runCase('session/new', 'timeout'),
+      runCase('session/new', 'stop'),
+    ]);
+
+    // 正向对照：子进程在 SIGTERM 后于 killGraceMs 内正常退出（触发 exit），killTimer 应被清理且绝不补发 SIGKILL
+    const coopSignals: Array<NodeJS.Signals | number | undefined> = [];
+    const coopChild = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      stdin: null as unknown as Writable,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill(sig?: NodeJS.Signals | number) {
+        coopSignals.push(sig);
+        if (sig === 'SIGTERM') {
+          coopChild.signalCode = 'SIGTERM';
+          setImmediate(() => {
+            coopChild.emit('exit', null, 'SIGTERM');
+            coopChild.emit('close', null, 'SIGTERM');
+          });
+        }
+        return true;
+      },
+    });
+    let initReadyResolve!: () => void;
+    const initReady = new Promise<void>((r) => {
+      initReadyResolve = r;
+    });
+    coopChild.stdin = new Writable({
+      write(_chunk, _enc, cb) {
+        cb();
+        initReadyResolve();
+      },
+    });
+    const coopExec = new AcpExecutor({
+      cliId: 'agy',
+      riskGate: store,
+      killGraceMs: 50,
+      permissionWriteDrainMs: 30,
+      spawnImpl: (() => coopChild as unknown as ChildProcess) as unknown as NonNullable<
+        ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']
+      >,
+    });
+    const coopRun = coopExec.start({ cwd: workDir, prompt: 'coop stop', capabilities: resolveCapabilities() });
+    const coopEventsP = collectEvents(coopRun.events);
+    await initReady;
+    await coopRun.stop();
+    await coopEventsP;
+    await new Promise((r) => setTimeout(r, 90));
+    expect(coopSignals).toEqual(['SIGTERM']);
+  });
+
+  it('ENOSPC 写满保护：worktree-fs 0 字节及半途部分写入失败均完整保留 14 字节原文件，ApiAgentExecutor 以 code=1 硬失败退出', async () => {
+    const wt = await makeTempDir('studio-g1b-r5-enospc-wt-');
+    const originalText = 'Original text.'; // 恰好 14 字节
+    expect(Buffer.byteLength(originalText, 'utf8')).toBe(14);
+    const makeEnospc = () => Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+
+    // 1. 直接验证 worktree-fs：0 字节处写满失败，严禁前置 truncate(0)，原文件完整保留 14 字节
+    const fileZero = path.join(wt, 'zero-fail.txt');
+    await fs.writeFile(fileZero, originalText, 'utf8');
+    const origOpen = fs.open.bind(fs);
+    let truncateCalledOnZeroFail = false;
+    const spyZero = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === fileZero) {
+        fh.truncate = (async () => {
+          truncateCalledOnZeroFail = true;
+        }) as typeof fh.truncate;
+        fh.write = (async () => {
+          throw makeEnospc();
+        }) as unknown as typeof fh.write;
+      }
+      return fh;
+    }) as typeof fs.open);
+    await expect(
+      writeWorktreeTextFile(fileZero, 'Updated text.', { allowedRoots: [wt] }),
+    ).rejects.toMatchObject({ code: 'ENOSPC' });
+    spyZero.mockRestore();
+    expect(truncateCalledOnZeroFail).toBe(false);
+    expect(await fs.readFile(fileZero, 'utf8')).toBe(originalText);
+
+    // 2. 直接验证 worktree-fs：半途部分写入（先写入 6 字节，再抛 ENOSPC）后自动回滚，原文件完整恢复 14 字节
+    const filePartial = path.join(wt, 'partial-fail.txt');
+    await fs.writeFile(filePartial, originalText, 'utf8');
+    const spyPartial = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === filePartial) {
+        const origWrite = fh.write.bind(fh);
+        let writeCalls = 0;
+        fh.write = (async (buf: Uint8Array, offset?: number | null, length?: number | null, position?: number | null) => {
+          writeCalls += 1;
+          if (writeCalls === 1) {
+            return origWrite(buf, offset ?? 0, Math.min(6, length ?? buf.length), position ?? 0);
+          }
+          if (writeCalls === 2) {
+            throw makeEnospc();
+          }
+          return origWrite(buf, offset ?? 0, length ?? buf.length, position ?? 0);
+        }) as unknown as typeof fh.write;
+      }
+      return fh;
+    }) as typeof fs.open);
+    await expect(
+      writeWorktreeTextFile(filePartial, 'Updated longer content!', { allowedRoots: [wt] }),
+    ).rejects.toMatchObject({ code: 'ENOSPC' });
+    spyPartial.mockRestore();
+    expect(await fs.readFile(filePartial, 'utf8')).toBe(originalText);
+
+    // 3. 直接验证 worktree-fs：新建文件写失败时清理空文件，不遗留 0 字节脏文件
+    const fileNew = path.join(wt, 'brand-new-fail.txt');
+    const spyNew = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === fileNew) {
+        fh.write = (async () => {
+          throw makeEnospc();
+        }) as unknown as typeof fh.write;
+      }
+      return fh;
+    }) as typeof fs.open);
+    await expect(
+      writeWorktreeTextFile(fileNew, 'new content', { allowedRoots: [wt] }),
+    ).rejects.toMatchObject({ code: 'ENOSPC' });
+    spyNew.mockRestore();
+    await expect(fs.lstat(fileNew)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 4. ApiAgentExecutor edit_file 遇 0 字节 ENOSPC：立即以 code=1 硬失败退出且原文件保留 14 字节
+    const editTarget = path.join(wt, 'api-edit.txt');
+    await fs.writeFile(editTarget, originalText, 'utf8');
+    let editTurns = 0;
+    const editEndpoint = await startScriptedModelServer((step) => {
+      editTurns += 1;
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'edit-enospc',
+                      type: 'function',
+                      function: {
+                        name: 'edit_file',
+                        arguments: JSON.stringify({
+                          path: 'api-edit.txt',
+                          target: 'Original',
+                          replacement: 'Updated',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'should not reach' } }] } };
+    });
+
+    let editOpenCalls = 0;
+    const spyApiEdit = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === editTarget) {
+        editOpenCalls += 1;
+        if (editOpenCalls === 2) {
+          fh.write = (async () => {
+            throw makeEnospc();
+          }) as unknown as typeof fh.write;
+        }
+      }
+      return fh;
+    }) as typeof fs.open);
+    const editExec = new ApiAgentExecutor({
+      id: 'api:r5_edit_enospc',
+      displayName: 'R5 Edit ENOSPC',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint: editEndpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-r5-edit',
+    });
+    const editEvents = await collectEvents(editExec.start({ cwd: wt, prompt: 'edit with ENOSPC' }).events);
+    spyApiEdit.mockRestore();
+
+    expect(editTurns).toBe(1);
+    const editExit = editEvents.find((e) => e.type === 'exit');
+    expect(editExit?.type === 'exit' && editExit.outcome.kind === 'exited' && editExit.outcome.code === 1).toBe(true);
+    expect(editEvents.some((e) => e.type === 'message' && e.source === 'host' && e.text.includes('ENOSPC'))).toBe(true);
+    expect(await fs.readFile(editTarget, 'utf8')).toBe(originalText);
+
+    // 5. ApiAgentExecutor write_file 遇半途部分写入 ENOSPC：回滚保留 14 字节且立即以 code=1 硬失败退出
+    const writeTarget = path.join(wt, 'api-write.txt');
+    await fs.writeFile(writeTarget, originalText, 'utf8');
+    let writeTurns = 0;
+    const writeEndpoint = await startScriptedModelServer((step) => {
+      writeTurns += 1;
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'write-enospc',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({
+                          path: 'api-write.txt',
+                          content: 'Overwritten longer content!',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'should not reach' } }] } };
+    });
+
+    const spyApiWrite = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === writeTarget) {
+        const origWrite = fh.write.bind(fh);
+        let calls = 0;
+        fh.write = (async (buf: Uint8Array, offset?: number | null, length?: number | null, position?: number | null) => {
+          calls += 1;
+          if (calls === 1) return origWrite(buf, offset ?? 0, Math.min(6, length ?? buf.length), position ?? 0);
+          if (calls === 2) throw makeEnospc();
+          return origWrite(buf, offset ?? 0, length ?? buf.length, position ?? 0);
+        }) as unknown as typeof fh.write;
+      }
+      return fh;
+    }) as typeof fs.open);
+    const writeExec = new ApiAgentExecutor({
+      id: 'api:r5_write_enospc',
+      displayName: 'R5 Write ENOSPC',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint: writeEndpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-r5-write',
+    });
+    const writeEvents = await collectEvents(writeExec.start({ cwd: wt, prompt: 'write with ENOSPC' }).events);
+    spyApiWrite.mockRestore();
+
+    expect(writeTurns).toBe(1);
+    const writeExit = writeEvents.find((e) => e.type === 'exit');
+    expect(writeExit?.type === 'exit' && writeExit.outcome.kind === 'exited' && writeExit.outcome.code === 1).toBe(true);
+    expect(writeEvents.some((e) => e.type === 'message' && e.source === 'host' && e.text.includes('ENOSPC'))).toBe(true);
+    expect(await fs.readFile(writeTarget, 'utf8')).toBe(originalText);
+  });
+});
