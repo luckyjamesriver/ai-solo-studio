@@ -796,6 +796,27 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         }
       },
     }));
+    vi.doMock('../src/core/env/path.js', () => {
+      const makeLoc = (name: string, binPath = name) => ({
+        name,
+        path: binPath,
+        realPath: binPath,
+        dir: path.dirname(binPath),
+        via: 'path' as const,
+      });
+      return {
+        resolveTool: async (name: string) => (name === 'codex' ? null : makeLoc(name, name === 'node' ? process.execPath : name)),
+        resolveHostTools: async () => ({
+          tools: {
+            git: makeLoc('git'),
+            node: makeLoc('node', process.execPath),
+            npm: makeLoc('npm'),
+            codex: null,
+          },
+          supplementalDirs: [],
+        }),
+      };
+    });
 
     let importedRecordStore: typeof RecordStore | undefined;
     try {
@@ -1059,7 +1080,8 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
       vi.doUnmock('electron');
       vi.doUnmock('../src/core/persistence/volume.js');
       vi.doUnmock('../src/core/thinking/codex.js');
+      vi.doUnmock('../src/core/env/path.js');
       vi.resetModules();
     }
-  }, 30_000);
+  });
 });
