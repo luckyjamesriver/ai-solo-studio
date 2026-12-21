@@ -456,8 +456,14 @@ async function createController(dir: string): Promise<TaskController> {
   });
 }
 
-async function projectStatus(projectId: unknown) {
-  const entry = openProjects.setActive(projectId);
+type ProjectStatusTarget = {
+  id: string;
+  path: string;
+  name: string;
+  controller: TaskController;
+};
+
+async function buildProjectStatus(entry: ProjectStatusTarget) {
   const dir = entry.path;
   const repo = await G.isRepo(dir);
   const taskList = repo ? await entry.controller.listTasksRaw() : [];
@@ -481,6 +487,11 @@ async function projectStatus(projectId: unknown) {
   };
 }
 
+async function projectStatus(projectId: unknown) {
+  const entry = openProjects.setActive(projectId);
+  return buildProjectStatus(entry);
+}
+
 type OpenResult =
   | { kind: 'opened'; status: Awaited<ReturnType<typeof projectStatus>> }
   | { kind: 'needs_init'; name: string; path: string }
@@ -499,8 +510,10 @@ async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promis
   if (existing) {
     await recent().record(dir);
     if (isStale()) return { kind: 'cancelled' };
-    const status = await projectStatus(existing.id);
+    const status = await buildProjectStatus(existing);
     if (isStale()) return { kind: 'cancelled' };
+    if (!openProjects.has(existing.id)) return { kind: 'cancelled' };
+    openProjects.setActive(existing.id);
     return { kind: 'opened', status };
   }
 
@@ -518,6 +531,7 @@ async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promis
       recordStore = await ctrl.openRecordStore();
       inFlightState.store = recordStore;
     } catch (e) {
+      if (isStale()) return { kind: 'cancelled' };
       // 数据目录不在本地 APFS，或被另一个写入者占用：不打开这个项目，如实说明（不写任何数据）
       if (e instanceof VolumeNotSupportedError || e instanceof WriterLockedError) {
         return { kind: 'rejected', reason: e.message };
@@ -529,12 +543,19 @@ async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promis
     const rec = await recent().record(dir);
     if (isStale()) return { kind: 'cancelled' };
 
+    const status = await buildProjectStatus({
+      id: rec.id,
+      path: dir,
+      name: path.basename(dir),
+      controller: ctrl,
+    });
+    if (isStale()) return { kind: 'cancelled' };
+
     const racedExisting = openProjects.findByPath(dir);
     if (racedExisting) {
       if (racedExisting.recordStore === recordStore) adopted = true;
-      const status = await projectStatus(racedExisting.id);
-      if (isStale()) return { kind: 'cancelled' };
-      return { kind: 'opened', status };
+      openProjects.setActive(racedExisting.id);
+      return { kind: 'opened', status: { ...status, id: racedExisting.id, name: racedExisting.name } };
     }
 
     openProjects.open({
@@ -545,8 +566,6 @@ async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promis
       recordStore,
     });
     adopted = true;
-    const status = await projectStatus(rec.id);
-    if (isStale()) return { kind: 'cancelled' };
     return { kind: 'opened', status };
   } finally {
     inFlightState.count -= 1;

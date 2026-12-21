@@ -399,64 +399,22 @@ export async function writeWorktreeTextFile(
             await fs.unlink(tmpPath);
             return;
           } catch (unlinkErr) {
-            if (isEnoent(unlinkErr)) return;
-            let tmpSt: Awaited<ReturnType<typeof fs.lstat>> | null = null;
-            let targetSt: Awaited<ReturnType<typeof fs.lstat>> | null = null;
-            if (typeof fs.lstat === 'function') {
-              try {
-                tmpSt = await fs.lstat(tmpPath);
-              } catch (e) {
-                if (isEnoent(e)) return;
-                throw unlinkErr;
-              }
-              try {
-                targetSt = await fs.lstat(safeTarget);
-              } catch {
-                throw unlinkErr;
-              }
-            }
-            const isSameInode =
-              tmpSt !== null && targetSt !== null && tmpSt.dev === targetSt.dev && tmpSt.ino === targetSt.ino;
-            // 若目标文件已被并发进程替换为新 inode，绝不 rename 覆盖他方内容，直接重抛原 unlink 错误
-            if (typeof fs.lstat === 'function' && !isSameInode) {
-              throw unlinkErr;
-            }
-            try {
-              await fs.rename(tmpPath, safeTarget);
-              // POSIX rename(a, b) 对指向同一 inode 的硬链接是空操作（仍残留 nlink === 2）：
-              // 严格核查是否真实收敛为 nlink === 1；lstat 异常绝不静默放行。
+            if (isEnoent(unlinkErr)) {
               if (typeof fs.lstat === 'function') {
-                const afterTargetSt = await fs.lstat(safeTarget);
-                let afterTmpSt: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+                let targetSt: Awaited<ReturnType<typeof fs.lstat>> | null = null;
                 try {
-                  afterTmpSt = await fs.lstat(tmpPath);
-                } catch (e) {
-                  if (!isEnoent(e)) throw e;
+                  targetSt = await fs.lstat(safeTarget);
+                } catch (lstatErr) {
+                  if (!isEnoent(lstatErr)) throw lstatErr;
                 }
-                if (
-                  afterTmpSt !== null &&
-                  afterTargetSt.dev === afterTmpSt.dev &&
-                  afterTargetSt.ino === afterTmpSt.ino &&
-                  afterTargetSt.nlink > 1
-                ) {
-                  await fs.unlink(safeTarget);
-                  await fs.rename(tmpPath, safeTarget);
-                }
-                const finalSt = await fs.lstat(safeTarget);
-                if (finalSt.nlink > 1) {
-                  throw new Error('目标文件仍残留多重硬链接。');
+                if (targetSt !== null && targetSt.nlink > 1) {
+                  throw unlinkErr;
                 }
               }
               return;
-            } catch {
-              if (isSameInode && tmpSt !== null && typeof fs.lstat === 'function') {
-                const rollbackSt = await fs.lstat(safeTarget).catch(() => null);
-                if (rollbackSt !== null && rollbackSt.dev === tmpSt.dev && rollbackSt.ino === tmpSt.ino) {
-                  await fs.unlink(safeTarget).catch(() => undefined);
-                }
-              }
-              throw unlinkErr;
             }
+            // 绝不 rename、绝不触碰或删除 safeTarget，直接重抛原 unlinkErr（外层 catch 仅对 tmpPath 做 best-effort 清理）
+            throw unlinkErr;
           }
         }
       } else {

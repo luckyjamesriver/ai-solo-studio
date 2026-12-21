@@ -58,6 +58,11 @@ function isDotGitPath(p: string): boolean {
   return containsDotGit(p);
 }
 
+function isIgnorableGitMetaErr(err: unknown): boolean {
+  const code = typeof err === 'object' && err !== null ? (err as NodeJS.ErrnoException).code : undefined;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 function collectDotGitTargets(p: string, out: string[]): void {
   const pushUnique = (target: string) => {
     if (!out.includes(target)) out.push(target);
@@ -80,7 +85,8 @@ function collectDotGitTargets(p: string, out: string[]): void {
   }
   const dotGit = path.join(p, '.git');
   addCanonical(dotGit);
-  // 关联 Git worktree 的 `.git` 是指向真实 gitdir 的文本指针文件；同步解析 gitdir 与 commondir 并纳入写拒绝保护
+  // 关联 Git worktree 的 `.git` 是指向真实 gitdir 的文本指针文件；同步解析 gitdir 与 commondir 并纳入写拒绝保护。
+  // 仅忽略 ENOENT/ENOTDIR（非 Git 目录或无 commondir）；其他 I/O 错误（如 EIO/EACCES）按 fail-closed 直接上抛。
   try {
     const st = fs.lstatSync(dotGit);
     if (st.isFile() && st.size > 0 && st.size <= 4096) {
@@ -99,10 +105,14 @@ function collectDotGitTargets(p: string, out: string[]): void {
               addCanonical(path.resolve(resolvedGitDir, rawCommon));
             }
           }
-        } catch {}
+        } catch (commonErr) {
+          if (!isIgnorableGitMetaErr(commonErr)) throw commonErr;
+        }
       }
     }
-  } catch {}
+  } catch (dotGitErr) {
+    if (!isIgnorableGitMetaErr(dotGitErr)) throw dotGitErr;
+  }
 }
 
 export interface SeatbeltProfileOptions {

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -140,7 +141,7 @@ describe('G2A 回归 1 · Seatbelt 永久红线与 APFS 大小写 .git 保护', 
     expect(stdWithUpperGit).not.toContain(`(allow file-write* (subpath "${upperGitRoot}")`);
     expect(stdWithUpperGit).toContain(`(literal "${upperGitRoot}")`);
 
-    const fullWithUpperGit = buildSeatbeltProfile({
+      const fullWithUpperGit = buildSeatbeltProfile({
       cwd: upperGitRoot,
       capabilities: fullCaps,
       denyRead: [vSsh],
@@ -148,6 +149,50 @@ describe('G2A 回归 1 · Seatbelt 永久红线与 APFS 大小写 .git 保护', 
     });
     expect(fullWithUpperGit).toContain(`(deny file-write*`);
     expect(fullWithUpperGit).toContain(`(literal "${upperGitRoot}")`);
+
+    // 4. 读取工作树 .git 指针或 commondir 遇到非 ENOENT/ENOTDIR 的 EIO 时必须 fail-closed 上抛，runCommand 返回 unavailable
+    const repoEio = await makeGitRepo({ 'a.txt': 'a\n' });
+    const wtEio = path.join(root, 'wt-eio');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-eio', wtEio], { cwd: repoEio });
+    const wtDotGit = path.join(wtEio, '.git');
+    const wtCommonDir = path.join(repoEio, '.git', 'worktrees', 'wt-eio', 'commondir');
+    const origReadFileSync = fsSync.readFileSync.bind(fsSync);
+    const eioErr = Object.assign(new Error('EIO: git metadata unreadable'), { code: 'EIO' });
+
+    const spyDotGitEio = vi.spyOn(fsSync, 'readFileSync').mockImplementation(((p: Parameters<typeof fsSync.readFileSync>[0], ...rest: unknown[]) => {
+      if (String(p) === wtDotGit) throw eioErr;
+      return (origReadFileSync as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fsSync.readFileSync);
+    try {
+      expect(() =>
+        buildSeatbeltProfile({ cwd: wtEio, capabilities: fullCaps, denyRead: [vSsh], fullTrust: true }),
+      ).toThrow(/EIO/);
+    } finally {
+      spyDotGitEio.mockRestore();
+    }
+
+    const spyCommonEio = vi.spyOn(fsSync, 'readFileSync').mockImplementation(((p: Parameters<typeof fsSync.readFileSync>[0], ...rest: unknown[]) => {
+      if (String(p) === wtCommonDir) throw eioErr;
+      return (origReadFileSync as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fsSync.readFileSync);
+    try {
+      expect(() =>
+        buildSeatbeltProfile({ cwd: wtEio, capabilities: fullCaps, denyRead: [vSsh], fullTrust: true }),
+      ).toThrow(/EIO/);
+      const sbRunner = new SeatbeltSandboxRunner({ platform: 'darwin', command: process.execPath, denyRead: [vSsh] });
+      const resUnavailable = await sbRunner.runCommand({
+        cwd: wtEio,
+        argv: [process.execPath, '-e', 'process.exit(0)'],
+        env: {},
+        timeoutMs: 5000,
+        capabilities: fullCaps,
+        taskId: 'g2a-eio-failclosed',
+        fullTrustRecords: { get: async () => ({ fullTrustConfirmedAt: new Date().toISOString() }) },
+      });
+      expect(resUnavailable.status).toBe('unavailable');
+    } finally {
+      spyCommonEio.mockRestore();
+    }
   });
 
   const macIt = process.platform === 'darwin' ? it : it.skip;
@@ -282,64 +327,55 @@ describe('G2A 回归 2 · worktree-fs FIFO 非阻塞拒绝与 link 后 unlink �
     expect(elapsed).toBeLessThan(200);
   });
 
-  it('新建文件 link 后 unlink(tmpPath) 报 EIO 时收敛至 nlink === 1；双失败时回滚目标并重抛原 unlink 错误', async () => {
+  it('新建文件 link 后 unlink(tmpPath) 报 EIO 时原样上抛且不 rename/不触碰 safeTarget；ENOENT 且残留 nlink>1 时拒绝静默放行', async () => {
     const wt = await makeTempDir('studio-g2a-unlink-');
-    const listTmps = async () => (await fs.readdir(wt)).filter((n) => n.startsWith('.studio-wt-tmp-'));
     const origUnlink = fs.unlink.bind(fs);
+    const origLstat = fs.lstat.bind(fs);
 
-    // 场景 A：unlink(tmpPath) 报 EIO，自动通过 rename 收敛至单链接 nlink === 1 且无暂存残留
-    const targetRecover = path.join(wt, 'recovered.txt');
-    const spyUnlinkOnlyTmp = vi.spyOn(fs, 'unlink').mockImplementation(async (p) => {
-      if (path.basename(String(p)).startsWith('.studio-wt-tmp-')) {
-        throw Object.assign(new Error('EIO: tmp unlink failed'), { code: 'EIO' });
-      }
-      return origUnlink(p);
-    });
-    await writeWorktreeTextFile(targetRecover, 'recovered-ok', { allowedRoots: [wt] });
-    spyUnlinkOnlyTmp.mockRestore();
-
-    const stRecover = await fs.lstat(targetRecover);
-    expect(stRecover.nlink).toBe(1);
-    expect(await fs.readFile(targetRecover, 'utf8')).toBe('recovered-ok');
-    expect(await listTmps()).toEqual([]);
-
-    // 场景 B：unlink(tmpPath) 与 rename 双失败，必须回滚 safeTarget 并重抛原 unlink 错误（绝不残留 nlink === 2）
-    const targetDualFail = path.join(wt, 'dual-fail.txt');
+    // 场景 A：unlink(tmpPath) 报 EIO -> 原样重抛、绝不调用 rename、绝不触碰或删除 safeTarget
+    const targetEio = path.join(wt, 'unlink-eio.txt');
     const unlinkEio = Object.assign(new Error('EIO: primary unlink failed'), { code: 'EIO' });
-    const spyDualUnlink = vi.spyOn(fs, 'unlink').mockImplementation(async (p) => {
+    const renameSpyA = vi.spyOn(fs, 'rename');
+    const unlinkedPathsA: string[] = [];
+    const spyUnlinkA = vi.spyOn(fs, 'unlink').mockImplementation(async (p) => {
+      unlinkedPathsA.push(String(p));
       if (path.basename(String(p)).startsWith('.studio-wt-tmp-')) {
         throw unlinkEio;
       }
       return origUnlink(p);
     });
-    const spyDualRename = vi.spyOn(fs, 'rename').mockImplementation(async () => {
-      throw Object.assign(new Error('EIO: rename fallback failed'), { code: 'EIO' });
-    });
-
-    let caught: unknown;
+    let caughtA: unknown;
     try {
-      await writeWorktreeTextFile(targetDualFail, 'should-rollback', { allowedRoots: [wt] });
+      await writeWorktreeTextFile(targetEio, 'content-a', { allowedRoots: [wt] });
     } catch (e) {
-      caught = e;
+      caughtA = e;
     } finally {
-      spyDualUnlink.mockRestore();
-      spyDualRename.mockRestore();
+      spyUnlinkA.mockRestore();
+      renameSpyA.mockRestore();
     }
-    expect(caught).toBe(unlinkEio);
-    await expect(fs.lstat(targetDualFail)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(caughtA).toBe(unlinkEio);
+    expect(renameSpyA).not.toHaveBeenCalled();
+    expect(unlinkedPathsA).not.toContain(targetEio);
+    expect(await fs.readFile(targetEio, 'utf8')).toBe('content-a');
 
-    // 场景 C（P1-1）：link 成功后目标被外部进程原子替换为新 inode，同时 unlink(tmpPath) 报 EIO：
-    // 绝不可 rename 覆盖外部新文件，必须重抛原 unlink 错误并保留外部内容
+    // 场景 B（P1-1）：link 成功后目标被外部进程原子替换为新 inode，同时 unlink(tmpPath) 报 EIO：
+    // 绝不可 rename 覆盖外部新文件或删除 safeTarget，必须原样重抛原 unlink 错误并保留外部内容
     const targetReplaced = path.join(wt, 'replaced-by-other.txt');
     const replacedUnlinkErr = Object.assign(new Error('EIO: replaced unlink failed'), { code: 'EIO' });
+    const origRename = fs.rename.bind(fs);
     let replacedOnce = false;
+    let internalRenameCalls = 0;
+    const spyRenameB = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(from)).startsWith('.studio-wt-tmp-')) internalRenameCalls += 1;
+      return origRename(from, to);
+    });
     const spyReplacedUnlink = vi.spyOn(fs, 'unlink').mockImplementation(async (p) => {
       if (path.basename(String(p)).startsWith('.studio-wt-tmp-')) {
         if (!replacedOnce) {
           replacedOnce = true;
           const otherTmp = path.join(wt, 'external-save.tmp');
           await fs.writeFile(otherTmp, 'EXTERNAL_SAVED_CONTENT', 'utf8');
-          await fs.rename(otherTmp, targetReplaced);
+          await origRename(otherTmp, targetReplaced);
         }
         throw replacedUnlinkErr;
       }
@@ -352,38 +388,62 @@ describe('G2A 回归 2 · worktree-fs FIFO 非阻塞拒绝与 link 后 unlink �
       caughtReplaced = e;
     } finally {
       spyReplacedUnlink.mockRestore();
+      spyRenameB.mockRestore();
     }
     expect(caughtReplaced).toBe(replacedUnlinkErr);
+    expect(internalRenameCalls).toBe(0);
     expect(await fs.readFile(targetReplaced, 'utf8')).toBe('EXTERNAL_SAVED_CONTENT');
 
-    // 场景 D（P1-2）：unlink(tmpPath) 报 EIO 后 lstat 也报 EIO，绝不可将异常吞成 null 而静默放行 nlink === 2
+    // 场景 C（P2-5）：link 成功后 tmpPath 被并发改名导致 unlink(tmpPath) 报 ENOENT，但 safeTarget 仍为 nlink === 2：
+    // 必须拒绝静默放行并抛出该 ENOENT 错误
+    const targetRenamedTmp = path.join(wt, 'renamed-tmp.txt');
+    const strayHardlink = path.join(wt, 'stray-hardlink.txt');
+    let renamedTmpOnce = false;
+    const spyRenamedTmpUnlink = vi.spyOn(fs, 'unlink').mockImplementation(async (p) => {
+      if (path.basename(String(p)).startsWith('.studio-wt-tmp-') && !renamedTmpOnce) {
+        renamedTmpOnce = true;
+        await origRename(String(p), strayHardlink);
+      }
+      return origUnlink(p);
+    });
+    let caughtRenamedTmp: unknown;
+    try {
+      await writeWorktreeTextFile(targetRenamedTmp, 'nlink-two-guard', { allowedRoots: [wt] });
+    } catch (e) {
+      caughtRenamedTmp = e;
+    } finally {
+      spyRenamedTmpUnlink.mockRestore();
+    }
+    expect((caughtRenamedTmp as NodeJS.ErrnoException)?.code).toBe('ENOENT');
+    expect((await fs.lstat(targetRenamedTmp)).nlink).toBe(2);
+
+    // 场景 D（P2-5）：unlink(tmpPath) 报 ENOENT 后 lstat(safeTarget) 报非 ENOENT（EIO）时必须上抛 lstat 错
     const targetLstatFail = path.join(wt, 'lstat-eio.txt');
-    const lstatUnlinkErr = Object.assign(new Error('EIO: unlink before lstat fail'), { code: 'EIO' });
-    const origLstat = fs.lstat.bind(fs);
-    let hitTmpUnlink = false;
-    const spyLstatUnlink = vi.spyOn(fs, 'unlink').mockImplementation(async (p) => {
+    const lstatEioErr = Object.assign(new Error('EIO: lstat failed'), { code: 'EIO' });
+    let hitTmpEnoent = false;
+    const spyEnoentUnlink = vi.spyOn(fs, 'unlink').mockImplementation(async (p) => {
       if (path.basename(String(p)).startsWith('.studio-wt-tmp-')) {
-        hitTmpUnlink = true;
-        throw lstatUnlinkErr;
+        hitTmpEnoent = true;
+        throw Object.assign(new Error('ENOENT: tmp gone'), { code: 'ENOENT' });
       }
       return origUnlink(p);
     });
     const spyLstat = vi.spyOn(fs, 'lstat').mockImplementation(async (p, ...rest) => {
-      if (hitTmpUnlink && String(p) === targetLstatFail) {
-        throw Object.assign(new Error('EIO: lstat failed'), { code: 'EIO' });
+      if (hitTmpEnoent && String(p) === targetLstatFail) {
+        throw lstatEioErr;
       }
       return origLstat(p, ...rest);
     });
     let caughtLstatFail: unknown;
     try {
-      await writeWorktreeTextFile(targetLstatFail, 'should-not-silent-pass', { allowedRoots: [wt] });
+      await writeWorktreeTextFile(targetLstatFail, 'lstat-error-bubble', { allowedRoots: [wt] });
     } catch (e) {
       caughtLstatFail = e;
     } finally {
       spyLstat.mockRestore();
-      spyLstatUnlink.mockRestore();
+      spyEnoentUnlink.mockRestore();
     }
-    expect(caughtLstatFail).toBe(lstatUnlinkErr);
+    expect(caughtLstatFail).toBe(lstatEioErr);
   });
 });
 
@@ -547,6 +607,25 @@ describe('G2A 回归 4 · TaskController.modifyDiscussionRequirements 并发互�
     expect(t2After.state).toBe('planned');
     const allTasks = await ctl.listTasksRaw();
     expect(allTasks.filter((t) => t.request === '不应覆盖已计划任务')).toHaveLength(0);
+
+    // 3. 反序并发（P1-3）：setTaskExecutor 先挂起在 getVerifiedExecutors 时，并发 modifyDiscussionRequirements 与 savePlan 均立即报 MESSAGES.busy
+    const t3 = await ctl.create('反序并发任务 3');
+    holdEntered = new Promise<void>((r) => {
+      notifyEnteredHold = r;
+    });
+    gateMode = 'hold';
+    const setExecP = ctl.setTaskExecutor(t3.id, 'codex');
+    await holdEntered;
+    await expect(ctl.modifyDiscussionRequirements(t3.id, '反序并发修改')).rejects.toThrow(MESSAGES.busy);
+    await expect(
+      ctl.savePlan(t3.id, { goal: '反序并发保存计划', criteria: [], mode: 'standard', network: false }),
+    ).rejects.toThrow(MESSAGES.busy);
+    gateMode = 'pass';
+    releaseHold?.();
+    const t3After = await setExecP;
+    expect(t3After.id).toBe(t3.id);
+    expect(t3After.executorId).toBe('codex');
+    expect(t3After.state).toBe('draft');
   });
 });
 
@@ -558,6 +637,8 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
     const repoC = await makeGitRepo({ 'c.txt': 'c\n' });
     const repoD = await makeGitRepo({ 'd.txt': 'd\n' });
     const repoE = await makeGitRepo({ 'e.txt': 'e\n' });
+    const repoF = await makeGitRepo({ 'f.txt': 'f\n' });
+    const repoG = await makeGitRepo({ 'g.txt': 'g\n' });
     const nonGitDir = await makeTempDir('studio-g2a-nongit-');
 
     const handlers = new Map<string, (e: unknown, ...args: unknown[]) => Promise<unknown> | unknown>();
@@ -653,9 +734,10 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
 
     let importedRecordStore: typeof RecordStore | undefined;
     try {
-      const [{ RecentProjects }, persistenceMod] = await Promise.all([
+      const [{ RecentProjects }, persistenceMod, controllerMod] = await Promise.all([
         import('../src/core/app/recent.js'),
         import('../src/core/persistence/index.js'),
+        import('../src/core/app/task-controller.js'),
       ]);
       importedRecordStore = persistenceMod.RecordStore;
       await import('../src/main/index.js');
@@ -674,10 +756,25 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
       const closedStores = new Set<RecordStore>();
       const origStoreOpen = importedRecordStore.open.bind(importedRecordStore);
       const origStoreClose = importedRecordStore.prototype.close;
-      let failNextOpenDir: string | null = null;
+      const openFailGates = new Map<string, { entered: () => void; wait: Promise<void>; release: () => void }>();
+      const makeOpenFailGate = (studioRoot: string) => {
+        let entered!: () => void;
+        let release!: () => void;
+        const enteredP = new Promise<void>((r) => {
+          entered = r;
+        });
+        const wait = new Promise<void>((r) => {
+          release = r;
+        });
+        openFailGates.set(studioRoot, { entered, wait, release });
+        return { enteredP, release };
+      };
       const storeOpenSpy = vi.spyOn(importedRecordStore, 'open').mockImplementation(async (root, opts) => {
-        if (failNextOpenDir && root === failNextOpenDir) {
-          failNextOpenDir = null;
+        const failGate = openFailGates.get(root);
+        if (failGate) {
+          openFailGates.delete(root);
+          failGate.entered();
+          await failGate.wait;
           throw new persistenceMod.WriterLockedError(root, 'injected concurrent open failure');
         }
         const s = await origStoreOpen(root, opts);
@@ -689,6 +786,32 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
       ) {
         closedStores.add(this);
         return origStoreClose.call(this);
+      });
+
+      const origListTasksRaw = controllerMod.TaskController.prototype.listTasksRaw;
+      const statusGates = new Map<string, { entered: () => void; wait: Promise<void>; release: () => void }>();
+      const makeStatusGate = (repoPath: string) => {
+        let entered!: () => void;
+        let release!: () => void;
+        const enteredP = new Promise<void>((r) => {
+          entered = r;
+        });
+        const wait = new Promise<void>((r) => {
+          release = r;
+        });
+        statusGates.set(repoPath, { entered, wait, release });
+        return { enteredP, release };
+      };
+      const listTasksSpy = vi.spyOn(controllerMod.TaskController.prototype, 'listTasksRaw').mockImplementation(async function (
+        this: InstanceType<typeof controllerMod.TaskController>,
+      ) {
+        const g = statusGates.get(this.repoPath);
+        if (g) {
+          statusGates.delete(this.repoPath);
+          g.entered();
+          await g.wait;
+        }
+        return origListTasksRaw.call(this);
       });
 
       const origRecord = RecentProjects.prototype.record;
@@ -779,37 +902,62 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         expect(storeInit).toBeDefined();
         expect(closedStores.has(storeInit!)).toBe(true);
 
-        // 场景 D（P1-6）：同仓并发打开 repoE，旧请求已获 storeE 后取消、新请求随后在 openRecordStore 失败，storeE 仍必须被关闭
+        // 场景 D（P1-6 + P2-7）：使用显式进入屏障确保 reqE2 已进入 openRecordStore（count === 2）后再释放 reqE1；
+        // reqE1 取消时因 remaining > 0 暂不关闭 storeE，随后 reqE2 抛 WriterLockedError 后由最后一个离开者关闭 storeE
         const gateE = makeGate(repoE);
         pickedDir = repoE;
         const reqE1 = choose(fakeEvent) as Promise<{ kind: string }>;
         await gateE.enteredP;
         const storeE = openedByRoot.get(path.join(repoE, '.studio'));
         expect(storeE).toBeDefined();
-        failNextOpenDir = path.join(repoE, '.studio');
+        const openGateE2 = makeOpenFailGate(path.join(repoE, '.studio'));
         const reqE2 = choose(fakeEvent) as Promise<{ kind: string }>;
+        await openGateE2.enteredP;
         gateE.release();
         expect(await reqE1).toEqual({ kind: 'cancelled' });
+        expect(closedStores.has(storeE!)).toBe(false);
+        openGateE2.release();
         expect((await reqE2).kind).toBe('rejected');
         expect(closedStores.has(storeE!)).toBe(true);
 
-        // 场景 E：打开 repoD 期间窗口关闭，应取消并释放 repoD/.studio 的 RecordStore 租约
+        // 场景 F（P2-6）：过期请求在 openRecordStore 抛 WriterLockedError 时应返回 cancelled 而非 rejected
+        const openGateF = makeOpenFailGate(path.join(repoF, '.studio'));
+        pickedDir = repoF;
+        const reqF1 = choose(fakeEvent) as Promise<{ kind: string }>;
+        await openGateF.enteredP;
+        pickedDir = repoB;
+        const resB3 = (await choose(fakeEvent)) as { kind: string; status?: { path: string } };
+        expect(resB3.kind).toBe('opened');
+        openGateF.release();
+        expect(await reqF1).toEqual({ kind: 'cancelled' });
+
+        // 场景 E + G（P1-4）：状态查询（buildProjectStatus）期间窗口关闭，返回 cancelled 且不残留 openProjects 条目与 RecordStore 租约
         const gateD = makeGate(repoD);
         pickedDir = repoD;
         const reqD = choose(fakeEvent) as Promise<{ kind: string }>;
         await gateD.enteredP;
+        const statusGateG = makeStatusGate(repoG);
+        pickedDir = repoG;
+        const reqG = choose(fakeEvent) as Promise<{ kind: string }>;
+        await statusGateG.enteredP;
 
         mainWin.emitClosed();
         gateD.release();
-        const resD = await reqD;
-        expect(resD).toEqual({ kind: 'cancelled' });
+        statusGateG.release();
+        expect(await reqD).toEqual({ kind: 'cancelled' });
+        expect(await reqG).toEqual({ kind: 'cancelled' });
 
-        const openAfterD = (await listOpen(fakeEvent)) as Array<{ id: string; path: string }>;
-        expect(openAfterD.map((p) => p.path)).not.toContain(repoD);
+        const openAfterClose = (await listOpen(fakeEvent)) as Array<{ id: string; path: string }>;
+        expect(openAfterClose.map((p) => p.path)).not.toContain(repoD);
+        expect(openAfterClose.map((p) => p.path)).not.toContain(repoG);
         const storeD = openedByRoot.get(path.join(repoD, '.studio'));
+        const storeG = openedByRoot.get(path.join(repoG, '.studio'));
         expect(storeD).toBeDefined();
+        expect(storeG).toBeDefined();
         expect(closedStores.has(storeD!)).toBe(true);
+        expect(closedStores.has(storeG!)).toBe(true);
       } finally {
+        listTasksSpy.mockRestore();
         storeCloseSpy.mockRestore();
         storeOpenSpy.mockRestore();
         recordSpy.mockRestore();
