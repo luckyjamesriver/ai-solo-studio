@@ -33,10 +33,20 @@ export interface FileIdentity {
 export interface WriteWorktreeOptions {
   allowedRoots?: readonly string[];
   expectedIdentity?: FileIdentity;
+  signal?: AbortSignal;
 }
 
 function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error('写入操作已中止。') as NodeJS.ErrnoException;
+    err.name = 'AbortError';
+    err.code = 'ABORT_ERR';
+    throw err;
+  }
 }
 
 /**
@@ -57,6 +67,9 @@ export async function writeWorktreeTextFile(
     : ((optsOrRoots ?? {}) as WriteWorktreeOptions);
   const allowedRoots = opts.allowedRoots;
   const expectedIdentity = opts.expectedIdentity;
+  const signal = opts.signal;
+
+  assertNotAborted(signal);
 
   if (!targetAbs || !path.isAbsolute(targetAbs) || targetAbs.includes('\0')) {
     throw new WorktreeSecurityError('INVALID_PATH', '非法的任务副本写入路径。');
@@ -70,16 +83,18 @@ export async function writeWorktreeTextFile(
     throw new WorktreeSecurityError('INVALID_PATH', '非法的目标文件名。');
   }
 
-  let resolvedAllowedRoots: string[] | undefined;
+  // 直接将传入的 allowedRoots 视为启动时已钉死的物理规范根，严禁在写入期重新 realpath（防目录改向 TOCTOU 越权写入）
+  let pinnedAllowedRoots: string[] | undefined;
   if (allowedRoots && allowedRoots.length > 0) {
-    try {
-      resolvedAllowedRoots = await Promise.all(allowedRoots.map((r) => resolveRealOrNearestParent(r)));
-    } catch (err) {
-      throw new WorktreeSecurityError(
-        'BOUNDARY_VIOLATION',
-        `无法核验允许写入根目录（${(err as NodeJS.ErrnoException).code ?? 'ERROR'}），已拒绝写入。`,
-      );
-    }
+    pinnedAllowedRoots = allowedRoots.map((r) => {
+      if (!r || !path.isAbsolute(r) || r.includes('\0')) {
+        throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '非法的允许写入根目录，已拒绝写入。');
+      }
+      if (containsDotGit(r)) {
+        throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '允许写入根目录包含 .git，已拒绝写入。');
+      }
+      return r;
+    });
   }
 
   // 1. 建目录/打开前逐级核验父目录物理路径边界
@@ -95,11 +110,12 @@ export async function writeWorktreeTextFile(
   if (containsDotGit(resolvedParent)) {
     throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '目标祖先目录包含 .git，已拒绝写入。');
   }
-  if (resolvedAllowedRoots && !resolvedAllowedRoots.some((r) => isInsideRoot(resolvedParent, r))) {
+  if (pinnedAllowedRoots && !pinnedAllowedRoots.some((r) => isInsideRoot(resolvedParent, r))) {
     throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '目标祖先目录超出允许的可写范围，已拒绝创建目录或写入。');
   }
 
-  // 2. 编辑已有文件（expectedIdentity）严禁创建父目录；新建/覆盖文件建目录后再次复核真实父目录边界
+  // 2. 编辑已有文件（expectedIdentity）严禁创建父目录；新建/覆盖文件建目录前校验取消并复核真实父目录边界
+  assertNotAborted(signal);
   let realParent: string;
   if (expectedIdentity) {
     try {
@@ -120,11 +136,12 @@ export async function writeWorktreeTextFile(
   if (containsDotGit(realParent)) {
     throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '目标真实父目录包含 .git，已拒绝写入。');
   }
-  if (resolvedAllowedRoots && !resolvedAllowedRoots.some((r) => isInsideRoot(realParent, r))) {
+  if (pinnedAllowedRoots && !pinnedAllowedRoots.some((r) => isInsideRoot(realParent, r))) {
     throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '目标真实父目录超出允许的可写范围，已拒绝写入。');
   }
 
-  // 3. 以 O_NOFOLLOW 打开（不先截断；expectedIdentity 时禁止 O_CREAT），核验普通文件、非硬链接与文件身份后再截断写入
+  // 3. 打开前校验取消；以 O_NOFOLLOW 打开（不先截断；expectedIdentity 时禁止 O_CREAT），核验普通文件、非硬链接与文件身份后再截断写入
+  assertNotAborted(signal);
   const safeTarget = path.join(realParent, baseName);
   const flags = expectedIdentity
     ? fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0)
@@ -156,6 +173,8 @@ export async function writeWorktreeTextFile(
     if (expectedIdentity && (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)) {
       throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间发生身份变化，已拒绝写入。');
     }
+    // 截断与写盘前最后一道取消检查：一旦进入 truncate(0) 即完整落盘，绝不留下半截断空文件
+    assertNotAborted(signal);
     await fh.truncate(0);
     await fh.writeFile(content, 'utf8');
   } finally {

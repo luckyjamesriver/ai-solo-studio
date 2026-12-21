@@ -1041,3 +1041,292 @@ describe('G1B 根因 4 · TaskRunner 额外目录物理身份一致性（开工�
     expect(acpEvents.some((e) => e.type === 'isolation')).toBe(false);
   });
 });
+
+describe('G1B-FINAL · 真实竞态收口探针（固定授权根 / 落盘前取消 / ACP 异步写错排空）', () => {
+  it('worktree-fs 钉死 allowedRoots：目标校验后额外目录改向为符号链接时拒写，零越权落盘', async () => {
+    const wt = await makeTempDir('studio-g1b-pin-wt-');
+    const dirA = await makeTempDir('studio-g1b-pin-a-');
+    const dirB = await makeTempDir('studio-g1b-pin-b-');
+
+    // 1. 直接调用 worktree-fs：将 dirA 改为指向 dirB 的符号链接后，已钉死的 allowedRoots=[wt, dirA] 必须拒绝写入 dirB
+    await fs.rm(dirA, { recursive: true, force: true });
+    await fs.symlink(dirB, dirA);
+    await expect(
+      writeWorktreeTextFile(path.join(dirA, 'escaped.txt'), 'HACK', { allowedRoots: [wt, dirA] }),
+    ).rejects.toMatchObject({ name: 'WorktreeSecurityError', code: 'BOUNDARY_VIOLATION' });
+    await expect(fs.lstat(path.join(dirB, 'escaped.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 2. ApiAgentExecutor 端到端竞态：启动时 dirA2 为合法物理目录，在目标校验通过后、writeWorktreeTextFile 写盘前被改向至 dirB2
+    const dirA2 = await makeTempDir('studio-g1b-pin-a2-');
+    const dirB2 = await makeTempDir('studio-g1b-pin-b2-');
+    const targetInA2 = path.join(dirA2, 'sub', 'out.txt');
+    let swapped = false;
+    const origMkdir = fs.mkdir.bind(fs);
+    const origLstat = fs.lstat.bind(fs);
+    let targetValidated = false;
+    vi.spyOn(fs, 'lstat').mockImplementation((async (p: Parameters<typeof fs.lstat>[0], ...rest: unknown[]) => {
+      const pStr = String(p);
+      // ApiAgentExecutor.runTool 对 targetInA2 做第一次 resolveFromBase 后，在下一次进入 worktree-fs 解析 dirA2 前完成改向
+      if (pStr === path.join(dirA2, 'sub')) {
+        targetValidated = true;
+      } else if (targetValidated && !swapped && pStr === dirA2) {
+        swapped = true;
+        await fs.rm(dirA2, { recursive: true, force: true });
+        await fs.symlink(dirB2, dirA2);
+      }
+      return (origLstat as (...a: unknown[]) => Promise<Awaited<ReturnType<typeof fs.lstat>>>)(p, ...rest);
+    }) as typeof fs.lstat);
+    vi.spyOn(fs, 'mkdir').mockImplementation((async (p: Parameters<typeof fs.mkdir>[0], ...rest: unknown[]) => {
+      return (origMkdir as (...a: unknown[]) => Promise<Awaited<ReturnType<typeof fs.mkdir>>>)(p, ...rest);
+    }) as typeof fs.mkdir);
+
+    let toolReply = '';
+    const endpoint = await startScriptedModelServer((step, body) => {
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'w-pin',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({ path: targetInA2, content: 'SHOULD_NOT_WRITE_TO_B2' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+      for (const m of msgs) {
+        if (m.role === 'tool' && m.tool_call_id === 'w-pin') toolReply = String(m.content ?? '');
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'done' } }] } };
+    });
+
+    const exec = new ApiAgentExecutor({
+      id: 'api:g1b_pin',
+      displayName: 'G1B Pin API',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-g1b-pin',
+    });
+
+    const events = await collectEvents(
+      exec.start({ cwd: wt, prompt: 'write to extra', capabilities: resolveCapabilities({ extraWritableDirs: [dirA2] }) }).events,
+    );
+    expect(swapped).toBe(true);
+    expect(toolReply).toContain('PERMISSION_DENIED');
+    expect(events.filter((e) => e.type === 'blocked')).toHaveLength(1);
+    const exitEv = events.find((e) => e.type === 'exit');
+    expect(exitEv?.type === 'exit' && (exitEv.denied?.length ?? 0) === 1).toBe(true);
+    await expect(fs.lstat(path.join(dirB2, 'sub', 'out.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('worktree-fs 与 ApiAgentExecutor：写入截断前触发 AbortSignal/stop() 时零截断、零修改原文件', async () => {
+    const wt = await makeTempDir('studio-g1b-abort-wt-');
+    const target = path.join(wt, 'keep.txt');
+    await fs.writeFile(target, 'ORIGINAL_DATA_INTACT', 'utf8');
+
+    // 1. 直接验证 worktree-fs：在 fh.stat() 返回期间（fh.truncate(0) 之前）触发 AbortSignal
+    const ac = new AbortController();
+    const origOpen = fs.open.bind(fs);
+    let abortedInStat = false;
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === target) {
+        const origStat = fh.stat.bind(fh);
+        fh.stat = (async (...statArgs: Parameters<typeof fh.stat>) => {
+          const st = await origStat(...statArgs);
+          if (!abortedInStat) {
+            abortedInStat = true;
+            ac.abort();
+          }
+          return st;
+        }) as typeof fh.stat;
+      }
+      return fh;
+    }) as typeof fs.open);
+
+    await expect(
+      writeWorktreeTextFile(target, 'SHOULD_NOT_TRUNCATE', { allowedRoots: [wt], signal: ac.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError', code: 'ABORT_ERR' });
+    expect(abortedInStat).toBe(true);
+    expect(await fs.readFile(target, 'utf8')).toBe('ORIGINAL_DATA_INTACT');
+    openSpy.mockRestore();
+
+    // 2. ApiAgentExecutor edit_file 端到端：在 writeWorktreeTextFile 的 fh.stat() 期间触发 runHandle.stop()
+    const target2 = path.join(wt, 'edit-keep.txt');
+    await fs.writeFile(target2, 'EDIT_ORIGINAL_VALUE', 'utf8');
+    const endpoint = await startScriptedModelServer((step) => {
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'e-pre-trunc',
+                      type: 'function',
+                      function: {
+                        name: 'edit_file',
+                        arguments: JSON.stringify({
+                          path: 'edit-keep.txt',
+                          target: 'EDIT_ORIGINAL_VALUE',
+                          replacement: 'SHOULD_NOT_APPLY',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'done' } }] } };
+    });
+
+    const exec = new ApiAgentExecutor({
+      id: 'api:g1b_pre_trunc',
+      displayName: 'G1B Pre-Truncate API',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-g1b-pre-trunc',
+    });
+    const runHandle = exec.start({ cwd: wt, prompt: 'edit with pre-truncate stop' });
+
+    let openCount = 0;
+    let stoppedInWriteStat = false;
+    vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (String(p) === target2) {
+        openCount += 1;
+        // 第 1 次 open 为 edit_file 只读，第 2 次 open 为 writeWorktreeTextFile 写入打开
+        if (openCount === 2) {
+          const origStat = fh.stat.bind(fh);
+          fh.stat = (async (...statArgs: Parameters<typeof fh.stat>) => {
+            const st = await origStat(...statArgs);
+            if (!stoppedInWriteStat) {
+              stoppedInWriteStat = true;
+              await runHandle.stop();
+            }
+            return st;
+          }) as typeof fh.stat;
+        }
+      }
+      return fh;
+    }) as typeof fs.open);
+
+    const events = await collectEvents(runHandle.events);
+    expect(stoppedInWriteStat).toBe(true);
+    const exitEv = events.find((e) => e.type === 'exit');
+    expect(exitEv?.type === 'exit' && exitEv.outcome.kind === 'stopped').toBe(true);
+    expect(await fs.readFile(target2, 'utf8')).toBe('EDIT_ORIGINAL_VALUE');
+  });
+
+  it('AcpExecutor 权限回复异步写错晚于 session/prompt 返回触发时，仍先记入 blocked=1、denied=1 再退出', async () => {
+    const dataDir = await makeTempDir('studio-g1b-acp-async-data-');
+    const workDir = await makeTempDir('studio-g1b-acp-async-work-');
+    const scriptDir = await makeTempDir('studio-g1b-acp-async-script-');
+
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    // 真实子进程收到 session/prompt 后先销毁自身 stdin（关闭管道读端），随后在同一次 stdout 写入中连续发出
+    // session/request_permission 与 session/prompt 完成响应，触发父进程先收到 promptRes、后收到异步 EPIPE 写错回调的真实竞态
+    const lateErrScript = path.join(scriptDir, 'fake-acp-late-write-err.mjs');
+    await fs.writeFile(
+      lateErrScript,
+      [
+        "import fs from 'node:fs';",
+        'function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }',
+        "let buf = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (d) => {",
+        '  buf += d;',
+        '  let i;',
+        "  while ((i = buf.indexOf('\\n')) >= 0) {",
+        '    const line = buf.slice(0, i).trim();',
+        '    buf = buf.slice(i + 1);',
+        '    if (!line) continue;',
+        '    const m = JSON.parse(line);',
+        "    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });",
+        "    else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's-late' } });",
+        "    else if (m.method === 'session/prompt') {",
+        '      const promptId = m.id;',
+        '      const permReq = JSON.stringify({',
+        "        jsonrpc: '2.0',",
+        "        id: 'perm-late-epipe',",
+        "        method: 'session/request_permission',",
+        '        params: {',
+        "          sessionId: 's-late',",
+        `          toolCall: { kind: 'edit', title: 'safe edit', locations: [{ path: ${JSON.stringify(path.join(workDir, 'ok.txt'))} }] },`,
+        "          options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'reject-once', kind: 'reject_once' }],",
+        '        },',
+        '      });',
+        "      const promptDone = JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });",
+        '      process.stdin.pause();',
+        '      try { fs.closeSync(0); } catch {}',
+        '      process.stdout.write(permReq + "\\n" + promptDone + "\\n");',
+        '      setTimeout(() => process.exit(0), 100);',
+        '    }',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const exec = new AcpExecutor({
+      cliId: 'agy',
+      command: process.execPath,
+      prefixArgs: [lateErrScript],
+      riskGate: store,
+    });
+    const events = await collectEvents(
+      exec.start({ cwd: workDir, prompt: 'trigger late async write err', capabilities: resolveCapabilities() }).events,
+    );
+
+    const blocked = events.filter((e) => e.type === 'blocked');
+    expect(blocked).toHaveLength(1);
+    const exitEv = events.find((e) => e.type === 'exit');
+    expect(exitEv?.type === 'exit' && exitEv.outcome.kind === 'exited' && exitEv.outcome.code === 0).toBe(true);
+    const denied = exitEv?.type === 'exit' ? (exitEv.denied ?? []) : [];
+    expect(denied).toHaveLength(1);
+    expect(denied[0]!.risk).toBe('high');
+
+    const card = buildCard({
+      exit: { kind: 'exited', code: 0 },
+      changes: [{ path: 'ok.txt', status: 'added', additions: 1, deletions: 0 }],
+      checks: [],
+      criteria: [],
+      overallConfirmed: true,
+      previewed: true,
+      denied,
+      deniedAcks: denied.map(() => false),
+    });
+    expect(card.readyToSave).toBe(false);
+    expect(card.items.find((i) => i.key === 'denied')?.status).toBe('pending_user');
+  });
+});

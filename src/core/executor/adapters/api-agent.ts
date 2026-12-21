@@ -606,8 +606,11 @@ export class ApiAgentExecutor implements Executor {
               return { text: 'Operation aborted.', isError: true };
             }
             try {
-              await writeWorktreeTextFile(resolved, content, { allowedRoots: writableRoots });
+              await writeWorktreeTextFile(resolved, content, { allowedRoots: writableRoots, signal: ac.signal });
             } catch (err) {
+              if (err instanceof Error && (err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ABORT_ERR')) {
+                return { text: 'Operation aborted.', isError: true };
+              }
               if (err instanceof WorktreeSecurityError) {
                 return {
                   text: recordDenied({ kind: 'write_file', paths: [rawPath], description: err.message, risk: 'high' }),
@@ -698,8 +701,15 @@ export class ApiAgentExecutor implements Executor {
             return { text: 'Operation aborted.', isError: true };
           }
           try {
-            await writeWorktreeTextFile(resolved, updated, { allowedRoots: writableRoots, expectedIdentity: identity });
+            await writeWorktreeTextFile(resolved, updated, {
+              allowedRoots: writableRoots,
+              expectedIdentity: identity,
+              signal: ac.signal,
+            });
           } catch (err) {
+            if (err instanceof Error && (err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ABORT_ERR')) {
+              return { text: 'Operation aborted.', isError: true };
+            }
             if (err instanceof WorktreeSecurityError) {
               return {
                 text: recordDenied({ kind: 'write_file', paths: [rawPath], description: err.message, risk: 'high' }),

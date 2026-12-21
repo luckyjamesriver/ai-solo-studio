@@ -896,25 +896,65 @@ export class AcpExecutor implements Executor {
     let stopRequested = false;
     let timedOut = false;
     let finished = false;
+    let promptCompleted = false;
     let sessionId: string | null = null;
     let nextRpcId = 1;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     const pendingRpc = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
+    const pendingPermissionWrites = new Set<Promise<void>>();
     let resolveDone!: () => void;
     const done = new Promise<void>((r) => (resolveDone = r));
 
-    const writeMsg = (obj: Record<string, unknown>, onAsyncError?: (err: Error) => void): AcpWriteResult => {
+    const writeMsg = (
+      obj: Record<string, unknown>,
+      onAsyncError?: (err: Error) => void,
+      trackCompletion = false,
+    ): AcpWriteResult => {
       if (!child?.stdin || !child.stdin.writable || child.stdin.destroyed) {
         return { ok: false, error: 'ACP 子进程输入管道不可写' };
       }
+      let settle: (() => void) | undefined;
+      let donePromise: Promise<void> | undefined;
+      if (trackCompletion) {
+        donePromise = new Promise<void>((resolve) => {
+          settle = resolve;
+        });
+        pendingPermissionWrites.add(donePromise);
+        void donePromise.finally(() => {
+          if (donePromise) pendingPermissionWrites.delete(donePromise);
+        });
+      }
       try {
         child.stdin.write(`${JSON.stringify(obj)}\n`, (err) => {
-          if (err && onAsyncError) onAsyncError(err);
+          try {
+            if (err && onAsyncError) onAsyncError(err);
+          } finally {
+            settle?.();
+          }
         });
         return { ok: true };
       } catch (err) {
+        settle?.();
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    };
+
+    const waitPendingPermissionWrites = async (maxWaitMs = 2000): Promise<void> => {
+      if (pendingPermissionWrites.size === 0) return;
+      const deadline = Date.now() + maxWaitMs;
+      while (pendingPermissionWrites.size > 0) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const snapshot = [...pendingPermissionWrites];
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          Promise.allSettled(snapshot),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
       }
     };
 
@@ -1099,8 +1139,9 @@ export class AcpExecutor implements Executor {
               realExtras,
               caps,
               ...(runtimeDenyRoots ? { denyRoots: runtimeDenyRoots } : {}),
-              writeMsg,
+              writeMsg: (obj, onAsyncError) => writeMsg(obj, onAsyncError, true),
               onBlocked: (op) => {
+                if (finished) return;
                 denied.push(op);
                 ch.push({ type: 'blocked', operation: op });
               },
@@ -1163,11 +1204,14 @@ export class AcpExecutor implements Executor {
         });
         child.on('close', (code, signal) => {
           if (stdoutBuf.trim()) onLine(stdoutBuf.trim());
-          if (finished) return;
-          if (timedOut) finish({ kind: 'timed_out' });
-          else if (stopRequested) finish({ kind: 'stopped' });
-          else if (signal) finish({ kind: 'signaled', signal }, `${label} 进程被信号终止。`);
-          else finish({ kind: 'exited', code: code && code !== 0 ? code : 1 }, `${label} 在任务结束前退出（退出码 ${code}）。`);
+          if (finished || promptCompleted) return;
+          void waitPendingPermissionWrites(500).finally(() => {
+            if (finished || promptCompleted) return;
+            if (timedOut) finish({ kind: 'timed_out' });
+            else if (stopRequested) finish({ kind: 'stopped' });
+            else if (signal) finish({ kind: 'signaled', signal }, `${label} 进程被信号终止。`);
+            else finish({ kind: 'exited', code: code && code !== 0 ? code : 1 }, `${label} 在任务结束前退出（退出码 ${code}）。`);
+          });
         });
 
         (async () => {
@@ -1184,17 +1228,21 @@ export class AcpExecutor implements Executor {
             sessionId,
             prompt: [{ type: 'text', text: opts.prompt }],
           });
+          promptCompleted = true;
+          await waitPendingPermissionWrites();
           const stopReason = typeof promptRes?.stopReason === 'string' ? promptRes.stopReason : 'end_turn';
           if (stopRequested) finish({ kind: 'stopped' });
           else if (stopReason === 'cancelled') finish({ kind: 'stopped' });
           else finish({ kind: 'exited', code: 0 });
         })().catch((err: Error) => {
-          if (stopRequested) finish({ kind: 'stopped' });
-          else if (timedOut) finish({ kind: 'timed_out' });
-          else if (!finished) {
-            killChild();
-            finish({ kind: 'exited', code: 1 }, `${label} 执行出错：${err.message}`);
-          }
+          void waitPendingPermissionWrites(500).finally(() => {
+            if (stopRequested) finish({ kind: 'stopped' });
+            else if (timedOut) finish({ kind: 'timed_out' });
+            else if (!finished) {
+              killChild();
+              finish({ kind: 'exited', code: 1 }, `${label} 执行出错：${err.message}`);
+            }
+          });
         });
       } catch (outerErr) {
         const msg = outerErr instanceof Error ? outerErr.message : String(outerErr);
