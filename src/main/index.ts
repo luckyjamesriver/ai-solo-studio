@@ -182,20 +182,25 @@ async function getVerifiedExecutorsForMain(
   onlyIfEnabled = false,
   opts: { strictProbes?: boolean } = {},
 ) {
-  let probeError: unknown = null;
+  const strict = opts.strictProbes === true;
+  let hasProbeError = false;
+  let probeError: unknown;
   const [codex, profiles, subscriptions] = await Promise.all([
-    detectCodexAvailability(explicitCodexCmd, { strict: opts.strictProbes === true }),
+    detectCodexAvailability(explicitCodexCmd, { strict }),
     providerProfileStore().listProfiles(),
     subscriptionCliStore().listViews(async (cliId) => {
       try {
         return await probeSubscriptionCli(cliId, { onlyIfEnabled });
       } catch (err) {
-        if (opts.strictProbes && probeError === null) probeError = err;
+        if (strict && !hasProbeError) {
+          hasProbeError = true;
+          probeError = err;
+        }
         throw err;
       }
     }),
   ]);
-  if (opts.strictProbes && probeError !== null) {
+  if (strict && hasProbeError) {
     throw probeError;
   }
   return {
@@ -308,8 +313,8 @@ async function createController(dir: string): Promise<TaskController> {
   return new TaskController({
     repo: dir,
     makeExecutor: () => new CodexExecutor({ command: codexPath }),
-    getVerifiedExecutors: async () =>
-      (await getVerifiedExecutorsForMain(codexPath, true, { strictProbes: true })).verified,
+    getVerifiedExecutors: async (opts) =>
+      (await getVerifiedExecutorsForMain(codexPath, true, { strictProbes: opts?.strict === true })).verified,
     ...(standalone.runner ? { fallbackSandboxRunner: standalone.runner } : {}),
     resolveExecutor: async (executorId?: string) => {
       const target = executorId ?? (await aiSettingsStore().getDefaultExecutor());

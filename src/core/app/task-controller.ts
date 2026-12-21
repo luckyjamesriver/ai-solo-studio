@@ -110,8 +110,8 @@ export interface ControllerOptions {
   resolveExecutor?: (executorId?: string) => Promise<ResolvedExecutor>;
   /** 当选定非 Codex 执行体或外部交接时使用的独立受限检查沙箱兜底（阶段 8C） */
   fallbackSandboxRunner?: SandboxCommandRunner;
-  /** 获取当前已通过连接测试的全部可用执行者列表 */
-  getVerifiedExecutors?: () => Promise<VerifiedExecutorOption[]>;
+  /** 获取当前已通过连接测试的全部可用执行者列表（仅在明确传入 strict: true 时透传底层探测异常） */
+  getVerifiedExecutors?: (opts?: { strict?: boolean }) => Promise<VerifiedExecutorOption[]>;
   /** 保存前检查进度推送事件回调（主进程向渲染层推送实时步骤状态） */
   onSaveProgress?: (ev: SaveProgressEvent) => void;
 }
@@ -262,8 +262,8 @@ export class TaskController {
       return { id: 'unset', displayName: '未设置' };
     }
     if (this.o.getVerifiedExecutors) {
-      // 不吞异常：配置或探测异常必须在放弃旧任务前中止，避免旧任务丢失
-      const verified = await this.o.getVerifiedExecutors();
+      // 不吞异常：仅在修改需求重建任务路径启用严格探测，配置或探测异常必须在放弃旧任务前中止，避免旧任务丢失
+      const verified = await this.o.getVerifiedExecutors({ strict: true });
       if (prevId) {
         const hit = verified.find((v) => v.id === prevId);
         if (hit) {

@@ -283,6 +283,83 @@ describe('G1A 回归探针 1 · RecordStore.closeAll() 并发关闭真实时序'
     await RecordStore.closeAll();
     void reopenA;
   });
+
+  it('RecordStore.open() 在 realpath 前与 closeAll() 并发时拒绝打开、阻塞 closeAll 直到收敛且不留活跃租约', async () => {
+    const dirA = await makeTempDir('studio-g1a-preopen-a-');
+    const dirB = await makeTempDir('studio-g1a-preopen-b-');
+    const dirC = await makeTempDir('studio-g1a-preopen-c-');
+    const rsA = await RecordStore.open(dirA);
+
+    type StoreInternals = { release?: () => Promise<void> };
+    const internalsA = rsA as unknown as StoreInternals;
+    const origReleaseA = internalsA.release;
+    expect(typeof origReleaseA).toBe('function');
+
+    let releaseLockGateA: (() => void) | undefined;
+    let notifyReleaseAStarted!: () => void;
+    let releaseProbeGateB: (() => void) | undefined;
+    let notifyProbeBStarted!: () => void;
+
+    const lockGateA = new Promise<void>((r) => {
+      releaseLockGateA = r;
+    });
+    const releaseAStarted = new Promise<void>((r) => {
+      notifyReleaseAStarted = r;
+    });
+    const probeGateB = new Promise<void>((r) => {
+      releaseProbeGateB = r;
+    });
+    const probeBStarted = new Promise<void>((r) => {
+      notifyProbeBStarted = r;
+    });
+
+    try {
+      internalsA.release = async () => {
+        notifyReleaseAStarted();
+        await lockGateA;
+        await origReleaseA!();
+      };
+
+      // B 在 requireLocalVolume（mkdir / realpath 之前、opened 登记之前）暂停
+      const openBP = RecordStore.open(dirB, {
+        volumeProbe: async () => {
+          notifyProbeBStarted();
+          await probeGateB;
+          return { ok: true };
+        },
+      });
+      await probeBStarted;
+
+      // 触发 closeAll()：进入关闭代际，同步拒绝新开库 C
+      let closeAllSettled = false;
+      const closeAllP = RecordStore.closeAll().then(() => {
+        closeAllSettled = true;
+      });
+      await expect(RecordStore.open(dirC)).rejects.toBeInstanceOf(WriterLockedError);
+
+      // 即使先放行 A 的租约释放，只要 B 仍在 opening 中，closeAll() 仍不得提前返回
+      await releaseAStarted;
+      releaseLockGateA?.();
+      await sleep(30);
+      expect(closeAllSettled).toBe(false);
+
+      // 放行 B 的 volumeProbe：B 检测到关闭代际变化，拒绝打开并让 closeAll() 收敛完成
+      releaseProbeGateB?.();
+      await expect(openBP).rejects.toBeInstanceOf(WriterLockedError);
+      await closeAllP;
+      expect(closeAllSettled).toBe(true);
+    } finally {
+      releaseLockGateA?.();
+      releaseProbeGateB?.();
+    }
+
+    // 关闭结束后 B 无残留租约，可立即以 lockWaitMs: 0 正常打开并写入
+    const freshB = await RecordStore.open(dirB);
+    const colB = freshB.repo({ name: 'items', schemaVersion: 1, schema: z.object({ v: z.number() }) });
+    const res = await colB.commit('ok', { runId: 'r1', attemptId: 'a1', expectedRevision: 0 }, { v: 7 });
+    expect(res.ok).toBe(true);
+    await RecordStore.closeAll();
+  });
 });
 
 describe('G1A 回归探针 2 · TaskController.modifyDiscussionRequirements 执行者继承与失效保护', () => {
@@ -400,6 +477,79 @@ describe('G1A 回归探针 2 · TaskController.modifyDiscussionRequirements 执�
     failVerifiedProbe = false;
     const tGuardAfter = await ctl.get(tGuard.id);
     expect(tGuardAfter.state).not.toBe('discarded');
+  });
+
+  it('订阅探测抛 EIO 时：saveProjectRoles 按默认软降级正常完成，modifyDiscussionRequirements 严格失败并保留旧任务', async () => {
+    const repo = await makeGitRepo({ 'index.html': '<h1>v0</h1>\n' });
+    const dataDir = await makeTempDir('studio-g1a-strict-scope-');
+    const subStore = new SubscriptionCliStore(dataDir);
+    const aiSettings = new AiSettingsStore(dataDir);
+
+    await subStore.testAndEnable(
+      { cliId: 'agy', riskAck: true, model: 'gemini-2.5-pro' },
+      async () => ({ installed: true, loggedIn: 'yes', version: '1.5.3' }),
+    );
+
+    let failSubWithEio = false;
+    const seenStrictFlags: boolean[] = [];
+
+    const ctl = new TaskController({
+      repo,
+      makeExecutor: () => new FakeExecutor([]),
+      pickDirectory: async () => null,
+      prefs: new TaskPrefs(dataDir),
+      aiSettings,
+      getAiAvailability: async () => ({ codexAvailable: true, claudeAvailable: false }),
+      // 镜像 src/main/index.ts 中 getVerifiedExecutorsForMain 的严格/软降级语义
+      getVerifiedExecutors: async (opts) => {
+        const strict = opts?.strict === true;
+        seenStrictFlags.push(strict);
+        let hasProbeError = false;
+        let probeError: unknown;
+        const subscriptions = await subStore.listViews(async (cliId) => {
+          try {
+            if (failSubWithEio && cliId === 'agy') {
+              const err = Object.assign(new Error('EIO: subscription probe failed'), { code: 'EIO' });
+              throw err;
+            }
+            return { installed: true, loggedIn: 'yes', version: '1.5.3' };
+          } catch (err) {
+            if (strict && !hasProbeError) {
+              hasProbeError = true;
+              probeError = err;
+            }
+            throw err;
+          }
+        });
+        if (strict && hasProbeError) throw probeError;
+        return buildVerifiedExecutorOptions(true, [], subscriptions);
+      },
+      makeThinkers: (preset) => ({
+        preset,
+        planner: new FakeThinker([], { available: true }, { id: 'codex', service: 'Codex' }),
+        single: true,
+      }),
+    });
+
+    const t = await ctl.create('严格范围核验任务');
+    await ctl.setTaskExecutor(t.id, 'sub:agy');
+
+    // 注入订阅探测 EIO 故障
+    failSubWithEio = true;
+
+    // 1. 项目设置写入与回读保持默认软降级（strict=false），正常保存且不报错
+    const rolesView = await ctl.saveProjectRoles('custom', 'codex', 'codex');
+    expect(rolesView.mode).toBe('custom');
+    expect(rolesView.chief).toBe('codex');
+    expect(rolesView.reviewer).toBe('codex');
+    expect(seenStrictFlags[seenStrictFlags.length - 1]).toBe(false);
+
+    // 2. modifyDiscussionRequirements 显式传入 { strict: true }，EIO 透传失败且旧任务不被误弃
+    await expect(ctl.modifyDiscussionRequirements(t.id, '改需求触发严格探测')).rejects.toThrow(/EIO/);
+    expect(seenStrictFlags[seenStrictFlags.length - 1]).toBe(true);
+    const taskAfter = await ctl.get(t.id);
+    expect(taskAfter.state).not.toBe('discarded');
+    expect(taskAfter.executorId).toBe('sub:agy');
   });
 });
 
@@ -578,10 +728,12 @@ describe('G1A 回归探针 4 · src/main/index.ts 与 scripts/smoke.mjs 静态�
     expect(mainSrc).toContain('onWindowClosed');
     expect(mainSrc).toContain('openRequestContext');
     expect(mainSrc).toMatch(/async function openValidated\(input: string\)/);
-    // P1-2：控制器侧执行者探测必须启用严格透传，不吞 Codex / 订阅 CLI 探测异常
+    // P1-2：控制器侧按操作区分严格探测（默认软降级，仅 modifyDiscussionRequirements 显式开启 strict: true）
     expect(mainSrc).toContain('if (opts.strict) throw e;');
-    expect(mainSrc).toContain('if (opts.strictProbes && probeError !== null)');
-    expect(mainSrc).toContain('getVerifiedExecutorsForMain(codexPath, true, { strictProbes: true })');
+    expect(mainSrc).toContain('if (strict && hasProbeError)');
+    expect(mainSrc).toContain('getVerifiedExecutorsForMain(codexPath, true, { strictProbes: opts?.strict === true })');
+    const ctlSrc = await fs.readFile(path.join(process.cwd(), 'src/core/app/task-controller.ts'), 'utf8');
+    expect(ctlSrc).toContain('this.o.getVerifiedExecutors({ strict: true })');
   });
 
   it('scripts/smoke.mjs EXPECTED_API 含 confirmScopeChange（79 项严格字母序）并保留异常退出断言', async () => {
