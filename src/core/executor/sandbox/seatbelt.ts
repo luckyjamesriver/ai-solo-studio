@@ -7,6 +7,7 @@ import { resolveCapabilities, type Capabilities } from '../../capabilities/model
 import type { SandboxCommandRunner, SandboxExecRequest, SandboxExecResult } from '../../checks/scripts.js';
 import { hostEnv } from '../../env/host-env.js';
 import { buildFullTrustMode, sensitiveFallbackList, type FullTrustRecords } from '../modes.js';
+import { containsDotGit } from '../path-guard.js';
 
 export const DEFAULT_SANDBOX_EXEC_PATH = '/usr/bin/sandbox-exec';
 const MAX_CAPTURE_BYTES = 256 * 1024;
@@ -54,7 +55,29 @@ function expandSubpathClauses(paths: string[]): string {
 }
 
 function isDotGitPath(p: string): boolean {
-  return /(?:^|\/)\.git(?:\/|$)/.test(p.replace(/\\/g, '/'));
+  return containsDotGit(p);
+}
+
+function collectDotGitTargets(p: string, out: string[]): void {
+  const pushUnique = (target: string) => {
+    if (!out.includes(target)) out.push(target);
+  };
+  if (isDotGitPath(p)) {
+    pushUnique(p);
+    let cur = p;
+    while (true) {
+      if (path.basename(cur).normalize('NFC').toLowerCase() === '.git') {
+        for (const canon of canonicalizeSandboxPaths(cur)) pushUnique(canon);
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return;
+  }
+  for (const canon of canonicalizeSandboxPaths(path.join(p, '.git'))) {
+    pushUnique(canon);
+  }
 }
 
 export interface SeatbeltProfileOptions {
@@ -66,21 +89,42 @@ export interface SeatbeltProfileOptions {
 
 /**
  * 生成脱离 Codex 的 macOS Seatbelt (SBPL) 检查沙箱配置档：
- * - standard / 只读模式：
+ * - standard / 只读模式（含 `fileAccess === 'worktree_read_only'`，即便传入 `fullTrust: true` 也强制走受限只读档）：
  *   - 拒绝读取 `sensitiveFallbackList` 中的凭证与敏感目录（经规范化路径同时拦截符号链接别名）；
  *   - 仅允许写入工作副本（`cwd`）及显式授予的 `extraWritableDirs`（以及 `/dev/null` / `/dev/dtracehelper`）；
- *   - 显式禁止写入可写根内的 `.git`；
+ *   - 显式禁止写入可写根内的 `.git`（经 `containsDotGit` 统一拦截 `.GIT` / `.Git` 等变体）；
  *   - 默认完全断网（`(deny network*)`），仅当 `externalNetwork === 'on'` 且无域名白名单限制时放行网络；
- * - fullTrust 模式（只能由 `buildFullTrustMode` 核验后进入）：放开为 `(allow default)`。
+ * - fullTrust 模式（仅当非只读且经 `buildFullTrustMode` 核验后进入）：
+ *   - 放行基础操作 `(allow default)`，并按 ADR 0010 §2 追加后置永久红线规则：
+ *     1. 拒绝读写 `denyPaths` 敏感凭据清单；
+ *     2. 拒绝写入工作副本及额外可写目录下的 `.git` 元数据。
  */
 export function buildSeatbeltProfile(opts: SeatbeltProfileOptions): string {
-  if (opts.fullTrust) {
-    return ['(version 1)', '(allow default)'].join('\n');
-  }
-
   const caps = opts.capabilities;
+  const effectiveFullTrust = opts.fullTrust === true && caps.fileAccess !== 'worktree_read_only';
   const denySources = opts.denyRead ?? sensitiveFallbackList(os.homedir());
   const denyPaths = [...new Set(denySources.flatMap((d) => canonicalizeSandboxPaths(d)))];
+
+  if (effectiveFullTrust) {
+    const gitLockTargets: string[] = [];
+    const rawRoots = [opts.cwd, ...caps.extraWritableDirs];
+    for (const root of rawRoots) {
+      for (const p of canonicalizeSandboxPaths(root)) {
+        collectDotGitTargets(p, gitLockTargets);
+      }
+    }
+    const lines: string[] = ['(version 1)', '(allow default)'];
+    if (denyPaths.length > 0) {
+      lines.push(`(deny file-read* file-write* ${expandSubpathClauses(denyPaths)})`);
+    }
+    if (gitLockTargets.length > 0) {
+      const gitRules = gitLockTargets
+        .flatMap((g) => [`(literal ${escapeSbString(g)})`, `(subpath ${escapeSbString(g)})`])
+        .join(' ');
+      lines.push(`(deny file-write* ${gitRules})`);
+    }
+    return lines.join('\n');
+  }
 
   const writeTargets: string[] = [];
   const gitLockTargets: string[] = [];
@@ -88,10 +132,12 @@ export function buildSeatbeltProfile(opts: SeatbeltProfileOptions): string {
     const rawRoots = [opts.cwd, ...caps.extraWritableDirs];
     for (const root of rawRoots) {
       for (const p of canonicalizeSandboxPaths(root)) {
-        if (isDotGitPath(p)) continue;
+        if (isDotGitPath(p)) {
+          collectDotGitTargets(p, gitLockTargets);
+          continue;
+        }
         if (!writeTargets.includes(p)) writeTargets.push(p);
-        const dotGit = path.join(p, '.git');
-        if (!gitLockTargets.includes(dotGit)) gitLockTargets.push(dotGit);
+        collectDotGitTargets(p, gitLockTargets);
       }
     }
   }

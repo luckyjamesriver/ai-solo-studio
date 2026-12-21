@@ -600,7 +600,10 @@ describe('阶段 6 提交③：保存记录与撤销界面（#12-history）', ()
     const t1 = await ctl.create('任务一：检查通过');
     await ctl.savePlan(t1.id, { goal: '任务一：检查通过', criteria: [], mode: 'standard', network: false });
     await ctl.start(t1.id, false);
-    await until(async () => ((await ctl.getAcceptanceView(t1.id)).state === 'reviewing' ? true : false));
+    await until(async () => {
+      const v = await ctl.getAcceptanceView(t1.id);
+      return v.state === 'reviewing' && !v.busy ? v : false;
+    });
     const v1Ready = await confirmAll(ctl, t1.id);
     expect((await ctl.saveTask(t1.id, v1Ready.version)).ok).toBe(true);
 
@@ -608,7 +611,10 @@ describe('阶段 6 提交③：保存记录与撤销界面（#12-history）', ()
     const t2 = await ctl.create('任务二：无脚本确认');
     await ctl.savePlan(t2.id, { goal: '任务二：无脚本确认', criteria: [], mode: 'standard', network: false });
     await ctl.start(t2.id, false);
-    await until(async () => ((await ctl.getAcceptanceView(t2.id)).state === 'reviewing' ? true : false));
+    await until(async () => {
+      const v = await ctl.getAcceptanceView(t2.id);
+      return v.state === 'reviewing' && !v.busy ? v : false;
+    });
     const v2Ready = await confirmAll(ctl, t2.id);
     const v2First = await ctl.saveTask(t2.id, v2Ready.version);
     expect(v2First.saveOutcome?.kind).toBe('unchecked_needs_confirm');
@@ -643,7 +649,10 @@ describe('阶段 6 提交③：保存记录与撤销界面（#12-history）', ()
     const t3 = await ctlNoSb.create('任务三：检查没能运行');
     await ctlNoSb.savePlan(t3.id, { goal: '任务三：检查没能运行', criteria: [], mode: 'standard', network: false });
     await ctlNoSb.start(t3.id, false);
-    await until(async () => ((await ctlNoSb.getAcceptanceView(t3.id)).state === 'reviewing' ? true : false));
+    await until(async () => {
+      const v = await ctlNoSb.getAcceptanceView(t3.id);
+      return v.state === 'reviewing' && !v.busy ? v : false;
+    });
     const v3Ready = await confirmAll(ctlNoSb, t3.id);
     const v3First = await ctlNoSb.saveTask(t3.id, v3Ready.version);
     expect(v3First.saveOutcome?.kind).toBe('unchecked_needs_confirm');

@@ -1276,20 +1276,41 @@ export class TaskController {
     if (typeof newRequest !== 'string' || !newRequest.trim()) throw new Error('修改后的需求不能为空。');
     if (newRequest.length > 4000) throw new Error('需求太长了，请精简到 4000 字以内。');
     const tid = this.checkArg(TASK_ID, id);
-    const t = await this.load(tid);
-    if (t.manualReview) throw new Error(MESSAGES.abnormal);
-    if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
-    const threadId = await this.ensureTaskThread(t);
-    const cur = await this.d().getView(t);
-    // 先校验并解析新任务执行者，成功后再停线程与放弃旧任务，防止解析失败导致旧任务丢失
-    const inheritedExecutor = await this.resolveInheritedExecutor(t);
-    await this.d().stopThread(t.id, threadId, '用户修改需求，终止当前线程并以修改后的需求重新开始');
-    await this.r().discard(t.id);
+    if (this.ops.has(tid) || this.active.has(tid) || this.r().isBusy(tid)) {
+      throw new Error(MESSAGES.busy);
+    }
+    this.ops.add(tid);
+    try {
+      const t = await this.load(tid);
+      if (t.manualReview) throw new Error(MESSAGES.abnormal);
+      if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
+      const threadId = await this.ensureTaskThread(t);
+      const cur = await this.d().getView(t);
+      // 先校验并解析新任务执行者，成功后再停线程与放弃旧任务，防止解析失败导致旧任务丢失
+      const inheritedExecutor = await this.resolveInheritedExecutor(t);
+      // 探测期间原任务可能已被其他操作推进或进入异常态，停线程与放弃前重新核实最新任务记录
+      const latest = await this.load(tid);
+      if (latest.manualReview) throw new Error(MESSAGES.abnormal);
+      if (!['draft', 'clarifying'].includes(latest.state)) {
+        throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
+      }
+      if (latest.request !== t.request) {
+        throw new Error(MESSAGES.stateConflict);
+      }
+      const latestThreadId = latest.threadId ?? threadId;
+      await this.d().stopThread(latest.id, latestThreadId, '用户修改需求，终止当前线程并以修改后的需求重新开始');
+      const disc = await this.r().discard(latest.id);
+      if (!disc.ok) {
+        throw new Error(disc.detail || '放弃原讨论任务失败，未创建新任务。');
+      }
 
-    const nextTask = await this.r().create(newRequest.trim(), inheritedExecutor);
-    const nextThreadId = await this.d().ensureBoundThread(nextTask, cur.preset);
-    const bound = await this.r().bindThread(nextTask.id, nextThreadId);
-    return this.view(bound);
+      const nextTask = await this.r().create(newRequest.trim(), inheritedExecutor);
+      const nextThreadId = await this.d().ensureBoundThread(nextTask, cur.preset);
+      const bound = await this.r().bindThread(nextTask.id, nextThreadId);
+      return this.view(bound);
+    } finally {
+      this.ops.delete(tid);
+    }
   }
 
   async sendDiscussionChat(id: unknown, target: unknown, message: unknown): Promise<DiscussionView> {

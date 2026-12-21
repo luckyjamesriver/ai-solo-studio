@@ -488,32 +488,68 @@ type OpenResult =
   | { kind: 'cancelled' }
   | { kind: 'declined' };
 
-async function registerOpenedRepo(dir: string): Promise<OpenResult> {
+type OpenRequestGuard = { ownerWin: BrowserWindow; reqEpoch: number };
+const inFlightRepoOpens = new Map<string, number>();
+
+async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promise<OpenResult> {
+  const isStale = () => Boolean(guard && !windowState.isCurrentPendingInitRequest(guard.reqEpoch, guard.ownerWin));
+  if (isStale()) return { kind: 'cancelled' };
+
   const existing = openProjects.findByPath(dir);
   if (existing) {
     await recent().record(dir);
+    if (isStale()) return { kind: 'cancelled' };
     return { kind: 'opened', status: await projectStatus(existing.id) };
   }
+
   const ctrl = await createController(dir);
-  let recordStore: RecordStore;
+  if (isStale()) return { kind: 'cancelled' };
+
+  inFlightRepoOpens.set(dir, (inFlightRepoOpens.get(dir) ?? 0) + 1);
+  let recordStore: RecordStore | undefined;
+  let adopted = false;
   try {
-    recordStore = await ctrl.openRecordStore();
-  } catch (e) {
-    // 数据目录不在本地 APFS，或被另一个写入者占用：不打开这个项目，如实说明（不写任何数据）
-    if (e instanceof VolumeNotSupportedError || e instanceof WriterLockedError) {
-      return { kind: 'rejected', reason: e.message };
+    try {
+      recordStore = await ctrl.openRecordStore();
+    } catch (e) {
+      // 数据目录不在本地 APFS，或被另一个写入者占用：不打开这个项目，如实说明（不写任何数据）
+      if (e instanceof VolumeNotSupportedError || e instanceof WriterLockedError) {
+        return { kind: 'rejected', reason: e.message };
+      }
+      throw e;
     }
-    throw e;
+    if (isStale()) return { kind: 'cancelled' };
+
+    const rec = await recent().record(dir);
+    if (isStale()) return { kind: 'cancelled' };
+
+    const racedExisting = openProjects.findByPath(dir);
+    if (racedExisting) {
+      if (racedExisting.recordStore === recordStore) adopted = true;
+      return { kind: 'opened', status: await projectStatus(racedExisting.id) };
+    }
+
+    openProjects.open({
+      id: rec.id,
+      path: dir,
+      name: path.basename(dir),
+      controller: ctrl,
+      recordStore,
+    });
+    adopted = true;
+    return { kind: 'opened', status: await projectStatus(rec.id) };
+  } finally {
+    const remaining = (inFlightRepoOpens.get(dir) ?? 1) - 1;
+    if (remaining <= 0) inFlightRepoOpens.delete(dir);
+    else inFlightRepoOpens.set(dir, remaining);
+    if (recordStore && !adopted) {
+      const owned = openProjects.findByPath(dir);
+      const stillShared = (owned && owned.recordStore === recordStore) || remaining > 0;
+      if (!stillShared) {
+        await recordStore.close().catch(() => undefined);
+      }
+    }
   }
-  const rec = await recent().record(dir);
-  openProjects.open({
-    id: rec.id,
-    path: dir,
-    name: path.basename(dir),
-    controller: ctrl,
-    recordStore,
-  });
-  return { kind: 'opened', status: await projectStatus(rec.id) };
 }
 
 async function validateAndOpenProject(input: string, ownerWin: BrowserWindow, reqEpoch: number): Promise<OpenResult> {
@@ -534,7 +570,7 @@ async function validateAndOpenProject(input: string, ownerWin: BrowserWindow, re
     }
     return { kind: 'needs_init', name: path.basename(v.path), path: v.path };
   }
-  return registerOpenedRepo(v.path);
+  return registerOpenedRepo(v.path, { ownerWin, reqEpoch });
 }
 
 /** 校验 → 判断是否 Git 项目 → 打开或进入“等待确认创建版本记录”。所有入口（对话框、最近项目）都经过这里。 */

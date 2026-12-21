@@ -38,6 +38,7 @@ import type {
 
 export type AcpCliId = 'agy' | 'cursor';
 
+const POST_FINISH_RECLAIM_GRACE_MS = 200;
 const NO_RECORDS: FullTrustRecords = { get: async () => null };
 const STRIPPED_KEYS = [
   'ANTHROPIC_API_KEY',
@@ -912,6 +913,7 @@ export class AcpExecutor implements Executor {
     let killTimer: NodeJS.Timeout | undefined;
     let forceFinishTimer: NodeJS.Timeout | undefined;
     let exitOrphanTimer: NodeJS.Timeout | undefined;
+    let postFinishReclaimTimer: NodeJS.Timeout | undefined;
     const pendingRpc = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
     interface PendingPermissionWrite {
       promise: Promise<void>;
@@ -1051,6 +1053,13 @@ export class AcpExecutor implements Executor {
       }
     };
 
+    const clearPostFinishReclaimTimer = () => {
+      if (postFinishReclaimTimer) {
+        clearTimeout(postFinishReclaimTimer);
+        postFinishReclaimTimer = undefined;
+      }
+    };
+
     const finish = (outcome: ExitOutcome, errorText?: string) => {
       if (finished) return;
       for (const entry of [...pendingPermissionWrites]) {
@@ -1084,10 +1093,11 @@ export class AcpExecutor implements Executor {
 
     const killChild = () => {
       if (!child) return;
+      clearPostFinishReclaimTimer();
       if (isChildAlive()) {
         if (!terminateRequested) {
           terminateRequested = true;
-          if (sessionId) {
+          if (sessionId && !finished) {
             writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
           }
           try {
@@ -1145,6 +1155,21 @@ export class AcpExecutor implements Executor {
               : { kind: 'exited', code: child?.exitCode && child.exitCode !== 0 ? child.exitCode : 1 },
         );
       });
+    };
+
+    const schedulePostFinishReclaim = () => {
+      if (!isChildAlive() || terminateRequested) return;
+      try {
+        if (child?.stdin && !child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.end();
+        }
+      } catch {}
+      if (!isChildAlive() || terminateRequested || postFinishReclaimTimer) return;
+      postFinishReclaimTimer = setTimeout(() => {
+        postFinishReclaimTimer = undefined;
+        if (isChildAlive()) killChild();
+      }, POST_FINISH_RECLAIM_GRACE_MS);
+      postFinishReclaimTimer.unref?.();
     };
 
     const model = opts.model ?? this.options.model;
@@ -1368,6 +1393,7 @@ export class AcpExecutor implements Executor {
         child.on('exit', (code, signal) => {
           childExited = true;
           clearKillTimer();
+          clearPostFinishReclaimTimer();
           if (finished) {
             destroyChildStdio();
             return;
@@ -1406,6 +1432,7 @@ export class AcpExecutor implements Executor {
         child.on('close', (code, signal) => {
           childExited = true;
           clearKillTimer();
+          clearPostFinishReclaimTimer();
           clearExitOrphanTimer();
           flushStdoutBuf();
           if (finished || promptCompleted) return;
@@ -1448,6 +1475,7 @@ export class AcpExecutor implements Executor {
           if (timedOut) finish({ kind: 'timed_out' });
           else if (stopRequested || stopReason === 'cancelled') finish({ kind: 'stopped' });
           else finish({ kind: 'exited', code: 0 });
+          schedulePostFinishReclaim();
         })().catch((err: Error) => {
           void waitPendingPermissionWrites(Math.min(500, drainMs)).finally(() => {
             if (finished) return;
@@ -1474,7 +1502,10 @@ export class AcpExecutor implements Executor {
         throw new Error(`${label} 由工作树权限护栏自动裁决，不挂起等待弹窗审批。`);
       },
       async stop() {
-        if (finished) return;
+        if (finished) {
+          if (isChildAlive()) killChild();
+          return;
+        }
         if (!timedOut) {
           stopRequested = true;
           if (timeoutTimer) {

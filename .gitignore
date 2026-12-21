@@ -8,3 +8,4 @@ dist-renderer/
 .review/
 *.log
 .DS_Store
+.claude/
