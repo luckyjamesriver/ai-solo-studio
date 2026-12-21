@@ -347,11 +347,14 @@ export class TaskController {
     return { goal, criteria, mode: p.mode, network: p.network };
   }
 
-  private async applyPlan(t: Task, plan: PlanInput, extraDirs: string[]): Promise<Task> {
-    if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
-    return this.withTaskOp(t.id, async () => {
-      const latest = await this.load(t.id);
+  private async applyPlan(
+    id: string,
+    derive: (latest: Task) => { plan: PlanInput; extraDirs: string[] },
+  ): Promise<Task> {
+    return this.withTaskOp(id, async () => {
+      const latest = await this.load(id);
       if (!EDITABLE.includes(latest.state)) throw new Error('任务已经开工，不能再修改计划。');
+      const { plan, extraDirs } = derive(latest);
       // 完全信任下联网与额外目录没有意义（本来就不受限），不带入，避免界面上看起来像“限制”
       const caps = resolveCapabilities({
         constructionMode: plan.mode,
@@ -366,30 +369,51 @@ export class TaskController {
 
   async savePlan(id: unknown, input: unknown): Promise<TaskView> {
     const t = await this.load(id);
-    const plan = this.parsePlan(input, t.request);
-    return this.view(await this.applyPlan(t, plan, t.plan?.capabilities.extraWritableDirs ?? []));
+    if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
+    const updated = await this.applyPlan(t.id, (latest) => ({
+      plan: this.parsePlan(input, latest.request),
+      extraDirs: latest.plan?.capabilities.extraWritableDirs ?? [],
+    }));
+    return this.view(updated);
   }
 
   async addExtraDir(id: unknown): Promise<AddDirResult> {
     const t = await this.load(id);
     if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
     const picked = await this.o.pickDirectory();
-    if (!picked) return { view: await this.view(t), cancelled: true, rejected: null };
+    if (!picked) return { view: await this.view((await this.r().store.get(t.id)) ?? t), cancelled: true, rejected: null };
     const v = await validateExtraDir(picked, { repo: this.o.repo });
-    if (!v.ok) return { view: await this.view(t), cancelled: false, rejected: v.reason };
-    const caps = t.plan?.capabilities;
-    const plan: PlanInput = { goal: t.plan?.goal ?? t.request, criteria: t.plan?.criteria ?? [], mode: 'standard', network: caps?.externalNetwork === 'on' };
-    const dirs = [...new Set([...(caps?.extraWritableDirs ?? []), v.dir])];
-    return { view: await this.view(await this.applyPlan(t, plan, dirs)), cancelled: false, rejected: null };
+    if (!v.ok) return { view: await this.view((await this.r().store.get(t.id)) ?? t), cancelled: false, rejected: v.reason };
+    const updated = await this.applyPlan(t.id, (latest) => {
+      const caps = latest.plan?.capabilities;
+      const plan: PlanInput = {
+        goal: latest.plan?.goal ?? latest.request,
+        criteria: latest.plan?.criteria ?? [],
+        mode: 'standard',
+        network: caps?.externalNetwork === 'on',
+      };
+      const extraDirs = [...new Set([...(caps?.extraWritableDirs ?? []), v.dir])];
+      return { plan, extraDirs };
+    });
+    return { view: await this.view(updated), cancelled: false, rejected: null };
   }
 
   async removeExtraDir(id: unknown, key: unknown): Promise<TaskView> {
     const t = await this.load(id);
     if (typeof key !== 'string') throw new Error('无效的选项。');
-    const caps = t.plan?.capabilities;
-    const dirs = (caps?.extraWritableDirs ?? []).filter((d) => extraDirKey(d) !== key);
-    const plan: PlanInput = { goal: t.plan?.goal ?? t.request, criteria: t.plan?.criteria ?? [], mode: caps?.constructionMode ?? 'standard', network: caps?.externalNetwork === 'on' };
-    return this.view(await this.applyPlan(t, plan, dirs));
+    if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
+    const updated = await this.applyPlan(t.id, (latest) => {
+      const caps = latest.plan?.capabilities;
+      const extraDirs = (caps?.extraWritableDirs ?? []).filter((d) => extraDirKey(d) !== key);
+      const plan: PlanInput = {
+        goal: latest.plan?.goal ?? latest.request,
+        criteria: latest.plan?.criteria ?? [],
+        mode: caps?.constructionMode ?? 'standard',
+        network: caps?.externalNetwork === 'on',
+      };
+      return { plan, extraDirs };
+    });
+    return this.view(updated);
   }
 
   /**

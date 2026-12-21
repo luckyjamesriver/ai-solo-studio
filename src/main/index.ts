@@ -510,7 +510,13 @@ async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promis
   if (existing) {
     await recent().record(dir);
     if (isStale()) return { kind: 'cancelled' };
-    const status = await buildProjectStatus(existing);
+    let status: Awaited<ReturnType<typeof buildProjectStatus>>;
+    try {
+      status = await buildProjectStatus(existing);
+    } catch (e) {
+      if (isStale()) return { kind: 'cancelled' };
+      throw e;
+    }
     if (isStale()) return { kind: 'cancelled' };
     if (!openProjects.has(existing.id)) return { kind: 'cancelled' };
     openProjects.setActive(existing.id);
@@ -543,12 +549,18 @@ async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promis
     const rec = await recent().record(dir);
     if (isStale()) return { kind: 'cancelled' };
 
-    const status = await buildProjectStatus({
-      id: rec.id,
-      path: dir,
-      name: path.basename(dir),
-      controller: ctrl,
-    });
+    let status: Awaited<ReturnType<typeof buildProjectStatus>>;
+    try {
+      status = await buildProjectStatus({
+        id: rec.id,
+        path: dir,
+        name: path.basename(dir),
+        controller: ctrl,
+      });
+    } catch (e) {
+      if (isStale()) return { kind: 'cancelled' };
+      throw e;
+    }
     if (isStale()) return { kind: 'cancelled' };
 
     const racedExisting = openProjects.findByPath(dir);

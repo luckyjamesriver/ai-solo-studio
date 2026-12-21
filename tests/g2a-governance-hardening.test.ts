@@ -345,16 +345,18 @@ describe('G2A 回归 2 · worktree-fs FIFO 非阻塞拒绝与 link 后 unlink �
       return origUnlink(p);
     });
     let caughtA: unknown;
+    let renameCallsA = -1;
     try {
       await writeWorktreeTextFile(targetEio, 'content-a', { allowedRoots: [wt] });
     } catch (e) {
       caughtA = e;
     } finally {
+      renameCallsA = renameSpyA.mock.calls.length;
       spyUnlinkA.mockRestore();
       renameSpyA.mockRestore();
     }
     expect(caughtA).toBe(unlinkEio);
-    expect(renameSpyA).not.toHaveBeenCalled();
+    expect(renameCallsA).toBe(0);
     expect(unlinkedPathsA).not.toContain(targetEio);
     expect(await fs.readFile(targetEio, 'utf8')).toBe('content-a');
 
@@ -627,6 +629,68 @@ describe('G2A 回归 4 · TaskController.modifyDiscussionRequirements 并发互�
     expect(t3After.executorId).toBe('codex');
     expect(t3After.state).toBe('draft');
   });
+
+  it('addExtraDir 在 pickDirectory 挂起期间发生并发移除目录与计划更新时，落盘必须基于最新计划派生且不恢复已撤销目录', async () => {
+    const repo = await makeGitRepo({ 'index.html': '<h1>v0</h1>\n' });
+    const dataDir = await makeTempDir('studio-g2a-extradir-data-');
+    const dirA = await makeTempDir('studio-g2a-extradir-a-');
+    const dirB = await makeTempDir('studio-g2a-extradir-b-');
+
+    let nextPicked: string | null = dirA;
+    let pausePick = false;
+    let notifyPickEntered: (() => void) | undefined;
+    let releasePick: (() => void) | undefined;
+    const pickEntered = new Promise<void>((r) => {
+      notifyPickEntered = r;
+    });
+
+    const ctl = new TaskController({
+      repo,
+      makeExecutor: () => new FakeExecutor([]),
+      pickDirectory: async () => {
+        if (pausePick) {
+          notifyPickEntered?.();
+          await new Promise<void>((r) => {
+            releasePick = r;
+          });
+        }
+        return nextPicked;
+      },
+      prefs: new TaskPrefs(dataDir),
+    });
+
+    const t = await ctl.create('额外目录并发测试');
+    await ctl.savePlan(t.id, { goal: '旧目标', criteria: ['旧标准'], mode: 'standard', network: true });
+    const addedA = await ctl.addExtraDir(t.id);
+    expect(addedA.rejected).toBeNull();
+    expect(addedA.view.extraDirs).toHaveLength(1);
+    const keyA = addedA.view.extraDirs[0]!.key;
+
+    // 发起第二次 addExtraDir（选择 dirB）并挂起在系统弹窗阶段
+    nextPicked = dirB;
+    pausePick = true;
+    const addBP = ctl.addExtraDir(t.id);
+    await pickEntered;
+
+    // 弹窗挂起期间，用户撤销 dirA、关闭联网并修改目标与标准
+    await ctl.removeExtraDir(t.id, keyA);
+    await ctl.savePlan(t.id, { goal: '最新目标', criteria: ['最新标准'], mode: 'standard', network: false });
+
+    // 放行弹窗完成选择 dirB：必须保留最新目标、关闭联网且仅含 dirB（严禁复活已撤销的 dirA）
+    pausePick = false;
+    releasePick?.();
+    const addedB = await addBP;
+    expect(addedB.cancelled).toBe(false);
+    expect(addedB.rejected).toBeNull();
+    expect(addedB.view.goal).toBe('最新目标');
+    expect(addedB.view.criteria).toEqual(['最新标准']);
+    expect(addedB.view.network).toBe(false);
+    expect(addedB.view.extraDirs.map((d) => d.path)).toEqual([dirB]);
+    const rawTasks = await ctl.listTasksRaw();
+    const savedT = rawTasks.find((x) => x.id === t.id)!;
+    expect(savedT.plan?.capabilities.extraWritableDirs).toEqual([dirB]);
+    expect(savedT.plan?.capabilities.externalNetwork).toBe('off');
+  });
 });
 
 describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordStore 租约防泄漏', () => {
@@ -639,6 +703,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
     const repoE = await makeGitRepo({ 'e.txt': 'e\n' });
     const repoF = await makeGitRepo({ 'f.txt': 'f\n' });
     const repoG = await makeGitRepo({ 'g.txt': 'g\n' });
+    const repoH = await makeGitRepo({ 'h.txt': 'h\n' });
     const nonGitDir = await makeTempDir('studio-g2a-nongit-');
 
     const handlers = new Map<string, (e: unknown, ...args: unknown[]) => Promise<unknown> | unknown>();
@@ -789,8 +854,11 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
       });
 
       const origListTasksRaw = controllerMod.TaskController.prototype.listTasksRaw;
-      const statusGates = new Map<string, { entered: () => void; wait: Promise<void>; release: () => void }>();
-      const makeStatusGate = (repoPath: string) => {
+      const statusGates = new Map<
+        string,
+        { entered: () => void; wait: Promise<void>; release: () => void; throwErr?: Error }
+      >();
+      const makeStatusGate = (repoPath: string, throwErr?: Error) => {
         let entered!: () => void;
         let release!: () => void;
         const enteredP = new Promise<void>((r) => {
@@ -799,7 +867,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         const wait = new Promise<void>((r) => {
           release = r;
         });
-        statusGates.set(repoPath, { entered, wait, release });
+        statusGates.set(repoPath, { entered, wait, release, ...(throwErr ? { throwErr } : {}) });
         return { enteredP, release };
       };
       const listTasksSpy = vi.spyOn(controllerMod.TaskController.prototype, 'listTasksRaw').mockImplementation(async function (
@@ -810,6 +878,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
           statusGates.delete(this.repoPath);
           g.entered();
           await g.wait;
+          if (g.throwErr) throw g.throwErr;
         }
         return origListTasksRaw.call(this);
       });
@@ -931,7 +1000,19 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         openGateF.release();
         expect(await reqF1).toEqual({ kind: 'cancelled' });
 
-        // 场景 E + G（P1-4）：状态查询（buildProjectStatus）期间窗口关闭，返回 cancelled 且不残留 openProjects 条目与 RecordStore 租约
+        // 场景 F2（P2-1 existing 路径）：已打开项目在 buildProjectStatus 期间被更新请求取代且 listTasksRaw 抛 EIO，返回 cancelled 而非向外抛错
+        const statusErrExisting = Object.assign(new Error('EIO: existing listTasksRaw failed'), { code: 'EIO' });
+        const statusGateBExisting = makeStatusGate(repoB, statusErrExisting);
+        pickedDir = repoB;
+        const reqBStaleEio = choose(fakeEvent) as Promise<{ kind: string }>;
+        await statusGateBExisting.enteredP;
+        pickedDir = repoC;
+        const resC3 = (await choose(fakeEvent)) as { kind: string; status?: { path: string } };
+        expect(resC3.kind).toBe('opened');
+        statusGateBExisting.release();
+        expect(await reqBStaleEio).toEqual({ kind: 'cancelled' });
+
+        // 场景 E + G + H（P1-4 + P2-1 新开路径）：buildProjectStatus 期间窗口关闭（含正常返回与 listTasksRaw 抛 EIO），均返回 cancelled 且释放 RecordStore
         const gateD = makeGate(repoD);
         pickedDir = repoD;
         const reqD = choose(fakeEvent) as Promise<{ kind: string }>;
@@ -940,22 +1021,33 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         pickedDir = repoG;
         const reqG = choose(fakeEvent) as Promise<{ kind: string }>;
         await statusGateG.enteredP;
+        const statusErrNew = Object.assign(new Error('EIO: new listTasksRaw failed'), { code: 'EIO' });
+        const statusGateH = makeStatusGate(repoH, statusErrNew);
+        pickedDir = repoH;
+        const reqH = choose(fakeEvent) as Promise<{ kind: string }>;
+        await statusGateH.enteredP;
 
         mainWin.emitClosed();
         gateD.release();
         statusGateG.release();
+        statusGateH.release();
         expect(await reqD).toEqual({ kind: 'cancelled' });
         expect(await reqG).toEqual({ kind: 'cancelled' });
+        expect(await reqH).toEqual({ kind: 'cancelled' });
 
         const openAfterClose = (await listOpen(fakeEvent)) as Array<{ id: string; path: string }>;
         expect(openAfterClose.map((p) => p.path)).not.toContain(repoD);
         expect(openAfterClose.map((p) => p.path)).not.toContain(repoG);
+        expect(openAfterClose.map((p) => p.path)).not.toContain(repoH);
         const storeD = openedByRoot.get(path.join(repoD, '.studio'));
         const storeG = openedByRoot.get(path.join(repoG, '.studio'));
+        const storeH = openedByRoot.get(path.join(repoH, '.studio'));
         expect(storeD).toBeDefined();
         expect(storeG).toBeDefined();
+        expect(storeH).toBeDefined();
         expect(closedStores.has(storeD!)).toBe(true);
         expect(closedStores.has(storeG!)).toBe(true);
+        expect(closedStores.has(storeH!)).toBe(true);
       } finally {
         listTasksSpy.mockRestore();
         storeCloseSpy.mockRestore();
