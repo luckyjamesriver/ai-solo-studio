@@ -99,7 +99,8 @@ export function sensitiveFallbackList(home = os.homedir()): string[] {
     '.ssh', '.aws', '.gnupg', '.netrc', '.docker', '.kube', '.azure',
     '.config/gh', '.config/gcloud', '.config/op',
     '.codex/auth.json', '.codex/skills',
-    'Library/Keychains', 'Library/Application Support/Google/Chrome', 'Library/Application Support/Firefox', 'Library/Safari',
+    '.claude', '.claude.json', '.gemini', '.cursor',
+    'Library/Keychains', 'Library/Application Support/Claude', 'Library/Application Support/Google/Chrome', 'Library/Application Support/Firefox', 'Library/Safari',
   ].map((r) => path.join(home, r));
 }
 

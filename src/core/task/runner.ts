@@ -49,6 +49,7 @@ import { filterProofOutput, parseTestCases } from '../acceptance/proof.js';
 import { extractConflictSnippet, PREVIEW_LIMITS } from '../acceptance/snippets.js';
 import { deniedText, safeRelPath, scrubAiText } from '../acceptance/texts.js';
 import { validateExtraDir } from '../executor/extra-dirs.js';
+import { normalizePathForCompare } from '../executor/path-guard.js';
 import { recordProcess, verifyNoLiveExecutor, type ProcessProbe } from './process-check.js';
 
 export type OpFailReason =
@@ -376,22 +377,44 @@ export class TaskRunner extends EventEmitter {
     if (t.state !== 'approved') throw new Error('任务必须先经你批准才能开工。');
     // 完全信任：本任务没有确认标记就不开工（核心层门禁；执行体适配器里还有第二道 requireFullTrustConfirmed）
     if (t.plan?.capabilities.constructionMode === 'full_trust' && !t.fullTrustConfirmedAt) throw new Error('这个任务选择了完全信任模式，必须先确认风险才能开工。');
+    // 全部可前置核验（能力合法性、额外目录物理身份一致性、执行者解析）统一在创建 worktree 之前完成，杜绝残留孤儿工作树与分支
+    const resolvedCaps = resolveCapabilities(t.plan?.capabilities);
+    const verifyExtraDirs = async (worktreePath: string): Promise<string[]> => {
+      const verified: string[] = [];
+      for (const d of resolvedCaps.extraWritableDirs) {
+        const v = await validateExtraDir(d, { repo: this.opts.repo, worktree: worktreePath });
+        if (!v.ok) throw new Error(`不能让 AI 修改“${d}”：${v.reason}`);
+        const samePhysicalDir =
+          process.platform === 'win32'
+            ? normalizePathForCompare(v.dir) === normalizePathForCompare(d)
+            : v.dir === d;
+        if (!samePhysicalDir) {
+          throw new Error(`额外可写目录“${d}”的物理路径已变更为“${v.dir}”，与任务授权记录不一致，已拒绝开工。`);
+        }
+        verified.push(v.dir);
+      }
+      return [...new Set(verified)];
+    };
+    const plannedWorktreePath = t.worktree?.path ?? path.join(this.opts.repo, '.studio', 'worktrees', t.id);
+    const preVerifiedExtraDirs = await verifyExtraDirs(plannedWorktreePath);
+    const picked = await this.pickExecutorForTask(t.executorId);
     if (!t.worktree) {
       // 创建副本（checkout）本身会触发 smudge 驱动：必须先确认项目没有使用外部驱动
       const drivers = await G.detectExternalDrivers(this.opts.repo);
       if (!drivers.supported) throw new Error(`${MESSAGES.externalDriver}（${drivers.drivers.join('；')}）`);
       t.worktree = await G.createWorktree(this.opts.repo, t.id);
     }
-    // 绑定开工时的仓库路径、分支名、基线 HEAD（只记录一次，之后的修复轮次不改）
-    t.binding ??= { repoPath: await fs.realpath(this.opts.repo), branch: await G.currentBranch(this.opts.repo), baseHead: t.worktree.baseSha };
-    // 开工前再校验一次额外目录：这时已经知道任务副本的位置
-    for (const d of t.plan?.capabilities.extraWritableDirs ?? []) {
-      const r = await validateExtraDir(d, { repo: this.opts.repo, worktree: t.worktree.path });
-      if (!r.ok) throw new Error(`不能让 AI 修改“${d}”：${r.reason}`);
-    }
-    const picked = await this.pickExecutorForTask(t.executorId);
+    // createWorktree 后再次复核额外目录物理身份，收口建副本窗口内的符号链接改向竞争
+    const verifiedExtraDirs =
+      preVerifiedExtraDirs.length > 0 ? await verifyExtraDirs(t.worktree.path) : preVerifiedExtraDirs;
+    const effectiveCaps: Capabilities = {
+      ...resolvedCaps,
+      extraWritableDirs: verifiedExtraDirs,
+    };
     const activeExecutor = picked.executor;
     const activeSandbox = this.opts.sandboxRunner ?? picked.sandboxRunner ?? activeExecutor.sandboxRunner;
+    // 绑定开工时的仓库路径、分支名、基线 HEAD（只记录一次，之后的修复轮次不改）
+    t.binding ??= { repoPath: await fs.realpath(this.opts.repo), branch: await G.currentBranch(this.opts.repo), baseHead: t.worktree.baseSha };
     this.taskSandboxes.set(t.id, activeSandbox);
     t.executionKind = 'internal';
     t.executorId = activeExecutor.id;
@@ -416,7 +439,7 @@ export class TaskRunner extends EventEmitter {
       startedAt: t.roundStartedAt,
       executionKind: 'internal',
       ...(roundFeedback ? { feedback: roundFeedback } : {}),
-      ...(t.plan?.capabilities ? { capabilities: structuredClone(t.plan.capabilities) } : {}),
+      ...(t.plan?.capabilities ? { capabilities: structuredClone(effectiveCaps) } : {}),
       ...(t.executorId ? { executorId: t.executorId } : {}),
       ...(t.executorName ? { executorName: t.executorName } : {}),
       denied: [],
@@ -445,7 +468,7 @@ export class TaskRunner extends EventEmitter {
       cwd: t.worktree.path,
       prompt: effectivePrompt,
       timeoutMs: this.opts.timeoutMs ?? 20 * 60_000,
-      capabilities: t.plan?.capabilities ?? resolveCapabilities(),
+      capabilities: effectiveCaps,
       taskId: t.id,
       fullTrustRecords: this.store,
     });
