@@ -1812,7 +1812,12 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
     expect(Buffer.byteLength(originalText, 'utf8')).toBe(14);
     const makeEnospc = () => Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
 
-    // 1. 直接验证 worktree-fs：0 字节处写满失败，严禁前置 truncate(0)，原文件完整保留 14 字节
+    const isStageTmp = (p: Parameters<typeof fs.open>[0], dir: string) =>
+      path.dirname(String(p)) === dir && path.basename(String(p)).startsWith('.studio-wt-tmp-');
+    const listStageTmps = async (dir: string) =>
+      (await fs.readdir(dir)).filter((name) => name.startsWith('.studio-wt-tmp-'));
+
+    // 1. 直接验证 worktree-fs：0 字节处写满失败，严禁前置 truncate(0)，原文件完整保留 14 字节且无残留暂存文件
     const fileZero = path.join(wt, 'zero-fail.txt');
     await fs.writeFile(fileZero, originalText, 'utf8');
     const origOpen = fs.open.bind(fs);
@@ -1823,6 +1828,7 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
         fh.truncate = (async () => {
           truncateCalledOnZeroFail = true;
         }) as typeof fh.truncate;
+      } else if (isStageTmp(p, wt)) {
         fh.write = (async () => {
           throw makeEnospc();
         }) as unknown as typeof fh.write;
@@ -1835,13 +1841,14 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
     spyZero.mockRestore();
     expect(truncateCalledOnZeroFail).toBe(false);
     expect(await fs.readFile(fileZero, 'utf8')).toBe(originalText);
+    expect(await listStageTmps(wt)).toEqual([]);
 
-    // 2. 直接验证 worktree-fs：半途部分写入（先写入 6 字节，再抛 ENOSPC）后自动回滚，原文件完整恢复 14 字节
+    // 2. 直接验证 worktree-fs：半途部分写入（先写入 6 字节，再抛 ENOSPC）后暂存文件被清理，原文件完整保留 14 字节
     const filePartial = path.join(wt, 'partial-fail.txt');
     await fs.writeFile(filePartial, originalText, 'utf8');
     const spyPartial = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
       const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
-      if (String(p) === filePartial) {
+      if (isStageTmp(p, wt)) {
         const origWrite = fh.write.bind(fh);
         let writeCalls = 0;
         fh.write = (async (buf: Uint8Array, offset?: number | null, length?: number | null, position?: number | null) => {
@@ -1849,10 +1856,7 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
           if (writeCalls === 1) {
             return origWrite(buf, offset ?? 0, Math.min(6, length ?? buf.length), position ?? 0);
           }
-          if (writeCalls === 2) {
-            throw makeEnospc();
-          }
-          return origWrite(buf, offset ?? 0, length ?? buf.length, position ?? 0);
+          throw makeEnospc();
         }) as unknown as typeof fh.write;
       }
       return fh;
@@ -1862,12 +1866,13 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
     ).rejects.toMatchObject({ code: 'ENOSPC' });
     spyPartial.mockRestore();
     expect(await fs.readFile(filePartial, 'utf8')).toBe(originalText);
+    expect(await listStageTmps(wt)).toEqual([]);
 
-    // 3. 直接验证 worktree-fs：新建文件写失败时清理空文件，不遗留 0 字节脏文件
+    // 3. 直接验证 worktree-fs：新建文件写失败时不创建目标空文件、不遗留暂存文件
     const fileNew = path.join(wt, 'brand-new-fail.txt');
     const spyNew = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
       const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
-      if (String(p) === fileNew) {
+      if (isStageTmp(p, wt)) {
         fh.write = (async () => {
           throw makeEnospc();
         }) as unknown as typeof fh.write;
@@ -1879,6 +1884,7 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
     ).rejects.toMatchObject({ code: 'ENOSPC' });
     spyNew.mockRestore();
     await expect(fs.lstat(fileNew)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await listStageTmps(wt)).toEqual([]);
 
     // 4. ApiAgentExecutor edit_file 遇 0 字节 ENOSPC：立即以 code=1 硬失败退出且原文件保留 14 字节
     const editTarget = path.join(wt, 'api-edit.txt');
@@ -1918,16 +1924,12 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
       return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'should not reach' } }] } };
     });
 
-    let editOpenCalls = 0;
     const spyApiEdit = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
       const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
-      if (String(p) === editTarget) {
-        editOpenCalls += 1;
-        if (editOpenCalls === 2) {
-          fh.write = (async () => {
-            throw makeEnospc();
-          }) as unknown as typeof fh.write;
-        }
+      if (isStageTmp(p, wt)) {
+        fh.write = (async () => {
+          throw makeEnospc();
+        }) as unknown as typeof fh.write;
       }
       return fh;
     }) as typeof fs.open);
@@ -1948,8 +1950,9 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
     expect(editExit?.type === 'exit' && editExit.outcome.kind === 'exited' && editExit.outcome.code === 1).toBe(true);
     expect(editEvents.some((e) => e.type === 'message' && e.source === 'host' && e.text.includes('ENOSPC'))).toBe(true);
     expect(await fs.readFile(editTarget, 'utf8')).toBe(originalText);
+    expect(await listStageTmps(wt)).toEqual([]);
 
-    // 5. ApiAgentExecutor write_file 遇半途部分写入 ENOSPC：回滚保留 14 字节且立即以 code=1 硬失败退出
+    // 5. ApiAgentExecutor write_file 遇半途部分写入 ENOSPC：暂存清理保留 14 字节且立即以 code=1 硬失败退出
     const writeTarget = path.join(wt, 'api-write.txt');
     await fs.writeFile(writeTarget, originalText, 'utf8');
     let writeTurns = 0;
@@ -1988,14 +1991,13 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
 
     const spyApiWrite = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
       const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
-      if (String(p) === writeTarget) {
+      if (isStageTmp(p, wt)) {
         const origWrite = fh.write.bind(fh);
         let calls = 0;
         fh.write = (async (buf: Uint8Array, offset?: number | null, length?: number | null, position?: number | null) => {
           calls += 1;
           if (calls === 1) return origWrite(buf, offset ?? 0, Math.min(6, length ?? buf.length), position ?? 0);
-          if (calls === 2) throw makeEnospc();
-          return origWrite(buf, offset ?? 0, length ?? buf.length, position ?? 0);
+          throw makeEnospc();
         }) as unknown as typeof fh.write;
       }
       return fh;
@@ -2017,5 +2019,308 @@ describe('G1B-R5 · 进程回收解耦、孤儿管道收口与 ENOSPC 无损写�
     expect(writeExit?.type === 'exit' && writeExit.outcome.kind === 'exited' && writeExit.outcome.code === 1).toBe(true);
     expect(writeEvents.some((e) => e.type === 'message' && e.source === 'host' && e.text.includes('ENOSPC'))).toBe(true);
     expect(await fs.readFile(writeTarget, 'utf8')).toBe(originalText);
+    expect(await listStageTmps(wt)).toEqual([]);
+  });
+});
+
+describe('G1B-R6 · 同目录 O_EXCL 原子写入与结单/退出双向孤儿管道销毁', () => {
+  it('worktree-fs 组合写入故障保护：持续 ENOSPC 不损原文件、并发新建不被误删、close EIO 保留首错并触发 ApiAgentExecutor code=1', async () => {
+    const wt = await makeTempDir('studio-g1b-r6-atomic-wt-');
+    const originalText = 'Original text.'; // 14 字节
+    const origOpen = fs.open.bind(fs);
+    const isStageTmp = (p: Parameters<typeof fs.open>[0]) =>
+      path.dirname(String(p)) === wt && path.basename(String(p)).startsWith('.studio-wt-tmp-');
+    const listStageTmps = async () =>
+      (await fs.readdir(wt)).filter((name) => name.startsWith('.studio-wt-tmp-'));
+
+    // ① 部分写入 6 字节后持续报 ENOSPC：原文件 100% 保持未损坏，且抛出的错误对象引用一致
+    const filePersistent = path.join(wt, 'persistent-enospc.txt');
+    await fs.writeFile(filePersistent, originalText, 'utf8');
+    const persistentErr = Object.assign(new Error('ENOSPC: persistent disk full'), { code: 'ENOSPC' });
+    const spyPersistent = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (isStageTmp(p)) {
+        const origWrite = fh.write.bind(fh);
+        let calls = 0;
+        fh.write = (async (buf: Uint8Array, offset?: number | null, length?: number | null, position?: number | null) => {
+          calls += 1;
+          if (calls === 1) return origWrite(buf, offset ?? 0, Math.min(6, length ?? buf.length), position ?? 0);
+          throw persistentErr;
+        }) as unknown as typeof fh.write;
+      }
+      return fh;
+    }) as typeof fs.open);
+    let caughtPersistent: unknown;
+    try {
+      await writeWorktreeTextFile(filePersistent, 'Updated longer content!', { allowedRoots: [wt] });
+    } catch (e) {
+      caughtPersistent = e;
+    }
+    spyPersistent.mockRestore();
+    expect(caughtPersistent).toBe(persistentErr);
+    expect(await fs.readFile(filePersistent, 'utf8')).toBe(originalText);
+    expect(await listStageTmps()).toEqual([]);
+
+    // ② 新建文件写失败期间外部并发写入同名文件：绝不误删外部并发创建的文件
+    const fileConcurrent = path.join(wt, 'concurrent-new.txt');
+    const concurrentErr = Object.assign(new Error('ENOSPC: concurrent new fail'), { code: 'ENOSPC' });
+    const spyConcurrent = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (isStageTmp(p)) {
+        fh.write = (async () => {
+          // 模拟暂存期间外部并发写入同名文件
+          await fs.writeFile(fileConcurrent, 'independent concurrent save', 'utf8');
+          throw concurrentErr;
+        }) as unknown as typeof fh.write;
+      }
+      return fh;
+    }) as typeof fs.open);
+    let caughtConcurrent: unknown;
+    try {
+      await writeWorktreeTextFile(fileConcurrent, 'staged content', { allowedRoots: [wt] });
+    } catch (e) {
+      caughtConcurrent = e;
+    }
+    spyConcurrent.mockRestore();
+    expect(caughtConcurrent).toBe(concurrentErr);
+    expect(await fs.readFile(fileConcurrent, 'utf8')).toBe('independent concurrent save');
+    expect(await listStageTmps()).toEqual([]);
+
+    // ③-a write 报 ENOSPC 且 tmpFh.close() 报 EIO：不覆盖首错 ENOSPC，原文件完好且清理暂存文件
+    const fileWriteAndClose = path.join(wt, 'write-and-close-err.txt');
+    await fs.writeFile(fileWriteAndClose, originalText, 'utf8');
+    const primaryEnospc = Object.assign(new Error('ENOSPC: primary write fail'), { code: 'ENOSPC' });
+    const closeEio = Object.assign(new Error('EIO: close flush fail'), { code: 'EIO' });
+    const spyWriteAndClose = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (isStageTmp(p)) {
+        const origClose = fh.close.bind(fh);
+        fh.write = (async () => {
+          throw primaryEnospc;
+        }) as unknown as typeof fh.write;
+        fh.close = (async () => {
+          await origClose();
+          throw closeEio;
+        }) as typeof fh.close;
+      }
+      return fh;
+    }) as typeof fs.open);
+    let caughtDual: unknown;
+    try {
+      await writeWorktreeTextFile(fileWriteAndClose, 'should fail', { allowedRoots: [wt] });
+    } catch (e) {
+      caughtDual = e;
+    }
+    spyWriteAndClose.mockRestore();
+    expect(caughtDual).toBe(primaryEnospc);
+    expect(await fs.readFile(fileWriteAndClose, 'utf8')).toBe(originalText);
+    expect(await listStageTmps()).toEqual([]);
+
+    // ③-b 仅 tmpFh.close() 报 EIO：原文件不被替换、暂存清理，且 ApiAgentExecutor 立即以 code=1 硬失败退出
+    const fileCloseOnly = path.join(wt, 'close-only-err.txt');
+    await fs.writeFile(fileCloseOnly, originalText, 'utf8');
+    const closeOnlyErr = Object.assign(new Error('EIO: close only fail'), { code: 'EIO' });
+    const spyCloseOnly = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (isStageTmp(p)) {
+        const origClose = fh.close.bind(fh);
+        fh.close = (async () => {
+          await origClose();
+          throw closeOnlyErr;
+        }) as typeof fh.close;
+      }
+      return fh;
+    }) as typeof fs.open);
+    let caughtCloseOnly: unknown;
+    try {
+      await writeWorktreeTextFile(fileCloseOnly, 'new text', { allowedRoots: [wt] });
+    } catch (e) {
+      caughtCloseOnly = e;
+    }
+    spyCloseOnly.mockRestore();
+    expect(caughtCloseOnly).toBe(closeOnlyErr);
+    expect(await fs.readFile(fileCloseOnly, 'utf8')).toBe(originalText);
+    expect(await listStageTmps()).toEqual([]);
+
+    const apiCloseTarget = path.join(wt, 'api-close-eio.txt');
+    await fs.writeFile(apiCloseTarget, originalText, 'utf8');
+    let apiTurns = 0;
+    const apiEndpoint = await startScriptedModelServer((step) => {
+      apiTurns += 1;
+      if (step === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'edit-close-eio',
+                      type: 'function',
+                      function: {
+                        name: 'edit_file',
+                        arguments: JSON.stringify({
+                          path: 'api-close-eio.txt',
+                          target: 'Original',
+                          replacement: 'Updated',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'should not reach' } }] } };
+    });
+    const spyApiClose = vi.spyOn(fs, 'open').mockImplementation((async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      const fh = await (origOpen as (...a: unknown[]) => Promise<fs.FileHandle>)(p, ...rest);
+      if (isStageTmp(p)) {
+        const origClose = fh.close.bind(fh);
+        fh.close = (async () => {
+          await origClose();
+          throw Object.assign(new Error('EIO: api close flush fail'), { code: 'EIO' });
+        }) as typeof fh.close;
+      }
+      return fh;
+    }) as typeof fs.open);
+    const apiExec = new ApiAgentExecutor({
+      id: 'api:r6_close_eio',
+      displayName: 'R6 Close EIO',
+      presetId: 'deepseek',
+      protocol: 'openai_compat',
+      endpoint: apiEndpoint,
+      model: 'deepseek-chat',
+      getSecret: async () => 'sk-r6-close',
+    });
+    const apiEvents = await collectEvents(apiExec.start({ cwd: wt, prompt: 'edit with close EIO' }).events);
+    spyApiClose.mockRestore();
+
+    expect(apiTurns).toBe(1);
+    const apiExit = apiEvents.find((e) => e.type === 'exit');
+    expect(apiExit?.type === 'exit' && apiExit.outcome.kind === 'exited' && apiExit.outcome.code === 1).toBe(true);
+    expect(apiEvents.some((e) => e.type === 'message' && e.source === 'host' && e.text.includes('EIO'))).toBe(true);
+    expect(await fs.readFile(apiCloseTarget, 'utf8')).toBe(originalText);
+    expect(await listStageTmps()).toEqual([]);
+  });
+
+  it('acp.ts 结单与退出乱序孤儿管道销毁：exit-first 与 finish-first 均确保 [stdin, stdout, stderr] 全部 destroyed', async () => {
+    const dataDir = await makeTempDir('studio-g1b-r6-acp-data-');
+    const workDir = await makeTempDir('studio-g1b-r6-acp-work-');
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    const runOrderCase = async (
+      order: 'exit-first' | 'finish-first',
+      phase: 'initialize' | 'session/new' | 'session/prompt',
+      trigger: 'stop' | 'timeout',
+    ) => {
+      const signals: Array<NodeJS.Signals | number | undefined> = [];
+      let replyPhase!: () => void;
+      let phaseEnteredResolve!: () => void;
+      const phaseEntered = new Promise<void>((r) => {
+        phaseEnteredResolve = r;
+      });
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: null as unknown as Writable,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill(sig?: NodeJS.Signals | number) {
+          signals.push(sig);
+          return true;
+        },
+      });
+      const send = (obj: Record<string, unknown>) => {
+        if (!child.stdout.destroyed) child.stdout.write(`${JSON.stringify(obj)}\n`);
+      };
+      child.stdin = new Writable({
+        write(chunk, _enc, cb) {
+          const msg = JSON.parse(chunk.toString('utf8')) as Record<string, unknown>;
+          cb();
+          const respond = () => {
+            if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+            else if (msg.method === 'session/new') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-r6' } });
+            else if (msg.method === 'session/prompt') send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          };
+          if (msg.method === phase) {
+            replyPhase = respond;
+            phaseEnteredResolve();
+          } else if (msg.method === 'initialize' || msg.method === 'session/new') {
+            setImmediate(respond);
+          }
+        },
+      });
+
+      const emitExitWithoutClose = () => {
+        child.exitCode = 1;
+        child.stdin.destroy();
+        child.emit('exit', 1, null);
+      };
+
+      const exec = new AcpExecutor({
+        cliId: 'agy',
+        riskGate: store,
+        killGraceMs: 80,
+        permissionWriteDrainMs: 25,
+        spawnImpl: (() => child as unknown as ChildProcess) as unknown as NonNullable<
+          ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']
+        >,
+      });
+      const run = exec.start({
+        cwd: workDir,
+        prompt: `${order}-${phase}-${trigger}`,
+        timeoutMs: trigger === 'timeout' ? 25 : 2000,
+        capabilities: resolveCapabilities(),
+      });
+      const eventsPromise = collectEvents(run.events);
+      await phaseEntered;
+
+      if (trigger === 'timeout') {
+        await new Promise((r) => setTimeout(r, 35));
+      } else {
+        void run.stop();
+      }
+      expect(signals).toEqual(['SIGTERM']);
+
+      if (order === 'exit-first') {
+        // 先触发子进程 exit（无 close），再发迟到响应触发 finish()
+        emitExitWithoutClose();
+        replyPhase();
+        const events = await eventsPromise;
+        const exits = events.filter((e) => e.type === 'exit');
+        expect(exits).toHaveLength(1);
+        expect(exits[0]?.type === 'exit' && exits[0].outcome.kind === (trigger === 'timeout' ? 'timed_out' : 'stopped')).toBe(true);
+      } else {
+        // 先发迟到响应触发 finish()，随后子进程在 killGraceMs 内触发 exit（无 close）
+        replyPhase();
+        const events = await eventsPromise;
+        const exits = events.filter((e) => e.type === 'exit');
+        expect(exits).toHaveLength(1);
+        expect(exits[0]?.type === 'exit' && exits[0].outcome.kind === (trigger === 'timeout' ? 'timed_out' : 'stopped')).toBe(true);
+        emitExitWithoutClose();
+      }
+
+      // 等待超过 killGraceMs，确认未补发 SIGKILL 且三路 stdio 全部已销毁
+      await new Promise((r) => setTimeout(r, 120));
+      expect(signals).toEqual(['SIGTERM']);
+      expect([child.stdin.destroyed, child.stdout.destroyed, child.stderr.destroyed]).toEqual([true, true, true]);
+    };
+
+    await Promise.all([
+      runOrderCase('exit-first', 'initialize', 'stop'),
+      runOrderCase('exit-first', 'session/prompt', 'stop'),
+      runOrderCase('finish-first', 'initialize', 'stop'),
+      runOrderCase('finish-first', 'session/new', 'timeout'),
+    ]);
   });
 });

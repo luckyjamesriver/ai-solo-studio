@@ -49,14 +49,64 @@ function assertNotAborted(signal?: AbortSignal): void {
   }
 }
 
+let tmpFileSeq = 0;
+
+interface TargetInventory {
+  dev: number;
+  ino: number;
+  mode: number;
+}
+
+async function inspectTargetReadOnly(
+  safeTarget: string,
+  expectedIdentity?: FileIdentity,
+): Promise<TargetInventory | null> {
+  let targetFh: fs.FileHandle;
+  try {
+    targetFh = await fs.open(safeTarget, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
+    }
+    if (code === 'EISDIR') {
+      throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
+    }
+    if (code === 'ENOENT') {
+      if (expectedIdentity) {
+        throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间已消失，已拒绝写入。');
+      }
+      return null;
+    }
+    throw err;
+  }
+  try {
+    const st = await targetFh.stat();
+    if (!st.isFile()) {
+      throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
+    }
+    if (st.nlink > 1) {
+      throw new WorktreeSecurityError('HARDLINK_REJECTED', '拒绝写入硬链接目标（可能影响任务副本外文件）。');
+    }
+    if (expectedIdentity && (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)) {
+      throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间发生身份变化，已拒绝写入。');
+    }
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      mode: typeof st.mode === 'number' ? st.mode & 0o777 : 0o666,
+    };
+  } finally {
+    await targetFh.close().catch(() => undefined);
+  }
+}
+
 /**
  * 任务副本（worktree）代码文件写入原语（ADR 0006）：
  * - 复用 `path-guard.ts` 统一路径规则，在 `fs.mkdir` 之前逐级核验父目录物理边界，禁止在越界路径上建目录；
- * - 当传入 `expectedIdentity`（编辑已有文件）时，禁止 `fs.mkdir` 且打开标志严禁包含 `O_CREAT`，
- *   原文件或父目录消失时直接抛 `WorktreeSecurityError('IDENTITY_MISMATCH')` 且零空文件/目录副作用；
- * - 以 `O_RDWR | O_NOFOLLOW`（绝不含 `O_TRUNC`）单次打开目标，核验普通文件、非硬链接（`nlink <= 1`）及 `expectedIdentity`（`dev`/`ino`）；
- * - 写入前先读取旧内容快照，严禁前置 `truncate(0)`：仅在全部新字节写入成功后按需截尾；写入或截尾失败时尽力回滚旧内容或清理新建空文件并原样重抛；
- * - 任何安全拒绝均抛出 `WorktreeSecurityError`，供调用方转换为结构化 `blocked` 验收证据。
+ * - 当传入 `expectedIdentity`（编辑已有文件）时，禁止 `fs.mkdir`，原文件或父目录消失时直接抛 `WorktreeSecurityError('IDENTITY_MISMATCH')` 且零空文件/目录副作用；
+ * - 标准文件系统采用三步原子提交流水线：只读 `O_NOFOLLOW` 身份校验 → 同目录短名 `O_CREAT | O_EXCL | O_NOFOLLOW` 独占暂存文件完整写盘 → 原子 `link`（新建）或 `lstat` 复核后 `rename`（覆盖/编辑）；
+ * - 任何写入/关闭/提交异常仅清理自身暂存文件、绝不触碰或删除 `safeTarget` 并原样保留首错引用；任何安全拒绝抛出 `WorktreeSecurityError` 供调用方记入 `blocked` 验收证据。
  */
 export async function writeWorktreeTextFile(
   targetAbs: string,
@@ -141,46 +191,33 @@ export async function writeWorktreeTextFile(
     throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '目标真实父目录超出允许的可写范围，已拒绝写入。');
   }
 
-  // 3. 打开前校验取消；单次 O_RDWR | O_NOFOLLOW 打开（绝不带 O_TRUNC；expectedIdentity 时禁止 O_CREAT），
-  // 核验普通文件、非硬链接与文件身份后，无损覆写并在失败时回滚旧内容或清理新建空文件
+  // 3. 三步原子提交流水线：目标只读身份校验 → 同目录 O_EXCL 临时文件暂存 → 原子 link / rename 提交
   assertNotAborted(signal);
   const safeTarget = path.join(realParent, baseName);
-  let existedBefore = true;
-  if (!expectedIdentity && typeof fs.lstat === 'function') {
+
+  // 极简测试替身未实现 fs.rename 时保留最小兼容路径（标准 node:fs/promises 一律走下方原子暂存）
+  if (typeof fs.rename !== 'function') {
+    const fallbackFlags = expectedIdentity
+      ? fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0)
+      : fsConstants.O_WRONLY | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0);
+    let fh: fs.FileHandle;
     try {
-      await fs.lstat(safeTarget);
-      existedBefore = true;
+      fh = await fs.open(safeTarget, fallbackFlags, 0o666);
     } catch (err) {
-      if (isEnoent(err)) {
-        existedBefore = false;
-      } else {
-        existedBefore = true;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP' || code === 'EMLINK') {
+        throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
       }
+      if (code === 'EISDIR') {
+        throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
+      }
+      if (expectedIdentity && code === 'ENOENT') {
+        throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间已消失，已拒绝写入。');
+      }
+      throw err;
     }
-  }
-  assertNotAborted(signal);
-  const flags = expectedIdentity
-    ? fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0)
-    : fsConstants.O_RDWR | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0);
-  let fh: fs.FileHandle;
-  try {
-    fh = await fs.open(safeTarget, flags, 0o666);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ELOOP' || code === 'EMLINK') {
-      throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
-    }
-    if (code === 'EISDIR') {
-      throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
-    }
-    if (expectedIdentity && code === 'ENOENT') {
-      throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间已消失，已拒绝写入。');
-    }
-    throw err;
-  }
-  let writeSucceeded = false;
-  let createdNewFile = false;
-  try {
+    let hasErr = false;
+    let firstErr: unknown;
     try {
       const st = await fh.stat();
       if (!st.isFile()) {
@@ -192,75 +229,191 @@ export async function writeWorktreeTextFile(
       if (expectedIdentity && (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)) {
         throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间发生身份变化，已拒绝写入。');
       }
-      if (!expectedIdentity && !existedBefore && st.size === 0) {
-        createdNewFile = true;
-      }
       assertNotAborted(signal);
-
-      let prevBuf: Buffer | null = null;
-      if (st.size > 0 && typeof fh.read === 'function') {
-        const chunks: Buffer[] = [];
-        let totalRead = 0;
-        while (totalRead < st.size) {
-          assertNotAborted(signal);
-          const toRead = Math.min(64 * 1024, st.size - totalRead);
-          const chunk = Buffer.allocUnsafe(toRead);
-          const { bytesRead } = await fh.read(chunk, 0, toRead, totalRead);
-          if (bytesRead <= 0) break;
-          chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
-          totalRead += bytesRead;
-        }
-        prevBuf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead);
-        assertNotAborted(signal);
-      }
-
       const nextBuf = Buffer.from(content, 'utf8');
-      try {
-        if (typeof fh.write === 'function') {
-          let written = 0;
-          while (written < nextBuf.length) {
-            const { bytesWritten } = await fh.write(nextBuf, written, nextBuf.length - written, written);
-            if (bytesWritten <= 0) {
-              throw new Error('写入文件未推进任何字节。');
-            }
-            written += bytesWritten;
-          }
-        } else {
-          await fh.writeFile(content, 'utf8');
+      if (typeof fh.write === 'function') {
+        let written = 0;
+        while (written < nextBuf.length) {
+          assertNotAborted(signal);
+          const { bytesWritten } = await fh.write(nextBuf, written, nextBuf.length - written, written);
+          if (bytesWritten <= 0) throw new Error('写入文件未推进任何字节。');
+          written += bytesWritten;
         }
-        if (st.size > nextBuf.length) {
-          await fh.truncate(nextBuf.length);
-        }
-        writeSucceeded = true;
-      } catch (writeErr) {
-        if (prevBuf && prevBuf.length > 0) {
-          try {
-            if (typeof fh.write === 'function') {
-              let restored = 0;
-              while (restored < prevBuf.length) {
-                const { bytesWritten } = await fh.write(prevBuf, restored, prevBuf.length - restored, restored);
-                if (bytesWritten <= 0) break;
-                restored += bytesWritten;
-              }
-            } else {
-              await fh.writeFile(prevBuf);
-            }
-            await fh.truncate(prevBuf.length);
-          } catch {}
-        } else if (st.size === 0 && !createdNewFile) {
-          try {
-            await fh.truncate(0);
-          } catch {}
-        }
-        throw writeErr;
+      } else {
+        await fh.writeFile(content, 'utf8');
       }
-    } finally {
+      if (st.size > nextBuf.length) {
+        await fh.truncate(nextBuf.length);
+      }
+    } catch (err) {
+      hasErr = true;
+      firstErr = err;
+    }
+    try {
       await fh.close();
+    } catch (closeErr) {
+      if (!hasErr) {
+        hasErr = true;
+        firstErr = closeErr;
+      }
+    }
+    if (hasErr) throw firstErr;
+    return;
+  }
+
+  // 3.1 目标只读身份校验（零目标修改）
+  const targetInventory = await inspectTargetReadOnly(safeTarget, expectedIdentity);
+  assertNotAborted(signal);
+
+  // 3.2 同目录短名独占临时文件完整写盘（失败仅清理 tmpPath，绝不触碰 safeTarget）
+  let tmpPath = '';
+  let tmpFh: fs.FileHandle | undefined;
+  const stageFlags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  const stageMode = targetInventory ? targetInventory.mode : 0o666;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    assertNotAborted(signal);
+    const candidate = path.join(
+      realParent,
+      `.studio-wt-tmp-${process.pid}-${Date.now().toString(36)}-${(++tmpFileSeq).toString(36)}`,
+    );
+    try {
+      tmpFh = await fs.open(candidate, stageFlags, stageMode);
+      tmpPath = candidate;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 15) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!tmpFh || !tmpPath) {
+    throw new Error('无法在目标目录创建唯一暂存文件。');
+  }
+
+  const nextBuf = Buffer.from(content, 'utf8');
+  let hasStageErr = false;
+  let stageErr: unknown;
+  try {
+    assertNotAborted(signal);
+    if (typeof tmpFh.write === 'function') {
+      let written = 0;
+      while (written < nextBuf.length) {
+        assertNotAborted(signal);
+        const { bytesWritten } = await tmpFh.write(nextBuf, written, nextBuf.length - written, written);
+        if (bytesWritten <= 0) {
+          throw new Error('写入暂存文件未推进任何字节。');
+        }
+        written += bytesWritten;
+      }
+    } else {
+      await tmpFh.writeFile(content, 'utf8');
     }
   } catch (err) {
-    if (!writeSucceeded && createdNewFile && typeof fs.unlink === 'function') {
-      await fs.unlink(safeTarget).catch(() => undefined);
+    hasStageErr = true;
+    stageErr = err;
+  }
+  try {
+    await tmpFh.close();
+  } catch (closeErr) {
+    if (!hasStageErr) {
+      hasStageErr = true;
+      stageErr = closeErr;
     }
-    throw err;
+  }
+  if (hasStageErr) {
+    if (typeof fs.unlink === 'function') {
+      await fs.unlink(tmpPath).catch(() => undefined);
+    }
+    throw stageErr;
+  }
+
+  // 3.3 原子提交（新建走 link，覆盖/编辑走 lstat 复核 + rename；任何异常仅清理 tmpPath）
+  try {
+    assertNotAborted(signal);
+    if (targetInventory === null) {
+      if (typeof fs.link === 'function') {
+        try {
+          await fs.link(tmpPath, safeTarget);
+          if (typeof fs.unlink === 'function') {
+            await fs.unlink(tmpPath).catch(() => undefined);
+          }
+          return;
+        } catch (linkErr) {
+          const code = (linkErr as NodeJS.ErrnoException).code;
+          if (code === 'EEXIST') {
+            await inspectTargetReadOnly(safeTarget);
+            assertNotAborted(signal);
+            await fs.rename(tmpPath, safeTarget);
+            return;
+          }
+          if (code === 'ENOSYS' || code === 'EPERM' || code === 'EXDEV') {
+            if (typeof fs.lstat === 'function') {
+              try {
+                const curSt = await fs.lstat(safeTarget);
+                if (curSt.isSymbolicLink()) {
+                  throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
+                }
+                if (!curSt.isFile()) {
+                  throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
+                }
+                if (curSt.nlink > 1) {
+                  throw new WorktreeSecurityError('HARDLINK_REJECTED', '拒绝写入硬链接目标（可能影响任务副本外文件）。');
+                }
+              } catch (lstatErr) {
+                if (!isEnoent(lstatErr)) throw lstatErr;
+              }
+            }
+            assertNotAborted(signal);
+            await fs.rename(tmpPath, safeTarget);
+            return;
+          }
+          throw linkErr;
+        }
+      } else {
+        await inspectTargetReadOnly(safeTarget);
+        assertNotAborted(signal);
+        await fs.rename(tmpPath, safeTarget);
+        return;
+      }
+    }
+
+    if (typeof fs.lstat === 'function') {
+      let curSt: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+      try {
+        curSt = await fs.lstat(safeTarget);
+      } catch (err) {
+        if (isEnoent(err)) {
+          if (expectedIdentity) {
+            throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间已消失，已拒绝写入。');
+          }
+          curSt = null;
+        } else {
+          throw err;
+        }
+      }
+      if (curSt !== null) {
+        if (curSt.isSymbolicLink()) {
+          throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
+        }
+        if (!curSt.isFile()) {
+          throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
+        }
+        if (curSt.nlink > 1) {
+          throw new WorktreeSecurityError('HARDLINK_REJECTED', '拒绝写入硬链接目标（可能影响任务副本外文件）。');
+        }
+        if (expectedIdentity && (curSt.dev !== expectedIdentity.dev || curSt.ino !== expectedIdentity.ino)) {
+          throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间发生身份变化，已拒绝写入。');
+        }
+      }
+    }
+    assertNotAborted(signal);
+    await fs.rename(tmpPath, safeTarget);
+  } catch (commitErr) {
+    if (typeof fs.unlink === 'function') {
+      await fs.unlink(tmpPath).catch(() => undefined);
+    }
+    throw commitErr;
   }
 }

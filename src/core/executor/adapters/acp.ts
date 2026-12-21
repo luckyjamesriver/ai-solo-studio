@@ -1069,6 +1069,9 @@ export class AcpExecutor implements Executor {
         forceFinishTimer = undefined;
       }
       clearExitOrphanTimer();
+      if (child && !isChildAlive()) {
+        destroyChildStdio();
+      }
       for (const p of pendingRpc.values()) p.reject(new Error('ACP 会话已结束'));
       pendingRpc.clear();
       if (errorText) ch.push({ type: 'message', source: 'host', text: errorText });
@@ -1365,13 +1368,33 @@ export class AcpExecutor implements Executor {
         child.on('exit', (code, signal) => {
           childExited = true;
           clearKillTimer();
-          if (finished || promptCompleted || exitOrphanTimer) return;
+          if (finished) {
+            destroyChildStdio();
+            return;
+          }
+          if (promptCompleted) {
+            if (!exitOrphanTimer) {
+              exitOrphanTimer = setTimeout(() => {
+                exitOrphanTimer = undefined;
+                destroyChildStdio();
+              }, 200);
+              exitOrphanTimer.unref?.();
+            }
+            return;
+          }
+          if (exitOrphanTimer) return;
           exitOrphanTimer = setTimeout(() => {
             exitOrphanTimer = undefined;
-            if (finished || promptCompleted) return;
+            if (finished || promptCompleted) {
+              destroyChildStdio();
+              return;
+            }
             flushStdoutBuf();
             void waitPendingPermissionWrites(Math.min(200, drainMs)).finally(() => {
-              if (finished || promptCompleted) return;
+              if (finished || promptCompleted) {
+                destroyChildStdio();
+                return;
+              }
               destroyChildStdio();
               if (timedOut) finish({ kind: 'timed_out' });
               else if (stopRequested) finish({ kind: 'stopped' });
