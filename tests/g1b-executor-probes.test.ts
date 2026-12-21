@@ -1,8 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildCard } from '../src/core/acceptance/card.js';
 import { SubscriptionCliStore } from '../src/core/app/subscription-clis.js';
@@ -1328,5 +1330,220 @@ describe('G1B-FINAL · 真实竞态收口探针（固定授权根 / 落盘前取
     });
     expect(card.readyToSave).toBe(false);
     expect(card.items.find((i) => i.key === 'denied')?.status).toBe('pending_user');
+  });
+});
+
+describe('G1B-R4 · ACP 权限写排空超时、任务超时优先与子进程异常 fail-closed', () => {
+  function createMockAcpChild(
+    workDir: string,
+    onPermissionReply: (ctx: {
+      child: EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: Writable; exitCode: number | null; signalCode: NodeJS.Signals | null; kill: (sig?: NodeJS.Signals | number) => boolean };
+      finishPrompt: () => void;
+      replyCallback: (err?: Error | null) => void;
+    }) => void,
+  ): ChildProcess {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      stdin: null as unknown as Writable,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: (_sig?: NodeJS.Signals | number) => true,
+    });
+    const send = (obj: Record<string, unknown>) => {
+      child.stdout.write(`${JSON.stringify(obj)}\n`);
+    };
+    let promptId: unknown = null;
+    const finishPrompt = () => {
+      send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+    };
+    child.stdin = new Writable({
+      write(chunk, _encoding, callback) {
+        const msg = JSON.parse(chunk.toString('utf8')) as Record<string, unknown>;
+        if (msg.method === 'initialize') {
+          callback();
+          setImmediate(() => send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+        } else if (msg.method === 'session/new') {
+          callback();
+          setImmediate(() => send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-r4' } }));
+        } else if (msg.method === 'session/prompt') {
+          promptId = msg.id;
+          callback();
+          setImmediate(() =>
+            send({
+              jsonrpc: '2.0',
+              id: 'perm-r4',
+              method: 'session/request_permission',
+              params: {
+                sessionId: 's-r4',
+                toolCall: { kind: 'edit', title: 'safe edit', locations: [{ path: path.join(workDir, 'ok.txt') }] },
+                options: [
+                  { optionId: 'allow-once', kind: 'allow_once' },
+                  { optionId: 'reject-once', kind: 'reject_once' },
+                ],
+              },
+            }),
+          );
+        } else if (msg.id === 'perm-r4') {
+          onPermissionReply({ child, finishPrompt, replyCallback: callback });
+        } else {
+          callback();
+        }
+      },
+    });
+    return child as unknown as ChildProcess;
+  }
+
+  it('排空窗口超时后仍记入 blocked=1、denied=1（risk=high），迟到回调不产生重复事件或异常', async () => {
+    const dataDir = await makeTempDir('studio-g1b-r4-drain-data-');
+    const workDir = await makeTempDir('studio-g1b-r4-drain-work-');
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    let lateFired = false;
+    const lateDone = new Promise<void>((resolve) => {
+      const exec = new AcpExecutor({
+        cliId: 'agy',
+        riskGate: store,
+        permissionWriteDrainMs: 30,
+        spawnImpl: (() =>
+          createMockAcpChild(workDir, ({ finishPrompt, replyCallback }) => {
+            finishPrompt();
+            setTimeout(() => {
+              lateFired = true;
+              replyCallback(new Error('late transport error after drain'));
+              resolve();
+            }, 80);
+          })) as unknown as NonNullable<ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']>,
+      });
+
+      void collectEvents(
+        exec.start({ cwd: workDir, prompt: 'drain timeout', capabilities: resolveCapabilities() }).events,
+      ).then((events) => {
+        const blocked = events.filter((e) => e.type === 'blocked');
+        expect(blocked).toHaveLength(1);
+        const exitEv = events.find((e) => e.type === 'exit');
+        expect(exitEv?.type === 'exit' && exitEv.outcome.kind === 'exited' && exitEv.outcome.code === 0).toBe(true);
+        const denied = exitEv?.type === 'exit' ? (exitEv.denied ?? []) : [];
+        expect(denied).toHaveLength(1);
+        expect(denied[0]!.risk).toBe('high');
+        expect(denied[0]!.description).toContain('排空窗口');
+
+        const card = buildCard({
+          exit: { kind: 'exited', code: 0 },
+          changes: [{ path: 'ok.txt', status: 'added', additions: 1, deletions: 0 }],
+          checks: [],
+          criteria: [],
+          overallConfirmed: true,
+          previewed: true,
+          denied,
+          deniedAcks: denied.map(() => false),
+        });
+        expect(card.readyToSave).toBe(false);
+        expect(card.items.find((i) => i.key === 'denied')?.status).toBe('pending_user');
+      });
+    });
+
+    await lateDone;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(lateFired).toBe(true);
+  });
+
+  it('排空等待期间触发任务超时：无论权限写回调最终成功或报错均保留 timed_out，且报错时同步具备 blocked=1、denied=1', async () => {
+    const dataDir = await makeTempDir('studio-g1b-r4-timeout-data-');
+    const workDir = await makeTempDir('studio-g1b-r4-timeout-work-');
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    // 子场景 A：排空等待期间 timeoutMs 触发，随后写回调成功，且并发收到 stop() 仍保留 timed_out
+    const execOk = new AcpExecutor({
+      cliId: 'agy',
+      riskGate: store,
+      permissionWriteDrainMs: 250,
+      spawnImpl: (() =>
+        createMockAcpChild(workDir, ({ finishPrompt, replyCallback }) => {
+          finishPrompt();
+          setTimeout(() => replyCallback(), 80);
+        })) as unknown as NonNullable<ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']>,
+    });
+    const runOk = execOk.start({
+      cwd: workDir,
+      prompt: 'timeout during drain (ok write)',
+      timeoutMs: 25,
+      capabilities: resolveCapabilities(),
+    });
+    setTimeout(() => void runOk.stop(), 45);
+    const eventsOk = await collectEvents(runOk.events);
+    const exitOk = eventsOk.find((e) => e.type === 'exit');
+    expect(exitOk?.type === 'exit' && exitOk.outcome.kind === 'timed_out').toBe(true);
+
+    // 子场景 B：排空等待期间 timeoutMs 触发，随后写回调报错 -> 同时具备 timed_out 与 blocked=1、denied=1
+    const execErr = new AcpExecutor({
+      cliId: 'agy',
+      riskGate: store,
+      permissionWriteDrainMs: 250,
+      spawnImpl: (() =>
+        createMockAcpChild(workDir, ({ finishPrompt, replyCallback }) => {
+          finishPrompt();
+          setTimeout(() => replyCallback(new Error('late EPIPE during timeout')), 80);
+        })) as unknown as NonNullable<ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']>,
+    });
+    const eventsErr = await collectEvents(
+      execErr.start({
+        cwd: workDir,
+        prompt: 'timeout during drain (err write)',
+        timeoutMs: 25,
+        capabilities: resolveCapabilities(),
+      }).events,
+    );
+    expect(eventsErr.filter((e) => e.type === 'blocked')).toHaveLength(1);
+    const exitErr = eventsErr.find((e) => e.type === 'exit');
+    expect(exitErr?.type === 'exit' && exitErr.outcome.kind === 'timed_out').toBe(true);
+    const deniedErr = exitErr?.type === 'exit' ? (exitErr.denied ?? []) : [];
+    expect(deniedErr).toHaveLength(1);
+    expect(deniedErr[0]!.risk).toBe('high');
+  });
+
+  it('在途权限写期间子进程突发 error 事件：exit 前必须将未确认权限回复记入 blocked=1、denied=1', async () => {
+    const dataDir = await makeTempDir('studio-g1b-r4-err-data-');
+    const workDir = await makeTempDir('studio-g1b-r4-err-work-');
+    const store = new SubscriptionCliStore(dataDir);
+    await store.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'unknown', version: '1.5.3' }),
+    );
+
+    const exec = new AcpExecutor({
+      cliId: 'agy',
+      riskGate: store,
+      permissionWriteDrainMs: 200,
+      spawnImpl: (() =>
+        createMockAcpChild(workDir, ({ child }) => {
+          // 不调用 replyCallback，模拟权限回复尚在途时子进程突发 error
+          setImmediate(() => child.emit('error', new Error('simulated child crash')));
+        })) as unknown as NonNullable<ConstructorParameters<typeof AcpExecutor>[0]['spawnImpl']>,
+    });
+
+    const events = await collectEvents(
+      exec.start({ cwd: workDir, prompt: 'child error during pending write', capabilities: resolveCapabilities() }).events,
+    );
+    const blocked = events.filter((e) => e.type === 'blocked');
+    expect(blocked).toHaveLength(1);
+    const exitEv = events.find((e) => e.type === 'exit');
+    expect(
+      exitEv?.type === 'exit' &&
+        exitEv.outcome.kind === 'spawn_error' &&
+        exitEv.outcome.message === 'simulated child crash',
+    ).toBe(true);
+    const denied = exitEv?.type === 'exit' ? (exitEv.denied ?? []) : [];
+    expect(denied).toHaveLength(1);
+    expect(denied[0]!.risk).toBe('high');
+    expect(denied[0]!.description).toContain('未能完成写入确认');
   });
 });

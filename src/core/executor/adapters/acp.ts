@@ -59,6 +59,10 @@ export interface AcpExecutorOptions {
   sandboxRunner?: SandboxCommandRunner;
   /** 仅追加到默认敏感读取拒绝清单（永不替换默认清单，供隔离测试传入虚拟敏感目录）。 */
   extraDenyReadRoots?: readonly string[];
+  /** 退出前排空在途权限回复写入的等待上限（毫秒，默认 2000）。 */
+  permissionWriteDrainMs?: number;
+  /** 仅供单测注入可控子进程替身（生产路径始终使用 node:child_process spawn）。 */
+  spawnImpl?: typeof spawn;
 }
 
 /** 构造安全的 ACP 启动参数（绝不使用跳过权限/免确认参数）。 */
@@ -901,8 +905,19 @@ export class AcpExecutor implements Executor {
     let nextRpcId = 1;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    let forceFinishTimer: NodeJS.Timeout | undefined;
     const pendingRpc = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
-    const pendingPermissionWrites = new Set<Promise<void>>();
+    interface PendingPermissionWrite {
+      promise: Promise<void>;
+      failIfUnsettled: (reason: string) => void;
+    }
+    const pendingPermissionWrites = new Set<PendingPermissionWrite>();
+    const drainMs =
+      typeof this.options.permissionWriteDrainMs === 'number' &&
+      Number.isFinite(this.options.permissionWriteDrainMs) &&
+      this.options.permissionWriteDrainMs >= 0
+        ? this.options.permissionWriteDrainMs
+        : 2000;
     let resolveDone!: () => void;
     const done = new Promise<void>((r) => (resolveDone = r));
 
@@ -914,39 +929,66 @@ export class AcpExecutor implements Executor {
       if (!child?.stdin || !child.stdin.writable || child.stdin.destroyed) {
         return { ok: false, error: 'ACP 子进程输入管道不可写' };
       }
-      let settle: (() => void) | undefined;
-      let donePromise: Promise<void> | undefined;
-      if (trackCompletion) {
-        donePromise = new Promise<void>((resolve) => {
-          settle = resolve;
-        });
-        pendingPermissionWrites.add(donePromise);
-        void donePromise.finally(() => {
-          if (donePromise) pendingPermissionWrites.delete(donePromise);
-        });
+      if (!trackCompletion) {
+        try {
+          child.stdin.write(`${JSON.stringify(obj)}\n`, (err) => {
+            if (err && onAsyncError) onAsyncError(err);
+          });
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
       }
+
+      let settled = false;
+      let resolveEntry!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        resolveEntry = resolve;
+      });
+      const entry: PendingPermissionWrite = {
+        promise,
+        failIfUnsettled: (reason: string) => {
+          if (settled) return;
+          settled = true;
+          pendingPermissionWrites.delete(entry);
+          try {
+            onAsyncError?.(new Error(reason));
+          } finally {
+            resolveEntry();
+          }
+        },
+      };
+      pendingPermissionWrites.add(entry);
+
       try {
         child.stdin.write(`${JSON.stringify(obj)}\n`, (err) => {
+          if (settled) return;
+          settled = true;
+          pendingPermissionWrites.delete(entry);
           try {
             if (err && onAsyncError) onAsyncError(err);
           } finally {
-            settle?.();
+            resolveEntry();
           }
         });
         return { ok: true };
       } catch (err) {
-        settle?.();
+        if (!settled) {
+          settled = true;
+          pendingPermissionWrites.delete(entry);
+          resolveEntry();
+        }
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     };
 
-    const waitPendingPermissionWrites = async (maxWaitMs = 2000): Promise<void> => {
+    const waitPendingPermissionWrites = async (maxWaitMs = drainMs): Promise<void> => {
       if (pendingPermissionWrites.size === 0) return;
       const deadline = Date.now() + maxWaitMs;
       while (pendingPermissionWrites.size > 0) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        const snapshot = [...pendingPermissionWrites];
+        const snapshot = [...pendingPermissionWrites].map((e) => e.promise);
         let timer: NodeJS.Timeout | undefined;
         await Promise.race([
           Promise.allSettled(snapshot),
@@ -955,6 +997,9 @@ export class AcpExecutor implements Executor {
           }),
         ]);
         if (timer) clearTimeout(timer);
+      }
+      for (const entry of [...pendingPermissionWrites]) {
+        entry.failIfUnsettled('权限回复在会话退出排空窗口内未能完成写入确认');
       }
     };
 
@@ -972,9 +1017,22 @@ export class AcpExecutor implements Executor {
 
     const finish = (outcome: ExitOutcome, errorText?: string) => {
       if (finished) return;
+      for (const entry of [...pendingPermissionWrites]) {
+        entry.failIfUnsettled('ACP 会话结束前权限回复未能完成写入确认');
+      }
       finished = true;
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      if (forceFinishTimer) {
+        clearTimeout(forceFinishTimer);
+        forceFinishTimer = undefined;
+      }
       for (const p of pendingRpc.values()) p.reject(new Error('ACP 会话已结束'));
       pendingRpc.clear();
       if (errorText) ch.push({ type: 'message', source: 'host', text: errorText });
@@ -983,21 +1041,37 @@ export class AcpExecutor implements Executor {
       resolveDone();
     };
 
+    const isChildAlive = () => Boolean(child && child.exitCode == null && child.signalCode == null);
+
     const killChild = () => {
-      if (!child || child.exitCode !== null || child.signalCode !== null) return;
+      if (!isChildAlive()) return;
       if (sessionId) {
         writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
       }
       try {
-        child.kill('SIGTERM');
-      } catch {
-        return;
+        child?.kill('SIGTERM');
+      } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          try {
+            if (isChildAlive()) child?.kill('SIGKILL');
+          } catch {}
+          if (!finished && !forceFinishTimer) {
+            forceFinishTimer = setTimeout(() => {
+              forceFinishTimer = undefined;
+              if (finished) return;
+              finish(
+                timedOut
+                  ? { kind: 'timed_out' }
+                  : stopRequested
+                    ? { kind: 'stopped' }
+                    : { kind: 'exited', code: 1 },
+              );
+            }, 500);
+          }
+        }, 2500);
       }
-      killTimer = setTimeout(() => {
-        try {
-          if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        } catch {}
-      }, 2500);
     };
 
     const model = opts.model ?? this.options.model;
@@ -1025,8 +1099,8 @@ export class AcpExecutor implements Executor {
           }
         }
 
-        if (stopRequested) {
-          finish({ kind: 'stopped' });
+        if (timedOut || stopRequested) {
+          finish(timedOut ? { kind: 'timed_out' } : { kind: 'stopped' });
           return;
         }
 
@@ -1088,12 +1162,15 @@ export class AcpExecutor implements Executor {
         });
 
         try {
-          child = spawn(this.command, [...this.prefix, ...args], {
+          const spawnOpts = {
             cwd: realCwd,
             env: sanitizeSubEnv(this.options.env),
-            shell: false,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          });
+            shell: false as const,
+            stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
+          };
+          child = this.options.spawnImpl
+            ? this.options.spawnImpl(this.command, [...this.prefix, ...args], spawnOpts)
+            : spawn(this.command, [...this.prefix, ...args], spawnOpts);
         } catch (e) {
           finish({ kind: 'spawn_error', message: (e as Error).message });
           return;
@@ -1102,7 +1179,8 @@ export class AcpExecutor implements Executor {
 
         if (opts.timeoutMs && opts.timeoutMs > 0) {
           timeoutTimer = setTimeout(() => {
-            if (finished) return;
+            timeoutTimer = undefined;
+            if (finished || stopRequested) return;
             timedOut = true;
             killChild();
           }, opts.timeoutMs);
@@ -1188,7 +1266,12 @@ export class AcpExecutor implements Executor {
           }
         };
 
-        child.on('error', (err) => finish({ kind: 'spawn_error', message: err.message }));
+        child.on('error', (err) => {
+          if (finished) return;
+          if (timedOut) finish({ kind: 'timed_out' });
+          else if (stopRequested) finish({ kind: 'stopped' });
+          else finish({ kind: 'spawn_error', message: err.message });
+        });
         child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
           stdoutBuf += chunk;
           let idx: number;
@@ -1205,7 +1288,7 @@ export class AcpExecutor implements Executor {
         child.on('close', (code, signal) => {
           if (stdoutBuf.trim()) onLine(stdoutBuf.trim());
           if (finished || promptCompleted) return;
-          void waitPendingPermissionWrites(500).finally(() => {
+          void waitPendingPermissionWrites(Math.min(500, drainMs)).finally(() => {
             if (finished || promptCompleted) return;
             if (timedOut) finish({ kind: 'timed_out' });
             else if (stopRequested) finish({ kind: 'stopped' });
@@ -1220,10 +1303,20 @@ export class AcpExecutor implements Executor {
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
             clientInfo: { name: 'ai_solo_studio', version: '0.3.0' },
           });
-          if (stopRequested || timedOut || finished) return;
+          if (finished) return;
+          if (timedOut || stopRequested) {
+            await waitPendingPermissionWrites(Math.min(500, drainMs));
+            finish(timedOut ? { kind: 'timed_out' } : { kind: 'stopped' });
+            return;
+          }
           const sess = await sendRequest('session/new', { cwd: realCwd, mcpServers: [] });
           sessionId = typeof sess?.sessionId === 'string' ? sess.sessionId : 'default';
-          if (stopRequested || timedOut || finished) return;
+          if (finished) return;
+          if (timedOut || stopRequested) {
+            await waitPendingPermissionWrites(Math.min(500, drainMs));
+            finish(timedOut ? { kind: 'timed_out' } : { kind: 'stopped' });
+            return;
+          }
           const promptRes = await sendRequest('session/prompt', {
             sessionId,
             prompt: [{ type: 'text', text: opts.prompt }],
@@ -1231,14 +1324,15 @@ export class AcpExecutor implements Executor {
           promptCompleted = true;
           await waitPendingPermissionWrites();
           const stopReason = typeof promptRes?.stopReason === 'string' ? promptRes.stopReason : 'end_turn';
-          if (stopRequested) finish({ kind: 'stopped' });
-          else if (stopReason === 'cancelled') finish({ kind: 'stopped' });
+          if (timedOut) finish({ kind: 'timed_out' });
+          else if (stopRequested || stopReason === 'cancelled') finish({ kind: 'stopped' });
           else finish({ kind: 'exited', code: 0 });
         })().catch((err: Error) => {
-          void waitPendingPermissionWrites(500).finally(() => {
-            if (stopRequested) finish({ kind: 'stopped' });
-            else if (timedOut) finish({ kind: 'timed_out' });
-            else if (!finished) {
+          void waitPendingPermissionWrites(Math.min(500, drainMs)).finally(() => {
+            if (finished) return;
+            if (timedOut) finish({ kind: 'timed_out' });
+            else if (stopRequested) finish({ kind: 'stopped' });
+            else {
               killChild();
               finish({ kind: 'exited', code: 1 }, `${label} 执行出错：${err.message}`);
             }
@@ -1260,8 +1354,14 @@ export class AcpExecutor implements Executor {
       },
       async stop() {
         if (finished) return;
-        stopRequested = true;
-        if (!child) finish({ kind: 'stopped' });
+        if (!timedOut) {
+          stopRequested = true;
+          if (timeoutTimer) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = undefined;
+          }
+        }
+        if (!child) finish(timedOut ? { kind: 'timed_out' } : { kind: 'stopped' });
         else killChild();
         await done;
       },
