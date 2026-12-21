@@ -110,8 +110,8 @@ export interface ControllerOptions {
   resolveExecutor?: (executorId?: string) => Promise<ResolvedExecutor>;
   /** 当选定非 Codex 执行体或外部交接时使用的独立受限检查沙箱兜底（阶段 8C） */
   fallbackSandboxRunner?: SandboxCommandRunner;
-  /** 获取当前已通过连接测试的全部可用执行者列表 */
-  getVerifiedExecutors?: () => Promise<VerifiedExecutorOption[]>;
+  /** 获取当前已通过连接测试的全部可用执行者列表（仅在明确传入 strict: true 时透传底层探测异常） */
+  getVerifiedExecutors?: (opts?: { strict?: boolean }) => Promise<VerifiedExecutorOption[]>;
   /** 保存前检查进度推送事件回调（主进程向渲染层推送实时步骤状态） */
   onSaveProgress?: (ev: SaveProgressEvent) => void;
 }
@@ -243,16 +243,51 @@ export class TaskController {
     return { tasks: await Promise.all(tasks.map((t) => this.view(t))), preferredMode: await this.preferredMode() };
   }
 
+  private async resolveDefaultInitialExecutor(
+    verifiedOverride?: VerifiedExecutorOption[],
+  ): Promise<{ id: string; displayName: string } | undefined> {
+    if (!this.o.aiSettings || !this.o.getVerifiedExecutors) return undefined;
+    const verified = verifiedOverride ?? (await this.o.getVerifiedExecutors().catch(() => []));
+    const eff = await this.o.aiSettings.resolveEffectiveExecutor(this.o.repo, verified);
+    return { id: eff.id, displayName: eff.id === 'codex' ? 'Codex' : eff.label };
+  }
+
+  private async resolveInheritedExecutor(t: Task): Promise<{ id: string; displayName: string } | undefined> {
+    const prevId = typeof t.executorId === 'string' && t.executorId.trim() ? t.executorId.trim() : '';
+    // 显式保留 unset：避免连续两次修改需求时静默切回默认执行者（如 codex）
+    if (prevId === 'unset') {
+      return { id: 'unset', displayName: '未设置' };
+    }
+    if (this.o.getVerifiedExecutors) {
+      // 不吞异常：仅在修改需求重建任务路径启用严格探测，配置或探测异常必须在放弃旧任务前中止，避免旧任务丢失
+      const verified = await this.o.getVerifiedExecutors({ strict: true });
+      if (prevId) {
+        const hit = verified.find((v) => v.id === prevId);
+        if (hit) {
+          return { id: hit.id, displayName: hit.id === 'codex' ? 'Codex' : hit.label };
+        }
+        // 原执行者已删除/停用/失效：绝不继承失效 ID，也不未经用户确认静默切换至其他服务商
+        return { id: 'unset', displayName: '未设置' };
+      }
+      return this.resolveDefaultInitialExecutor(verified);
+    }
+    if (prevId) {
+      const displayName =
+        typeof t.executorName === 'string' && t.executorName.trim()
+          ? t.executorName.trim()
+          : prevId === 'codex'
+            ? 'Codex'
+            : prevId;
+      return { id: prevId, displayName };
+    }
+    return undefined;
+  }
+
   async create(request: unknown): Promise<TaskView> {
     if (typeof request !== 'string' || !request.trim()) throw new Error('请先写下你想让 AI 做什么。');
     if (request.length > 4000) throw new Error('需求太长了，请精简到 4000 字以内。');
     await this.ready();
-    let initialExecutor: { id: string; displayName: string } | undefined;
-    if (this.o.aiSettings && this.o.getVerifiedExecutors) {
-      const verified = await this.o.getVerifiedExecutors().catch(() => []);
-      const eff = await this.o.aiSettings.resolveEffectiveExecutor(this.o.repo, verified);
-      initialExecutor = { id: eff.id, displayName: eff.id === 'codex' ? 'Codex' : eff.label };
-    }
+    const initialExecutor = await this.resolveDefaultInitialExecutor();
     const t = await this.r().create(request.trim(), initialExecutor);
     const threadId = await this.d().ensureBoundThread(t);
     const bound = await this.r().bindThread(t.id, threadId);
@@ -1246,10 +1281,12 @@ export class TaskController {
     if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
     const threadId = await this.ensureTaskThread(t);
     const cur = await this.d().getView(t);
+    // 先校验并解析新任务执行者，成功后再停线程与放弃旧任务，防止解析失败导致旧任务丢失
+    const inheritedExecutor = await this.resolveInheritedExecutor(t);
     await this.d().stopThread(t.id, threadId, '用户修改需求，终止当前线程并以修改后的需求重新开始');
     await this.r().discard(t.id);
 
-    const nextTask = await this.r().create(newRequest.trim());
+    const nextTask = await this.r().create(newRequest.trim(), inheritedExecutor);
     const nextThreadId = await this.d().ensureBoundThread(nextTask, cur.preset);
     const bound = await this.r().bindThread(nextTask.id, nextThreadId);
     return this.view(bound);

@@ -138,27 +138,95 @@ interface ReplayState {
 
 export class RecordStore {
   private static readonly opened = new Map<string, Promise<RecordStore>>();
+  private static readonly instances = new Map<string, RecordStore>();
+  private static readonly opening = new Set<Promise<unknown>>();
+  private static readonly closing = new Set<Promise<void>>();
+  private static closeGeneration = 0;
+  private static activeCloseAll = 0;
 
   /** 打开（取得租约并对账）。同一进程里同一目录只会有一个 RecordStore：同一进程就是同一个写入者。 */
-  static async open(root: string, opts: OpenOptions = {}): Promise<RecordStore> {
-    await requireLocalVolume(root, opts.volumeProbe); // 先检查所在的卷，再创建任何东西
-    await fs.mkdir(root, { recursive: true });
-    const key = await fs.realpath(root); // 符号链接指向同一目录时也只算一个写入者
-    const existing = RecordStore.opened.get(key);
-    if (existing) return existing;
-    const p = RecordStore.create(key, opts);
-    RecordStore.opened.set(key, p);
-    p.catch(() => RecordStore.opened.delete(key));
+  static open(root: string, opts: OpenOptions = {}): Promise<RecordStore> {
+    if (RecordStore.activeCloseAll > 0) {
+      return Promise.reject(new WriterLockedError(root, '数据目录正在关闭'));
+    }
+    const openGen = RecordStore.closeGeneration;
+    const isStaleOpen = () =>
+      RecordStore.activeCloseAll > 0 || RecordStore.closeGeneration !== openGen;
+
+    const p = (async (): Promise<RecordStore> => {
+      await requireLocalVolume(root, opts.volumeProbe); // 先检查所在的卷，再创建任何东西
+      if (isStaleOpen()) throw new WriterLockedError(root, '数据目录正在关闭');
+      await fs.mkdir(root, { recursive: true });
+      if (isStaleOpen()) throw new WriterLockedError(root, '数据目录正在关闭');
+      const key = await fs.realpath(root); // 符号链接指向同一目录时也只算一个写入者
+      if (isStaleOpen()) throw new WriterLockedError(key, '数据目录正在关闭');
+
+      const existing = RecordStore.opened.get(key);
+      if (existing) {
+        const store = await existing;
+        if (isStaleOpen()) {
+          await store.close().catch(() => undefined);
+          throw new WriterLockedError(key, '数据目录正在关闭');
+        }
+        return store;
+      }
+
+      const createdP = RecordStore.create(key, opts, openGen);
+      RecordStore.opened.set(key, createdP);
+      createdP.catch(() => {
+        if (RecordStore.opened.get(key) === createdP) {
+          RecordStore.opened.delete(key);
+        }
+      });
+      const store = await createdP;
+      if (isStaleOpen()) {
+        await store.close().catch(() => undefined);
+        throw new WriterLockedError(key, '数据目录正在关闭');
+      }
+      return store;
+    })();
+
+    RecordStore.opening.add(p);
+    const cleanup = () => {
+      RecordStore.opening.delete(p);
+    };
+    p.then(cleanup, cleanup);
     return p;
   }
 
-  /** 关闭本进程打开的所有记录库（释放数据目录租约）。应用退出时调用。 */
+  /** 关闭本进程打开及正在关闭中的所有记录库（代际门控拒绝新开库与写入，并并发等待写队列排空与租约释放）。应用退出时调用。 */
   static async closeAll(): Promise<void> {
-    const all = [...RecordStore.opened.values()];
-    for (const p of all) await p.then((s) => s.close()).catch(() => undefined);
+    RecordStore.closeGeneration += 1;
+    RecordStore.activeCloseAll += 1;
+    try {
+      while (
+        RecordStore.instances.size > 0 ||
+        RecordStore.opened.size > 0 ||
+        RecordStore.opening.size > 0 ||
+        RecordStore.closing.size > 0
+      ) {
+        // 同步触发所有已打开实例进入关闭态，避免逐库串行等待期间其他记录库继续接受新写入
+        const live = [...RecordStore.instances.values()];
+        const syncCloses = live.map((s) => s.close().catch(() => undefined));
+        // 并发等待仍在打开途中的记录库初始化完成后立即关闭
+        const pendingOpens = [...RecordStore.opened.values()].map((p) =>
+          p.then((s) => s.close()).catch(() => undefined),
+        );
+        // 等待尚未完成卷检查 / mkdir / realpath 的前置 open() 流程收敛
+        const preOpens = [...RecordStore.opening].map((p) => p.catch(() => undefined));
+        // 等待全部在途关闭（写队列排空 + 租约释放）彻底完成
+        const inFlightCloses = [...RecordStore.closing].map((c) => c.catch(() => undefined));
+        await Promise.all([...syncCloses, ...pendingOpens, ...preOpens, ...inFlightCloses]);
+      }
+    } finally {
+      RecordStore.activeCloseAll -= 1;
+    }
   }
 
-  private static async create(root: string, opts: OpenOptions): Promise<RecordStore> {
+  private static async create(root: string, opts: OpenOptions, openGen: number): Promise<RecordStore> {
+    const isStaleOpen = () =>
+      RecordStore.activeCloseAll > 0 || RecordStore.closeGeneration !== openGen;
+    if (isStaleOpen()) throw new WriterLockedError(root, '数据目录正在关闭');
     const lockTarget = path.join(root, '.writer');
     await fs.appendFile(lockTarget, '');
     const store = new RecordStore(root);
@@ -176,18 +244,28 @@ export class RecordStore {
       if ((e as NodeJS.ErrnoException).code === 'ELOCKED') throw new WriterLockedError(root, '另一个写入者持有数据目录租约');
       throw e;
     }
+    if (isStaleOpen()) {
+      await store.close();
+      throw new WriterLockedError(root, '数据目录正在关闭');
+    }
     try {
       store.report = await store.reconcile();
     } catch (e) {
       await store.close();
       throw e;
     }
+    if (isStaleOpen()) {
+      await store.close();
+      throw new WriterLockedError(root, '数据目录正在关闭');
+    }
+    RecordStore.instances.set(root, store);
     return store;
   }
 
   private release: (() => Promise<void>) | undefined;
   private compromised: Error | undefined;
   private closed = false;
+  private closePromise: Promise<void> | undefined;
   private seq = 0;
   private queue: Promise<unknown> = Promise.resolve();
   /** 最近一次（打开时）对账的结果 */
@@ -206,21 +284,34 @@ export class RecordStore {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
+    if (RecordStore.instances.get(this.root) === this) {
+      RecordStore.instances.delete(this.root);
+    }
     RecordStore.opened.delete(this.root);
-    await this.release?.().catch(() => undefined);
+    const p = (async () => {
+      await this.queue.catch(() => undefined);
+      await this.release?.().catch(() => undefined);
+    })();
+    this.closePromise = p;
+    RecordStore.closing.add(p);
+    const cleanup = () => {
+      RecordStore.closing.delete(p);
+    };
+    p.then(cleanup, cleanup);
+    return p;
   }
 
   /** 串行执行：同一个数据目录的所有写入排队（进程内互斥） */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new WriterLockedError(this.root, '数据目录已关闭'));
     const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
     return run;
   }
 
   private assertWritable(): void {
-    if (this.closed) throw new WriterLockedError(this.root, '数据目录已关闭');
     if (this.compromised) throw new WriterLockedError(this.root, `租约已丢失（${this.compromised.message}）`);
   }
 

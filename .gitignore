@@ -4,5 +4,7 @@ dist-renderer/
 .studio/
 .code-review-graph/
 .graphify/
+.worktrees/
+.review/
 *.log
 .DS_Store
