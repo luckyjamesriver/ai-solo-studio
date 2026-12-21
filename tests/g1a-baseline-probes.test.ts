@@ -551,6 +551,30 @@ describe('G1A 回归探针 2 · TaskController.modifyDiscussionRequirements 执�
     expect(taskAfter.state).not.toBe('discarded');
     expect(taskAfter.executorId).toBe('sub:agy');
   });
+
+  it('无真实 codex CLI（getVerifiedExecutors 返回空）且默认执行者为 codex 时，create() 仍保留 executorId === codex', async () => {
+    const repo = await makeGitRepo({ 'index.html': '<h1>v0</h1>\n' });
+    const dataDir = await makeTempDir('studio-g1a-no-codex-cli-');
+    const aiSettings = new AiSettingsStore(dataDir);
+
+    const ctl = new TaskController({
+      repo,
+      makeExecutor: () => new FakeExecutor([]),
+      pickDirectory: async () => null,
+      prefs: new TaskPrefs(dataDir),
+      aiSettings,
+      getVerifiedExecutors: async () => [],
+      makeThinkers: (preset) => ({
+        preset,
+        planner: new FakeThinker([], { available: true }, { id: 'codex', service: 'Codex' }),
+        single: true,
+      }),
+    });
+
+    const created = await ctl.create('无本地 codex CLI 时的常规新建任务');
+    expect(created.executorId).toBe('codex');
+    expect(created.executorText).toBe('Codex');
+  });
 });
 
 describe('G1A 回归探针 3 · lifecycle.ts 退出防重入、窗口销毁安全降级与跨窗口 pendingInit 隔离', () => {

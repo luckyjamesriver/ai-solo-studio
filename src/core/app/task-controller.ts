@@ -249,9 +249,6 @@ export class TaskController {
     if (!this.o.aiSettings || !this.o.getVerifiedExecutors) return undefined;
     const verified = verifiedOverride ?? (await this.o.getVerifiedExecutors().catch(() => []));
     const eff = await this.o.aiSettings.resolveEffectiveExecutor(this.o.repo, verified);
-    if (eff.id === 'unset' || eff.problem !== null) {
-      return { id: 'unset', displayName: '未设置' };
-    }
     return { id: eff.id, displayName: eff.id === 'codex' ? 'Codex' : eff.label };
   }
 
