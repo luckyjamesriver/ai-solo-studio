@@ -296,6 +296,7 @@ export class TaskController {
 
   async setTaskExecutor(id: unknown, executorId: unknown): Promise<TaskView> {
     const tid = this.checkArg(TASK_ID, id);
+    if (this.ops.has(tid)) throw new Error(MESSAGES.busy);
     if (this.active.has(tid)) throw new Error('只有未开工的任务才能切换执行者。');
     if (
       typeof executorId !== 'string' ||
@@ -329,6 +330,7 @@ export class TaskController {
   }
 
   private async applyPlan(t: Task, plan: PlanInput, extraDirs: string[]): Promise<Task> {
+    if (this.ops.has(t.id)) throw new Error(MESSAGES.busy);
     if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
     // 完全信任下联网与额外目录没有意义（本来就不受限），不带入，避免界面上看起来像“限制”
     const caps = resolveCapabilities({
@@ -1248,6 +1250,7 @@ export class TaskController {
   async decideDiscussionApproval(id: unknown, decision: unknown): Promise<{ view: DiscussionView; task: TaskView }> {
     if (decision !== 'approve' && decision !== 'reject' && decision !== 'stop') throw new Error(VIEW_TEXT.invalidArgument);
     const tid = this.checkArg(TASK_ID, id);
+    if (this.ops.has(tid)) throw new Error(MESSAGES.busy);
     const t = await this.load(tid);
     if (t.manualReview) throw new Error(MESSAGES.abnormal);
     if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能执行方案批准操作。');
@@ -1294,7 +1297,7 @@ export class TaskController {
       if (!['draft', 'clarifying'].includes(latest.state)) {
         throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
       }
-      if (latest.request !== t.request) {
+      if (latest.request !== t.request || latest.executorId !== t.executorId) {
         throw new Error(MESSAGES.stateConflict);
       }
       const latestThreadId = latest.threadId ?? threadId;
@@ -1327,6 +1330,7 @@ export class TaskController {
 
   async skipDiscussion(id: unknown): Promise<TaskView> {
     const tid = this.checkArg(TASK_ID, id);
+    if (this.ops.has(tid)) throw new Error(MESSAGES.busy);
     const t = await this.load(tid);
     if (t.manualReview) throw new Error(MESSAGES.abnormal);
     if (t.state !== 'draft' && t.state !== 'clarifying') throw new Error('只有尚未进入施工计划的任务才能跳过讨论。');

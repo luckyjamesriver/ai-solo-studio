@@ -62,12 +62,15 @@ function collectDotGitTargets(p: string, out: string[]): void {
   const pushUnique = (target: string) => {
     if (!out.includes(target)) out.push(target);
   };
+  const addCanonical = (target: string) => {
+    for (const canon of canonicalizeSandboxPaths(target)) pushUnique(canon);
+  };
   if (isDotGitPath(p)) {
     pushUnique(p);
     let cur = p;
     while (true) {
       if (path.basename(cur).normalize('NFC').toLowerCase() === '.git') {
-        for (const canon of canonicalizeSandboxPaths(cur)) pushUnique(canon);
+        addCanonical(cur);
       }
       const parent = path.dirname(cur);
       if (parent === cur) break;
@@ -75,9 +78,31 @@ function collectDotGitTargets(p: string, out: string[]): void {
     }
     return;
   }
-  for (const canon of canonicalizeSandboxPaths(path.join(p, '.git'))) {
-    pushUnique(canon);
-  }
+  const dotGit = path.join(p, '.git');
+  addCanonical(dotGit);
+  // 关联 Git worktree 的 `.git` 是指向真实 gitdir 的文本指针文件；同步解析 gitdir 与 commondir 并纳入写拒绝保护
+  try {
+    const st = fs.lstatSync(dotGit);
+    if (st.isFile() && st.size > 0 && st.size <= 4096) {
+      const content = fs.readFileSync(dotGit, 'utf8');
+      const m = content.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+      const rawGitDir = m?.[1]?.trim();
+      if (rawGitDir && !/[\0\r\n]/.test(rawGitDir)) {
+        const resolvedGitDir = path.resolve(p, rawGitDir);
+        addCanonical(resolvedGitDir);
+        try {
+          const commonFile = path.join(resolvedGitDir, 'commondir');
+          const cst = fs.lstatSync(commonFile);
+          if (cst.isFile() && cst.size > 0 && cst.size <= 4096) {
+            const rawCommon = fs.readFileSync(commonFile, 'utf8').trim();
+            if (rawCommon && !/[\0\r\n]/.test(rawCommon)) {
+              addCanonical(path.resolve(resolvedGitDir, rawCommon));
+            }
+          }
+        } catch {}
+      }
+    }
+  } catch {}
 }
 
 export interface SeatbeltProfileOptions {
