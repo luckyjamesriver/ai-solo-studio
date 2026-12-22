@@ -456,8 +456,14 @@ async function createController(dir: string): Promise<TaskController> {
   });
 }
 
-async function projectStatus(projectId: unknown) {
-  const entry = openProjects.setActive(projectId);
+type ProjectStatusTarget = {
+  id: string;
+  path: string;
+  name: string;
+  controller: TaskController;
+};
+
+async function buildProjectStatus(entry: ProjectStatusTarget) {
   const dir = entry.path;
   const repo = await G.isRepo(dir);
   const taskList = repo ? await entry.controller.listTasksRaw() : [];
@@ -481,6 +487,11 @@ async function projectStatus(projectId: unknown) {
   };
 }
 
+async function projectStatus(projectId: unknown) {
+  const entry = openProjects.setActive(projectId);
+  return buildProjectStatus(entry);
+}
+
 type OpenResult =
   | { kind: 'opened'; status: Awaited<ReturnType<typeof projectStatus>> }
   | { kind: 'needs_init'; name: string; path: string }
@@ -488,32 +499,99 @@ type OpenResult =
   | { kind: 'cancelled' }
   | { kind: 'declined' };
 
-async function registerOpenedRepo(dir: string): Promise<OpenResult> {
+type OpenRequestGuard = { ownerWin: BrowserWindow; reqEpoch: number };
+const inFlightRepoOpens = new Map<string, { count: number; store?: RecordStore }>();
+
+async function registerOpenedRepo(dir: string, guard?: OpenRequestGuard): Promise<OpenResult> {
+  const isStale = () => Boolean(guard && !windowState.isCurrentPendingInitRequest(guard.reqEpoch, guard.ownerWin));
+  if (isStale()) return { kind: 'cancelled' };
+
   const existing = openProjects.findByPath(dir);
   if (existing) {
     await recent().record(dir);
-    return { kind: 'opened', status: await projectStatus(existing.id) };
-  }
-  const ctrl = await createController(dir);
-  let recordStore: RecordStore;
-  try {
-    recordStore = await ctrl.openRecordStore();
-  } catch (e) {
-    // 数据目录不在本地 APFS，或被另一个写入者占用：不打开这个项目，如实说明（不写任何数据）
-    if (e instanceof VolumeNotSupportedError || e instanceof WriterLockedError) {
-      return { kind: 'rejected', reason: e.message };
+    if (isStale()) return { kind: 'cancelled' };
+    let status: Awaited<ReturnType<typeof buildProjectStatus>>;
+    try {
+      status = await buildProjectStatus(existing);
+    } catch (e) {
+      if (isStale()) return { kind: 'cancelled' };
+      throw e;
     }
-    throw e;
+    if (isStale()) return { kind: 'cancelled' };
+    if (!openProjects.has(existing.id)) return { kind: 'cancelled' };
+    openProjects.setActive(existing.id);
+    return { kind: 'opened', status };
   }
-  const rec = await recent().record(dir);
-  openProjects.open({
-    id: rec.id,
-    path: dir,
-    name: path.basename(dir),
-    controller: ctrl,
-    recordStore,
-  });
-  return { kind: 'opened', status: await projectStatus(rec.id) };
+
+  const ctrl = await createController(dir);
+  if (isStale()) return { kind: 'cancelled' };
+
+  const prevInFlight = inFlightRepoOpens.get(dir);
+  const inFlightState = prevInFlight ?? { count: 0 };
+  inFlightState.count += 1;
+  inFlightRepoOpens.set(dir, inFlightState);
+  let recordStore: RecordStore | undefined;
+  let adopted = false;
+  try {
+    try {
+      recordStore = await ctrl.openRecordStore();
+      inFlightState.store = recordStore;
+    } catch (e) {
+      if (isStale()) return { kind: 'cancelled' };
+      // 数据目录不在本地 APFS，或被另一个写入者占用：不打开这个项目，如实说明（不写任何数据）
+      if (e instanceof VolumeNotSupportedError || e instanceof WriterLockedError) {
+        return { kind: 'rejected', reason: e.message };
+      }
+      throw e;
+    }
+    if (isStale()) return { kind: 'cancelled' };
+
+    const rec = await recent().record(dir);
+    if (isStale()) return { kind: 'cancelled' };
+
+    let status: Awaited<ReturnType<typeof buildProjectStatus>>;
+    try {
+      status = await buildProjectStatus({
+        id: rec.id,
+        path: dir,
+        name: path.basename(dir),
+        controller: ctrl,
+      });
+    } catch (e) {
+      if (isStale()) return { kind: 'cancelled' };
+      throw e;
+    }
+    if (isStale()) return { kind: 'cancelled' };
+
+    const racedExisting = openProjects.findByPath(dir);
+    if (racedExisting) {
+      if (racedExisting.recordStore === recordStore) adopted = true;
+      openProjects.setActive(racedExisting.id);
+      return { kind: 'opened', status: { ...status, id: racedExisting.id, name: racedExisting.name } };
+    }
+
+    openProjects.open({
+      id: rec.id,
+      path: dir,
+      name: path.basename(dir),
+      controller: ctrl,
+      recordStore,
+    });
+    adopted = true;
+    return { kind: 'opened', status };
+  } finally {
+    inFlightState.count -= 1;
+    const remaining = inFlightState.count;
+    const candidateStore = recordStore ?? inFlightState.store;
+    if (remaining <= 0) inFlightRepoOpens.delete(dir);
+    if (candidateStore && !adopted) {
+      const owned = openProjects.findByPath(dir);
+      const stillShared = (owned && owned.recordStore === candidateStore) || remaining > 0;
+      if (!stillShared) {
+        await candidateStore.close().catch(() => undefined);
+      }
+    }
+  }
 }
 
 async function validateAndOpenProject(input: string, ownerWin: BrowserWindow, reqEpoch: number): Promise<OpenResult> {
@@ -534,7 +612,7 @@ async function validateAndOpenProject(input: string, ownerWin: BrowserWindow, re
     }
     return { kind: 'needs_init', name: path.basename(v.path), path: v.path };
   }
-  return registerOpenedRepo(v.path);
+  return registerOpenedRepo(v.path, { ownerWin, reqEpoch });
 }
 
 /** 校验 → 判断是否 Git 项目 → 打开或进入“等待确认创建版本记录”。所有入口（对话框、最近项目）都经过这里。 */
@@ -693,8 +771,11 @@ ipcMain.handle('project:init', async (_e, consent: unknown): Promise<OpenResult>
   const target = windowState.consumePendingInit(callerWin);
   if (!target) throw new Error('没有等待确认的文件夹。');
   if (consent !== true) return { kind: 'declined' };
+  const reqEpoch = windowState.beginPendingInitRequest(callerWin);
+  if (reqEpoch === null) return { kind: 'cancelled' };
   await G.initRepo(target);
-  return registerOpenedRepo(target);
+  if (!windowState.isCurrentPendingInitRequest(reqEpoch, callerWin)) return { kind: 'cancelled' };
+  return registerOpenedRepo(target, { ownerWin: callerWin, reqEpoch });
 });
 ipcMain.handle('disclosure:get', () => disclosure());
 ipcMain.handle('disclosure:accept', async () => {

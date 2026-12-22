@@ -6,6 +6,7 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
@@ -27,6 +28,9 @@ jobs:
       - name: Install Electron binary (macOS)
         if: runner.os == 'macOS'
         run: node node_modules/electron/install.js
+      - name: Electron headless smoke (macOS)
+        if: runner.os == 'macOS'
+        run: node scripts/smoke.mjs
       - name: Electron end-to-end (macOS)
         if: runner.os == 'macOS'
         run: npx vitest run -c vitest.e2e.config.ts

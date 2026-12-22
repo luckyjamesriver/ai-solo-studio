@@ -84,6 +84,19 @@ async function waitForState(ctl: TaskController, taskId: string, states: TaskSta
   throw new Error(`任务 ${taskId} 未进入目标状态 ${states.join(',')}`);
 }
 
+async function waitForInactive(
+  ctl: TaskController,
+  taskId: string,
+  states: TaskState[] = ['reviewing', 'stopped'],
+): Promise<void> {
+  await waitForState(ctl, taskId, states);
+  for (let i = 0; i < 100; i++) {
+    if (!ctl.isTaskActive(taskId) && !(await ctl.getAcceptanceView(taskId)).busy) return;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(`任务 ${taskId} 仍处于活跃或忙碌状态`);
+}
+
 async function startStandardTask(ctl: TaskController, request: string, criteria: string[] = []): Promise<string> {
   const t = await ctl.create(request);
   await ctl.savePlan(t.id, { goal: request, criteria, mode: 'standard', network: false });
@@ -94,7 +107,7 @@ async function startStandardTask(ctl: TaskController, request: string, criteria:
 afterEach(async () => {
   await Promise.all(stores.splice(0).map((s) => s.close().catch(() => undefined)));
   await RecordStore.closeAll().catch(() => undefined);
-  for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 describe('多项目后台与工作台汇总（阶段 2 第一部分）', () => {
@@ -130,7 +143,7 @@ describe('多项目后台与工作台汇总（阶段 2 第一部分）', () => {
 
     // 项目 B 同时创建、执行、预览并保存，完全不受项目 A 的 running 和 manualReview 影响
     const taskBId = await startStandardTask(ctlB, '更新 b.txt');
-    await waitForState(ctlB, taskBId, ['reviewing']);
+    await waitForInactive(ctlB, taskBId, ['reviewing']);
     expect((await ctlA.get(taskAId)).state).toBe('running');
     expect(ctlA.isTaskActive(taskAId)).toBe(true);
 
@@ -153,8 +166,9 @@ describe('多项目后台与工作台汇总（阶段 2 第一部分）', () => {
 
     // 停掉项目 A 第一个任务后，检查项目 A 的另一个待保存任务仍会被项目 A 自己的 manualReview 锁住
     await ctlA.stop(taskAId);
+    await waitForInactive(ctlA, taskAId, ['reviewing', 'stopped']);
     const taskA2Id = await startStandardTask(ctlA, '项目 A 待保存任务');
-    await waitForState(ctlA, taskA2Id, ['reviewing']);
+    await waitForInactive(ctlA, taskA2Id, ['reviewing']);
     let accA2 = await ctlA.getAcceptanceView(taskA2Id);
     accA2 = (accA2.preview?.kind ? await ctlA.openPreview(taskA2Id, accA2.version) : await ctlA.skipPreview(taskA2Id, accA2.version)).view;
     accA2 = (await ctlA.confirmOverall(taskA2Id, accA2.version)).view;
@@ -192,7 +206,7 @@ describe('多项目后台与工作台汇总（阶段 2 第一部分）', () => {
 
     // 停止后可正常关闭，且关闭后原 projectId 也被拒绝、存储锁已释放可再次打开
     await ctlA.stop(taskAId);
-    await waitForState(ctlA, taskAId, ['reviewing']);
+    await waitForInactive(ctlA, taskAId, ['reviewing']);
     const ok = await mgr.close('proj-a');
     expect(ok).toEqual({ ok: true });
     expect(mgr.has('proj-a')).toBe(false);
@@ -219,7 +233,7 @@ describe('多项目后台与工作台汇总（阶段 2 第一部分）', () => {
 
     // B: 1 个已保存（最近结束） + 1 个恢复未确认异常（待决定且排最前）
     const tSaveId = await startStandardTask(ctlB, 'B 保存任务');
-    await waitForState(ctlB, tSaveId, ['reviewing']);
+    await waitForInactive(ctlB, tSaveId, ['reviewing']);
     let vB = await ctlB.getAcceptanceView(tSaveId);
     vB = (vB.preview?.kind ? await ctlB.openPreview(tSaveId, vB.version) : await ctlB.skipPreview(tSaveId, vB.version)).view;
     vB = (await ctlB.confirmOverall(tSaveId, vB.version)).view;
@@ -262,6 +276,7 @@ describe('多项目后台与工作台汇总（阶段 2 第一部分）', () => {
     }
 
     await ctlA.stop(tRunId);
+    await waitForInactive(ctlA, tRunId, ['reviewing', 'stopped']);
   });
 
   it('classifyTaskState 静态穷举覆盖 TaskState 全部 17 种状态与三层标签映射（B5 单元测试）', () => {
@@ -404,7 +419,9 @@ describe('多项目后台与工作台汇总（阶段 2 第一部分）', () => {
     expect(htmlMixed).toContain('data-testid="project-badge-proj-mix"');
 
     await ctlRunOnly.stop(runTaskId);
+    await waitForInactive(ctlRunOnly, runTaskId, ['reviewing', 'stopped']);
     await ctlMixed.stop(mixRunId);
+    await waitForInactive(ctlMixed, mixRunId, ['reviewing', 'stopped']);
   });
 
   it('项目看板展示讨论中空列且位于施工中左侧；任务页展示 3 步阶段条（1 讨论 → 2 施工 → 3 验收）', () => {

@@ -63,13 +63,16 @@ async function inspectTargetReadOnly(
 ): Promise<TargetInventory | null> {
   let targetFh: fs.FileHandle;
   try {
-    targetFh = await fs.open(safeTarget, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    targetFh = await fs.open(
+      safeTarget,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ELOOP' || code === 'EMLINK') {
       throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
     }
-    if (code === 'EISDIR') {
+    if (code === 'EISDIR' || code === 'ENXIO') {
       throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
     }
     if (code === 'ENOENT') {
@@ -197,9 +200,31 @@ export async function writeWorktreeTextFile(
 
   // 极简测试替身未实现 fs.rename 时保留最小兼容路径（标准 node:fs/promises 一律走下方原子暂存）
   if (typeof fs.rename !== 'function') {
+    if (typeof fs.lstat === 'function') {
+      try {
+        const preSt = await fs.lstat(safeTarget);
+        if (preSt.isSymbolicLink()) {
+          throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
+        }
+        if (!preSt.isFile()) {
+          throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
+        }
+        if (preSt.nlink > 1) {
+          throw new WorktreeSecurityError('HARDLINK_REJECTED', '拒绝写入硬链接目标（可能影响任务副本外文件）。');
+        }
+      } catch (lstatErr) {
+        if (isEnoent(lstatErr)) {
+          if (expectedIdentity) {
+            throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间已消失，已拒绝写入。');
+          }
+        } else {
+          throw lstatErr;
+        }
+      }
+    }
     const fallbackFlags = expectedIdentity
-      ? fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0)
-      : fsConstants.O_WRONLY | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0);
+      ? fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      : fsConstants.O_WRONLY | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
     let fh: fs.FileHandle;
     try {
       fh = await fs.open(safeTarget, fallbackFlags, 0o666);
@@ -208,7 +233,7 @@ export async function writeWorktreeTextFile(
       if (code === 'ELOOP' || code === 'EMLINK') {
         throw new WorktreeSecurityError('SYMLINK_REJECTED', '拒绝写入符号链接目标。');
       }
-      if (code === 'EISDIR') {
+      if (code === 'EISDIR' || code === 'ENXIO') {
         throw new WorktreeSecurityError('NON_REGULAR_FILE', '拒绝写入非普通文件目标。');
       }
       if (expectedIdentity && code === 'ENOENT') {
@@ -333,13 +358,11 @@ export async function writeWorktreeTextFile(
   try {
     assertNotAborted(signal);
     if (targetInventory === null) {
-      if (typeof fs.link === 'function') {
+      if (typeof fs.link === 'function' && typeof fs.unlink === 'function') {
+        let linked = false;
         try {
           await fs.link(tmpPath, safeTarget);
-          if (typeof fs.unlink === 'function') {
-            await fs.unlink(tmpPath).catch(() => undefined);
-          }
-          return;
+          linked = true;
         } catch (linkErr) {
           const code = (linkErr as NodeJS.ErrnoException).code;
           if (code === 'EEXIST') {
@@ -370,6 +393,29 @@ export async function writeWorktreeTextFile(
             return;
           }
           throw linkErr;
+        }
+        if (linked) {
+          try {
+            await fs.unlink(tmpPath);
+            return;
+          } catch (unlinkErr) {
+            if (isEnoent(unlinkErr)) {
+              if (typeof fs.lstat === 'function') {
+                let targetSt: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+                try {
+                  targetSt = await fs.lstat(safeTarget);
+                } catch (lstatErr) {
+                  if (!isEnoent(lstatErr)) throw lstatErr;
+                }
+                if (targetSt !== null && targetSt.nlink > 1) {
+                  throw unlinkErr;
+                }
+              }
+              return;
+            }
+            // 绝不 rename、绝不触碰或删除 safeTarget，直接重抛原 unlinkErr（外层 catch 仅对 tmpPath 做 best-effort 清理）
+            throw unlinkErr;
+          }
         }
       } else {
         await inspectTargetReadOnly(safeTarget);

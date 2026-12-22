@@ -7,6 +7,7 @@ import { resolveCapabilities, type Capabilities } from '../../capabilities/model
 import type { SandboxCommandRunner, SandboxExecRequest, SandboxExecResult } from '../../checks/scripts.js';
 import { hostEnv } from '../../env/host-env.js';
 import { buildFullTrustMode, sensitiveFallbackList, type FullTrustRecords } from '../modes.js';
+import { containsDotGit } from '../path-guard.js';
 
 export const DEFAULT_SANDBOX_EXEC_PATH = '/usr/bin/sandbox-exec';
 const MAX_CAPTURE_BYTES = 256 * 1024;
@@ -54,7 +55,64 @@ function expandSubpathClauses(paths: string[]): string {
 }
 
 function isDotGitPath(p: string): boolean {
-  return /(?:^|\/)\.git(?:\/|$)/.test(p.replace(/\\/g, '/'));
+  return containsDotGit(p);
+}
+
+function isIgnorableGitMetaErr(err: unknown): boolean {
+  const code = typeof err === 'object' && err !== null ? (err as NodeJS.ErrnoException).code : undefined;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function collectDotGitTargets(p: string, out: string[]): void {
+  const pushUnique = (target: string) => {
+    if (!out.includes(target)) out.push(target);
+  };
+  const addCanonical = (target: string) => {
+    for (const canon of canonicalizeSandboxPaths(target)) pushUnique(canon);
+  };
+  if (isDotGitPath(p)) {
+    pushUnique(p);
+    let cur = p;
+    while (true) {
+      if (path.basename(cur).normalize('NFC').toLowerCase() === '.git') {
+        addCanonical(cur);
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return;
+  }
+  const dotGit = path.join(p, '.git');
+  addCanonical(dotGit);
+  // 关联 Git worktree 的 `.git` 是指向真实 gitdir 的文本指针文件；同步解析 gitdir 与 commondir 并纳入写拒绝保护。
+  // 仅忽略 ENOENT/ENOTDIR（非 Git 目录或无 commondir）；其他 I/O 错误（如 EIO/EACCES）按 fail-closed 直接上抛。
+  try {
+    const st = fs.lstatSync(dotGit);
+    if (st.isFile() && st.size > 0 && st.size <= 4096) {
+      const content = fs.readFileSync(dotGit, 'utf8');
+      const m = content.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+      const rawGitDir = m?.[1]?.trim();
+      if (rawGitDir && !/[\0\r\n]/.test(rawGitDir)) {
+        const resolvedGitDir = path.resolve(p, rawGitDir);
+        addCanonical(resolvedGitDir);
+        try {
+          const commonFile = path.join(resolvedGitDir, 'commondir');
+          const cst = fs.lstatSync(commonFile);
+          if (cst.isFile() && cst.size > 0 && cst.size <= 4096) {
+            const rawCommon = fs.readFileSync(commonFile, 'utf8').trim();
+            if (rawCommon && !/[\0\r\n]/.test(rawCommon)) {
+              addCanonical(path.resolve(resolvedGitDir, rawCommon));
+            }
+          }
+        } catch (commonErr) {
+          if (!isIgnorableGitMetaErr(commonErr)) throw commonErr;
+        }
+      }
+    }
+  } catch (dotGitErr) {
+    if (!isIgnorableGitMetaErr(dotGitErr)) throw dotGitErr;
+  }
 }
 
 export interface SeatbeltProfileOptions {
@@ -66,21 +124,42 @@ export interface SeatbeltProfileOptions {
 
 /**
  * 生成脱离 Codex 的 macOS Seatbelt (SBPL) 检查沙箱配置档：
- * - standard / 只读模式：
+ * - standard / 只读模式（含 `fileAccess === 'worktree_read_only'`，即便传入 `fullTrust: true` 也强制走受限只读档）：
  *   - 拒绝读取 `sensitiveFallbackList` 中的凭证与敏感目录（经规范化路径同时拦截符号链接别名）；
  *   - 仅允许写入工作副本（`cwd`）及显式授予的 `extraWritableDirs`（以及 `/dev/null` / `/dev/dtracehelper`）；
- *   - 显式禁止写入可写根内的 `.git`；
+ *   - 显式禁止写入可写根内的 `.git`（经 `containsDotGit` 统一拦截 `.GIT` / `.Git` 等变体）；
  *   - 默认完全断网（`(deny network*)`），仅当 `externalNetwork === 'on'` 且无域名白名单限制时放行网络；
- * - fullTrust 模式（只能由 `buildFullTrustMode` 核验后进入）：放开为 `(allow default)`。
+ * - fullTrust 模式（仅当非只读且经 `buildFullTrustMode` 核验后进入）：
+ *   - 放行基础操作 `(allow default)`，并按 ADR 0010 §2 追加后置永久红线规则：
+ *     1. 拒绝读写 `denyPaths` 敏感凭据清单；
+ *     2. 拒绝写入工作副本及额外可写目录下的 `.git` 元数据。
  */
 export function buildSeatbeltProfile(opts: SeatbeltProfileOptions): string {
-  if (opts.fullTrust) {
-    return ['(version 1)', '(allow default)'].join('\n');
-  }
-
   const caps = opts.capabilities;
+  const effectiveFullTrust = opts.fullTrust === true && caps.fileAccess !== 'worktree_read_only';
   const denySources = opts.denyRead ?? sensitiveFallbackList(os.homedir());
   const denyPaths = [...new Set(denySources.flatMap((d) => canonicalizeSandboxPaths(d)))];
+
+  if (effectiveFullTrust) {
+    const gitLockTargets: string[] = [];
+    const rawRoots = [opts.cwd, ...caps.extraWritableDirs];
+    for (const root of rawRoots) {
+      for (const p of canonicalizeSandboxPaths(root)) {
+        collectDotGitTargets(p, gitLockTargets);
+      }
+    }
+    const lines: string[] = ['(version 1)', '(allow default)'];
+    if (denyPaths.length > 0) {
+      lines.push(`(deny file-read* file-write* ${expandSubpathClauses(denyPaths)})`);
+    }
+    if (gitLockTargets.length > 0) {
+      const gitRules = gitLockTargets
+        .flatMap((g) => [`(literal ${escapeSbString(g)})`, `(subpath ${escapeSbString(g)})`])
+        .join(' ');
+      lines.push(`(deny file-write* ${gitRules})`);
+    }
+    return lines.join('\n');
+  }
 
   const writeTargets: string[] = [];
   const gitLockTargets: string[] = [];
@@ -88,10 +167,12 @@ export function buildSeatbeltProfile(opts: SeatbeltProfileOptions): string {
     const rawRoots = [opts.cwd, ...caps.extraWritableDirs];
     for (const root of rawRoots) {
       for (const p of canonicalizeSandboxPaths(root)) {
-        if (isDotGitPath(p)) continue;
+        if (isDotGitPath(p)) {
+          collectDotGitTargets(p, gitLockTargets);
+          continue;
+        }
         if (!writeTargets.includes(p)) writeTargets.push(p);
-        const dotGit = path.join(p, '.git');
-        if (!gitLockTargets.includes(dotGit)) gitLockTargets.push(dotGit);
+        collectDotGitTargets(p, gitLockTargets);
       }
     }
   }

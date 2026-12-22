@@ -294,6 +294,22 @@ export class TaskController {
     return this.view(bound);
   }
 
+  private async withTaskOp<T>(
+    tid: string,
+    work: () => Promise<T>,
+    opts: { rejectActive?: boolean } = {},
+  ): Promise<T> {
+    if (this.ops.has(tid) || (opts.rejectActive && this.active.has(tid)) || this.r().isBusy(tid)) {
+      throw new Error(MESSAGES.busy);
+    }
+    this.ops.add(tid);
+    try {
+      return await work();
+    } finally {
+      this.ops.delete(tid);
+    }
+  }
+
   async setTaskExecutor(id: unknown, executorId: unknown): Promise<TaskView> {
     const tid = this.checkArg(TASK_ID, id);
     if (this.active.has(tid)) throw new Error('只有未开工的任务才能切换执行者。');
@@ -305,12 +321,15 @@ export class TaskController {
     ) {
       throw new Error('无效的执行者编号。');
     }
-    const verified = this.o.getVerifiedExecutors ? await this.o.getVerifiedExecutors() : [];
-    const hit = verified.find((v) => v.id === executorId);
-    if (!hit) {
-      throw new Error('所选执行者尚未通过连接测试或已不可用，请先在「设置 → AI 与角色」完成连接测试。');
-    }
-    return this.view(await this.r().setTaskExecutor(tid, hit.id, hit.id === 'codex' ? 'Codex' : hit.label));
+    const updated = await this.withTaskOp(tid, async () => {
+      const verified = this.o.getVerifiedExecutors ? await this.o.getVerifiedExecutors() : [];
+      const hit = verified.find((v) => v.id === executorId);
+      if (!hit) {
+        throw new Error('所选执行者尚未通过连接测试或已不可用，请先在「设置 → AI 与角色」完成连接测试。');
+      }
+      return this.r().setTaskExecutor(tid, hit.id, hit.id === 'codex' ? 'Codex' : hit.label);
+    });
+    return this.view(updated);
   }
 
   async get(id: unknown): Promise<TaskView> {
@@ -328,45 +347,73 @@ export class TaskController {
     return { goal, criteria, mode: p.mode, network: p.network };
   }
 
-  private async applyPlan(t: Task, plan: PlanInput, extraDirs: string[]): Promise<Task> {
-    if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
-    // 完全信任下联网与额外目录没有意义（本来就不受限），不带入，避免界面上看起来像“限制”
-    const caps = resolveCapabilities({
-      constructionMode: plan.mode,
-      externalNetwork: plan.mode === 'standard' && plan.network ? 'on' : 'off',
-      extraWritableDirs: plan.mode === 'standard' ? extraDirs : [],
+  private async applyPlan(
+    id: string,
+    derive: (latest: Task) => { plan: PlanInput; extraDirs: string[] },
+  ): Promise<Task> {
+    return this.withTaskOp(id, async () => {
+      const latest = await this.load(id);
+      if (!EDITABLE.includes(latest.state)) throw new Error('任务已经开工，不能再修改计划。');
+      const { plan, extraDirs } = derive(latest);
+      // 完全信任下联网与额外目录没有意义（本来就不受限），不带入，避免界面上看起来像“限制”
+      const caps = resolveCapabilities({
+        constructionMode: plan.mode,
+        externalNetwork: plan.mode === 'standard' && plan.network ? 'on' : 'off',
+        extraWritableDirs: plan.mode === 'standard' ? extraDirs : [],
+      });
+      const planned = await this.r().setPlan(latest.id, { goal: plan.goal, inScope: [], outOfScope: [], criteria: plan.criteria, risks: [], irreversible: [], capabilities: caps });
+      await this.o.prefs.setMode(this.o.repo, plan.mode);
+      return planned;
     });
-    const planned = await this.r().setPlan(t.id, { goal: plan.goal, inScope: [], outOfScope: [], criteria: plan.criteria, risks: [], irreversible: [], capabilities: caps });
-    await this.o.prefs.setMode(this.o.repo, plan.mode);
-    return planned;
   }
 
   async savePlan(id: unknown, input: unknown): Promise<TaskView> {
     const t = await this.load(id);
-    const plan = this.parsePlan(input, t.request);
-    return this.view(await this.applyPlan(t, plan, t.plan?.capabilities.extraWritableDirs ?? []));
+    if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
+    const updated = await this.applyPlan(t.id, (latest) => ({
+      plan: this.parsePlan(input, latest.request),
+      extraDirs: latest.plan?.capabilities.extraWritableDirs ?? [],
+    }));
+    return this.view(updated);
   }
 
   async addExtraDir(id: unknown): Promise<AddDirResult> {
     const t = await this.load(id);
     if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
     const picked = await this.o.pickDirectory();
-    if (!picked) return { view: await this.view(t), cancelled: true, rejected: null };
+    if (!picked) return { view: await this.view((await this.r().store.get(t.id)) ?? t), cancelled: true, rejected: null };
     const v = await validateExtraDir(picked, { repo: this.o.repo });
-    if (!v.ok) return { view: await this.view(t), cancelled: false, rejected: v.reason };
-    const caps = t.plan?.capabilities;
-    const plan: PlanInput = { goal: t.plan?.goal ?? t.request, criteria: t.plan?.criteria ?? [], mode: 'standard', network: caps?.externalNetwork === 'on' };
-    const dirs = [...new Set([...(caps?.extraWritableDirs ?? []), v.dir])];
-    return { view: await this.view(await this.applyPlan(t, plan, dirs)), cancelled: false, rejected: null };
+    if (!v.ok) return { view: await this.view((await this.r().store.get(t.id)) ?? t), cancelled: false, rejected: v.reason };
+    const updated = await this.applyPlan(t.id, (latest) => {
+      const caps = latest.plan?.capabilities;
+      const plan: PlanInput = {
+        goal: latest.plan?.goal ?? latest.request,
+        criteria: latest.plan?.criteria ?? [],
+        mode: 'standard',
+        network: caps?.externalNetwork === 'on',
+      };
+      const extraDirs = [...new Set([...(caps?.extraWritableDirs ?? []), v.dir])];
+      return { plan, extraDirs };
+    });
+    return { view: await this.view(updated), cancelled: false, rejected: null };
   }
 
   async removeExtraDir(id: unknown, key: unknown): Promise<TaskView> {
     const t = await this.load(id);
     if (typeof key !== 'string') throw new Error('无效的选项。');
-    const caps = t.plan?.capabilities;
-    const dirs = (caps?.extraWritableDirs ?? []).filter((d) => extraDirKey(d) !== key);
-    const plan: PlanInput = { goal: t.plan?.goal ?? t.request, criteria: t.plan?.criteria ?? [], mode: caps?.constructionMode ?? 'standard', network: caps?.externalNetwork === 'on' };
-    return this.view(await this.applyPlan(t, plan, dirs));
+    if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
+    const updated = await this.applyPlan(t.id, (latest) => {
+      const caps = latest.plan?.capabilities;
+      const extraDirs = (caps?.extraWritableDirs ?? []).filter((d) => extraDirKey(d) !== key);
+      const plan: PlanInput = {
+        goal: latest.plan?.goal ?? latest.request,
+        criteria: latest.plan?.criteria ?? [],
+        mode: caps?.constructionMode ?? 'standard',
+        network: caps?.externalNetwork === 'on',
+      };
+      return { plan, extraDirs };
+    });
+    return this.view(updated);
   }
 
   /**
@@ -1248,27 +1295,29 @@ export class TaskController {
   async decideDiscussionApproval(id: unknown, decision: unknown): Promise<{ view: DiscussionView; task: TaskView }> {
     if (decision !== 'approve' && decision !== 'reject' && decision !== 'stop') throw new Error(VIEW_TEXT.invalidArgument);
     const tid = this.checkArg(TASK_ID, id);
-    const t = await this.load(tid);
-    if (t.manualReview) throw new Error(MESSAGES.abnormal);
-    if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能执行方案批准操作。');
-    const threadId = await this.ensureTaskThread(t);
-    const cur = await this.d().getView(t);
-    if (cur.state !== 'awaiting_approval') throw new Error('当前尚未到达方案批准节点。');
-    const outcome = await this.d().runTurnSync(t, threadId, cur.preset, { approval: decision });
-    if (outcome.kind === 'approved') {
-      const payload = await this.d().readApprovedPayload(threadId);
-      const converted = convertApprovedPlanToTaskPlan(payload);
-      const mode = await this.preferredMode();
-      await this.r().applyApprovedDiscussion(t.id, {
-        goal: converted.goal,
-        criteria: converted.criteria,
-        rejectedRisks: converted.rejectedRisks,
-        planUnreviewed: converted.single,
-        approvedPlanPath: converted.planPath,
-        capabilities: resolveCapabilities({ constructionMode: mode, externalNetwork: 'off', extraWritableDirs: [] }),
-      });
-    }
-    const updatedTask = await this.load(t.id);
+    const updatedTask = await this.withTaskOp(tid, async () => {
+      const t = await this.load(tid);
+      if (t.manualReview) throw new Error(MESSAGES.abnormal);
+      if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能执行方案批准操作。');
+      const threadId = await this.ensureTaskThread(t);
+      const cur = await this.d().getView(t);
+      if (cur.state !== 'awaiting_approval') throw new Error('当前尚未到达方案批准节点。');
+      const outcome = await this.d().runTurnSync(t, threadId, cur.preset, { approval: decision });
+      if (outcome.kind === 'approved') {
+        const payload = await this.d().readApprovedPayload(threadId);
+        const converted = convertApprovedPlanToTaskPlan(payload);
+        const mode = await this.preferredMode();
+        await this.r().applyApprovedDiscussion(t.id, {
+          goal: converted.goal,
+          criteria: converted.criteria,
+          rejectedRisks: converted.rejectedRisks,
+          planUnreviewed: converted.single,
+          approvedPlanPath: converted.planPath,
+          capabilities: resolveCapabilities({ constructionMode: mode, externalNetwork: 'off', extraWritableDirs: [] }),
+        });
+      }
+      return this.load(t.id);
+    });
     return { view: await this.d().getView(updatedTask), task: await this.view(updatedTask) };
   }
 
@@ -1276,19 +1325,38 @@ export class TaskController {
     if (typeof newRequest !== 'string' || !newRequest.trim()) throw new Error('修改后的需求不能为空。');
     if (newRequest.length > 4000) throw new Error('需求太长了，请精简到 4000 字以内。');
     const tid = this.checkArg(TASK_ID, id);
-    const t = await this.load(tid);
-    if (t.manualReview) throw new Error(MESSAGES.abnormal);
-    if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
-    const threadId = await this.ensureTaskThread(t);
-    const cur = await this.d().getView(t);
-    // 先校验并解析新任务执行者，成功后再停线程与放弃旧任务，防止解析失败导致旧任务丢失
-    const inheritedExecutor = await this.resolveInheritedExecutor(t);
-    await this.d().stopThread(t.id, threadId, '用户修改需求，终止当前线程并以修改后的需求重新开始');
-    await this.r().discard(t.id);
+    const bound = await this.withTaskOp(
+      tid,
+      async () => {
+        const t = await this.load(tid);
+        if (t.manualReview) throw new Error(MESSAGES.abnormal);
+        if (!['draft', 'clarifying'].includes(t.state)) throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
+        const threadId = await this.ensureTaskThread(t);
+        const cur = await this.d().getView(t);
+        // 先校验并解析新任务执行者，成功后再停线程与放弃旧任务，防止解析失败导致旧任务丢失
+        const inheritedExecutor = await this.resolveInheritedExecutor(t);
+        // 探测期间原任务可能已被其他操作推进或进入异常态，停线程与放弃前重新核实最新任务记录
+        const latest = await this.load(tid);
+        if (latest.manualReview) throw new Error(MESSAGES.abnormal);
+        if (!['draft', 'clarifying'].includes(latest.state)) {
+          throw new Error('只有讨论中的任务才能修改需求并重开讨论。');
+        }
+        if (latest.request !== t.request || latest.executorId !== t.executorId) {
+          throw new Error(MESSAGES.stateConflict);
+        }
+        const latestThreadId = latest.threadId ?? threadId;
+        await this.d().stopThread(latest.id, latestThreadId, '用户修改需求，终止当前线程并以修改后的需求重新开始');
+        const disc = await this.r().discard(latest.id);
+        if (!disc.ok) {
+          throw new Error(disc.detail || '放弃原讨论任务失败，未创建新任务。');
+        }
 
-    const nextTask = await this.r().create(newRequest.trim(), inheritedExecutor);
-    const nextThreadId = await this.d().ensureBoundThread(nextTask, cur.preset);
-    const bound = await this.r().bindThread(nextTask.id, nextThreadId);
+        const nextTask = await this.r().create(newRequest.trim(), inheritedExecutor);
+        const nextThreadId = await this.d().ensureBoundThread(nextTask, cur.preset);
+        return this.r().bindThread(nextTask.id, nextThreadId);
+      },
+      { rejectActive: true },
+    );
     return this.view(bound);
   }
 
@@ -1306,23 +1374,25 @@ export class TaskController {
 
   async skipDiscussion(id: unknown): Promise<TaskView> {
     const tid = this.checkArg(TASK_ID, id);
-    const t = await this.load(tid);
-    if (t.manualReview) throw new Error(MESSAGES.abnormal);
-    if (t.state !== 'draft' && t.state !== 'clarifying') throw new Error('只有尚未进入施工计划的任务才能跳过讨论。');
-    if (this.d().isRunning(t.id)) throw new Error('思考者正在运行，请稍候再跳过。');
-    if (t.threadId) {
-      await this.d().stopThread(t.id, t.threadId, '用户跳过讨论，直接填写施工计划');
-    }
-    const mode = await this.preferredMode();
-    const caps = resolveCapabilities({ constructionMode: mode, externalNetwork: 'off', extraWritableDirs: [] });
-    const planned = await this.r().setPlan(t.id, {
-      goal: t.request,
-      inScope: [],
-      outOfScope: [],
-      criteria: [],
-      risks: [],
-      irreversible: [],
-      capabilities: caps,
+    const planned = await this.withTaskOp(tid, async () => {
+      const t = await this.load(tid);
+      if (t.manualReview) throw new Error(MESSAGES.abnormal);
+      if (t.state !== 'draft' && t.state !== 'clarifying') throw new Error('只有尚未进入施工计划的任务才能跳过讨论。');
+      if (this.d().isRunning(t.id)) throw new Error('思考者正在运行，请稍候再跳过。');
+      if (t.threadId) {
+        await this.d().stopThread(t.id, t.threadId, '用户跳过讨论，直接填写施工计划');
+      }
+      const mode = await this.preferredMode();
+      const caps = resolveCapabilities({ constructionMode: mode, externalNetwork: 'off', extraWritableDirs: [] });
+      return this.r().setPlan(t.id, {
+        goal: t.request,
+        inScope: [],
+        outOfScope: [],
+        criteria: [],
+        risks: [],
+        irreversible: [],
+        capabilities: caps,
+      });
     });
     return this.view(planned);
   }
