@@ -181,6 +181,7 @@ export class ClaudeApiThinker implements Thinker {
       }, timeoutMs);
 
       let res: Response;
+      let rawBody: string;
       try {
         res = await doFetch(endpoint, {
           method: 'POST',
@@ -198,6 +199,7 @@ export class ClaudeApiThinker implements Thinker {
           }),
           signal: controller.signal,
         });
+        rawBody = await res.text();
       } catch (e) {
         clearTimeout(timer);
         if (timedOut) {
@@ -221,7 +223,6 @@ export class ClaudeApiThinker implements Thinker {
         clearTimeout(timer);
       }
 
-      const rawBody = await res.text().catch(() => '');
       let parsedBody: AnthropicMessagesResponse | null = null;
       if (rawBody) {
         try {

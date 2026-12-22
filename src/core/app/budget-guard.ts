@@ -263,6 +263,12 @@ export class BudgetGuard implements BudgetGuardHook {
   private readonly app: AppStore;
   private gate: Promise<void> = Promise.resolve();
   private inFlightRequests = 0;
+  /** 记账落盘失败时的同月 fail-closed 内存缓冲，防止持久化异常导致计数丢失或绕过熔断。 */
+  private unpersisted: { monthKey: string; requests: number; costCny: number } = {
+    monthKey: '',
+    requests: 0,
+    costCny: 0,
+  };
 
   constructor(dataDir: string, storeOpts: AppStoreOptions = {}) {
     this.app = new AppStore(dataDir, storeOpts);
@@ -277,10 +283,26 @@ export class BudgetGuard implements BudgetGuardHook {
     return run;
   }
 
+  private syncUnpersistedMonth(currentMonth: string): void {
+    if (this.unpersisted.monthKey !== currentMonth) {
+      this.unpersisted = { monthKey: currentMonth, requests: 0, costCny: 0 };
+    }
+  }
+
+  private applyUnpersisted(state: BudgetGuardState): BudgetGuardState {
+    this.syncUnpersistedMonth(state.monthKey);
+    if (this.unpersisted.requests === 0 && this.unpersisted.costCny === 0) return state;
+    return {
+      ...state,
+      requestCount: state.requestCount + this.unpersisted.requests,
+      spentEstimateCny: roundCny(state.spentEstimateCny + this.unpersisted.costCny),
+    };
+  }
+
   async getStatus(now: Date = new Date()): Promise<BudgetGuardStatus> {
     const raw = await this.app.read(BUDGET_RECORD_ID);
     const { state } = sanitizeStoredState(raw, now);
-    return toStatus(state);
+    return toStatus(this.applyUnpersisted(state));
   }
 
   async updateConfig(rawPatch: unknown, now: Date = new Date()): Promise<BudgetGuardStatus> {
@@ -303,7 +325,7 @@ export class BudgetGuard implements BudgetGuardHook {
         },
         'budget-guard-update',
       );
-      return toStatus(sanitizeStoredState(saved, now).state);
+      return toStatus(this.applyUnpersisted(sanitizeStoredState(saved, now).state));
     });
   }
 
@@ -323,12 +345,22 @@ export class BudgetGuard implements BudgetGuardHook {
         );
         state = sanitizeStoredState(saved, now).state;
       }
-      if (!state.enabled) {
-        return { allowed: true };
+      const merged = this.applyUnpersisted(state);
+      const reserve = () => {
+        this.inFlightRequests += 1;
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+        };
+      };
+      if (!merged.enabled) {
+        return { allowed: true, release: reserve() };
       }
       const effectiveState: BudgetGuardState = {
-        ...state,
-        requestCount: state.requestCount + this.inFlightRequests,
+        ...merged,
+        requestCount: merged.requestCount + this.inFlightRequests,
       };
       const ev = evaluateState(effectiveState);
       if (ev.limitReached) {
@@ -338,13 +370,7 @@ export class BudgetGuard implements BudgetGuardHook {
           disclosure: BUDGET_HONESTY_DISCLOSURE,
         };
       }
-      this.inFlightRequests += 1;
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
-      };
+      const release = reserve();
       if (ev.warningActive && ev.warningMessage) {
         return { allowed: true, warning: ev.warningMessage, release };
       }
@@ -362,22 +388,36 @@ export class BudgetGuard implements BudgetGuardHook {
       throw new Error('请求计数增量必须为非负整数。');
     }
     return this.withGate(async () => {
-      const saved = await this.app.update(
-        BUDGET_RECORD_ID,
-        defaultState(now) as unknown as Record<string, unknown>,
-        (cur) => {
-          const { state } = sanitizeStoredState(cur, now);
-          const next: BudgetGuardState = {
-            ...state,
-            spentEstimateCny: roundCny(state.spentEstimateCny + addCost),
-            requestCount: state.requestCount + addRequests,
-            updatedAt: now.toISOString(),
-          };
-          return next as unknown as Record<string, unknown>;
-        },
-        'budget-guard-record-usage',
-      );
-      return toStatus(sanitizeStoredState(saved, now).state);
+      const currentMonth = monthKeyOf(now);
+      this.syncUnpersistedMonth(currentMonth);
+      const totalAddCost = roundCny(addCost + this.unpersisted.costCny);
+      const totalAddRequests = addRequests + this.unpersisted.requests;
+      try {
+        const saved = await this.app.update(
+          BUDGET_RECORD_ID,
+          defaultState(now) as unknown as Record<string, unknown>,
+          (cur) => {
+            const { state } = sanitizeStoredState(cur, now);
+            const next: BudgetGuardState = {
+              ...state,
+              spentEstimateCny: roundCny(state.spentEstimateCny + totalAddCost),
+              requestCount: state.requestCount + totalAddRequests,
+              updatedAt: now.toISOString(),
+            };
+            return next as unknown as Record<string, unknown>;
+          },
+          'budget-guard-record-usage',
+        );
+        this.unpersisted = { monthKey: currentMonth, requests: 0, costCny: 0 };
+        return toStatus(sanitizeStoredState(saved, now).state);
+      } catch (err) {
+        this.unpersisted = {
+          monthKey: currentMonth,
+          requests: totalAddRequests,
+          costCny: totalAddCost,
+        };
+        throw err;
+      }
     });
   }
 }

@@ -10,6 +10,7 @@ import {
   checkExternalCliPlatformSupport,
   verifySha256File,
 } from '../src/core/env/runtime-tiers.js';
+import { AppStore } from '../src/core/app/app-store.js';
 import {
   BUDGET_HONESTY_DISCLOSURE,
   BudgetGuard,
@@ -389,11 +390,13 @@ describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', 
     const jan = new Date(2026, 0, 15, 10, 0, 0);
     const feb = new Date(2026, 1, 1, 9, 0, 0);
 
-    // 默认未启用 → 放行且附带诚实披露
+    // 默认未启用 → 放行（仍返回幂等 release 跟踪在途）且附带诚实披露
     const init = await guard.getStatus(jan);
     expect(init.enabled).toBe(false);
     expect(init.disclosure).toBe(BUDGET_HONESTY_DISCLOSURE);
-    expect(await guard.checkBeforeRequest(jan)).toEqual({ allowed: true });
+    const disabledCheck = await guard.checkBeforeRequest(jan);
+    expect(disabledCheck.allowed).toBe(true);
+    if (disabledCheck.allowed) disabledCheck.release?.();
 
     // 开启预算：月限 ¥10，告警线 0.8（¥8），请求上限 5 次
     await guard.updateConfig(
@@ -598,5 +601,198 @@ describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', 
     expect(thinkRes.status).toBe('failed');
     expect(thinkRes.error).toContain(BUDGET_HONESTY_DISCLOSURE);
     expect(thinkerFetch).toHaveBeenCalledTimes(0);
+  });
+
+  it('R3-1 响应体停滞超时释放：响应头已返回但正文挂起时，callProviderModel 与 ClaudeApiThinker 均按 timeoutMs 中断并释放预算名额', async () => {
+    const dataDir = makeTempDir('aiss-n1a-stall-');
+    const guard = new BudgetGuard(dataDir);
+    await guard.updateConfig({ enabled: true, monthlyLimitCny: 10, monthlyRequestLimit: 1 });
+
+    const makeStalledResponse = (signal?: AbortSignal | null) =>
+      ({
+        ok: true,
+        status: 200,
+        text: () =>
+          new Promise<string>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new Error('aborted'));
+              return;
+            }
+            signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          }),
+      }) as unknown as Response;
+
+    // 1. callProviderModel：正文挂起 → 50ms 超时中断并释放名额
+    const stalledClientFetch = vi.fn(async (_url: string, init?: RequestInit) => makeStalledResponse(init?.signal));
+    const stalledRes = await callProviderModel({
+      protocol: 'openai_compat',
+      endpoint: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      secret: 'sk-test-stall',
+      messages: [{ role: 'user', content: 'stall' }],
+      fetchImpl: stalledClientFetch as unknown as typeof fetch,
+      budgetGuard: guard,
+      timeoutMs: 50,
+    });
+    expect(stalledRes.ok).toBe(false);
+    expect(stalledClientFetch).toHaveBeenCalledTimes(1);
+
+    // 2. ClaudeApiThinker：名额已释放可进入；同样正文挂起 → 50ms 超时中断并释放名额
+    const stalledThinkerFetch = vi.fn(async (_url: string, init?: RequestInit) => makeStalledResponse(init?.signal));
+    const thinker = new ClaudeApiThinker({
+      getSecret: async () => 'sk-ant-test-stall',
+      budgetGuard: guard,
+      fetchImpl: stalledThinkerFetch as unknown as typeof fetch,
+      timeoutMs: 50,
+    });
+    const stalledThink = await thinker.think({
+      role: 'planner',
+      system: 'sys',
+      context: { required: [] },
+      task: 'stall',
+      output: { type: 'object', properties: {}, required: [] },
+    });
+    expect(stalledThink.status).toBe('timeout');
+    expect(stalledThinkerFetch).toHaveBeenCalledTimes(1);
+
+    // 3. 预算名额未泄漏，后续正常请求可放行并成功完成
+    const okFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'recovered' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const recovered = await callProviderModel({
+      protocol: 'openai_compat',
+      endpoint: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      secret: 'sk-test-stall',
+      messages: [{ role: 'user', content: 'ok' }],
+      fetchImpl: okFetch as unknown as typeof fetch,
+      budgetGuard: guard,
+      timeoutMs: 2000,
+    });
+    expect(recovered.ok).toBe(true);
+    expect(okFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('R3-2 记账落盘失败 fail-closed：上限 1 次时 AppStore 记账写入失败，第 2 次请求仍被零网络请求拦截', async () => {
+    const dataDir = makeTempDir('aiss-n1a-persistfail-');
+    const guard = new BudgetGuard(dataDir);
+    await guard.updateConfig({ enabled: true, monthlyLimitCny: 10, monthlyRequestLimit: 1 });
+
+    const origUpdate = AppStore.prototype.update;
+    const updateSpy = vi.spyOn(AppStore.prototype, 'update').mockImplementation(function (this: AppStore, id, empty, mutate, note) {
+      if (note === 'budget-guard-record-usage') {
+        return Promise.reject(new Error('simulated disk full'));
+      }
+      return origUpdate.call(this, id, empty, mutate, note);
+    });
+
+    try {
+      const fetchSpy = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 20, completion_tokens: 20 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+
+      const first = await callProviderModel({
+        protocol: 'openai_compat',
+        endpoint: 'https://api.deepseek.com',
+        model: 'deepseek-chat',
+        secret: 'sk-test-pf',
+        messages: [{ role: 'user', content: 'first' }],
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        budgetGuard: guard,
+      });
+      expect(first.ok).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // 即使 AppStore 记账落盘抛错，内存 fail-closed 缓冲仍锁住计数，第 2 次必须零网络请求拦截
+      const second = await callProviderModel({
+        protocol: 'openai_compat',
+        endpoint: 'https://api.deepseek.com',
+        model: 'deepseek-chat',
+        secret: 'sk-test-pf',
+        messages: [{ role: 'user', content: 'second' }],
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        budgetGuard: guard,
+      });
+      expect(second.ok).toBe(false);
+      if (!second.ok) {
+        expect(second.category).toBe('budget_exceeded');
+        expect(second.message).toContain(BUDGET_HONESTY_DISCLOSURE);
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      updateSpy.mockRestore();
+    }
+  });
+
+  it('R3-3 关闭期在途请求切换开启计数：enabled=false 时发起并挂起 1 次请求，中途切换 enabled=true 后第 2 次请求被拦截', async () => {
+    const dataDir = makeTempDir('aiss-n1a-toggle-');
+    const guard = new BudgetGuard(dataDir);
+    await guard.updateConfig({ enabled: false, monthlyLimitCny: 10, monthlyRequestLimit: 1 });
+
+    let releaseFirstFetch!: () => void;
+    let firstFetchStarted!: () => void;
+    const startedP = new Promise<void>((resolve) => {
+      firstFetchStarted = resolve;
+    });
+    const fetchSpy = vi.fn(async () => {
+      firstFetchStarted();
+      await new Promise<void>((resolve) => {
+        releaseFirstFetch = resolve;
+      });
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'first-done' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    // 1. 在 enabled=false 时发起并挂起第 1 次请求
+    const firstP = callProviderModel({
+      protocol: 'openai_compat',
+      endpoint: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      secret: 'sk-test-toggle',
+      messages: [{ role: 'user', content: 'first' }],
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      budgetGuard: guard,
+    });
+    await startedP;
+
+    // 2. 第 1 次仍在途时切换 enabled=true，再发起第 2 次请求 → 必须被零网络请求拦截
+    await guard.updateConfig({ enabled: true });
+    const second = await callProviderModel({
+      protocol: 'openai_compat',
+      endpoint: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      secret: 'sk-test-toggle',
+      messages: [{ role: 'user', content: 'second' }],
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      budgetGuard: guard,
+    });
+    expect(second.ok).toBe(false);
+    if (!second.ok) {
+      expect(second.category).toBe('budget_exceeded');
+      expect(second.message).toContain(BUDGET_HONESTY_DISCLOSURE);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // 释放第 1 次请求，确保干净收尾
+    releaseFirstFetch();
+    const first = await firstP;
+    expect(first.ok).toBe(true);
   });
 });

@@ -438,6 +438,7 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
     req.signal?.addEventListener('abort', onParentAbort, { once: true });
 
     let res: Response;
+    let rawText: string;
     try {
       res = await doFetch(url, {
         method: 'POST',
@@ -445,6 +446,7 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
         body: JSON.stringify(bodyObj),
         signal: ac.signal,
       });
+      rawText = await res.text();
     } catch {
       if (req.signal?.aborted) {
         return { ok: false, category: 'network_error', message: '请求已手动取消。' };
@@ -455,7 +457,6 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
       req.signal?.removeEventListener('abort', onParentAbort);
     }
 
-    const rawText = await res.text().catch(() => '');
     const defaultCost =
       typeof req.estimatedCostCny === 'number' && Number.isFinite(req.estimatedCostCny) && req.estimatedCostCny >= 0
         ? req.estimatedCostCny
@@ -466,21 +467,22 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
       }
       return { ok: false, ...classifyHttpFailure(res.status, rawText, req.secret), status: res.status };
     }
+    let parsed: Record<string, unknown>;
     try {
-      const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
-      if (req.budgetGuard) {
-        const est = estimateUsageCostCny(parsed, defaultCost);
-        await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: est }).catch(() => undefined);
-      }
-      if (req.protocol === 'anthropic') return decodeAnthropicResponse(parsed, req.secret);
-      if (req.protocol === 'gemini') return decodeGeminiResponse(parsed, req.secret);
-      return decodeOpenAiResponse(parsed, req.secret);
+      parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
     } catch {
       if (req.budgetGuard) {
         await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: defaultCost }).catch(() => undefined);
       }
       return { ok: false, category: 'service_unavailable', message: '服务返回了无法解析的 JSON 响应。' };
     }
+    if (req.budgetGuard) {
+      const est = estimateUsageCostCny(parsed, defaultCost);
+      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: est }).catch(() => undefined);
+    }
+    if (req.protocol === 'anthropic') return decodeAnthropicResponse(parsed, req.secret);
+    if (req.protocol === 'gemini') return decodeGeminiResponse(parsed, req.secret);
+    return decodeOpenAiResponse(parsed, req.secret);
   } finally {
     releaseBudget?.();
   }
