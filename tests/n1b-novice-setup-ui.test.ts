@@ -2,13 +2,22 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { BUDGET_HONESTY_DISCLOSURE } from '../src/core/app/budget-guard.js';
-import { BudgetGuardCard, validateBudgetDraft } from '../src/renderer/BudgetGuardCard.js';
+import { BudgetGuardCard, submitBudgetGuardForm, validateBudgetDraft } from '../src/renderer/BudgetGuardCard.js';
 import { EnvOnboarding } from '../src/renderer/EnvOnboarding.js';
-import { NoviceSetupPage } from '../src/renderer/NoviceSetupPage.js';
+import {
+  NoviceSetupPage,
+  resolveReadyDeepSeekProfile,
+  runNoviceDeepSeekConnect,
+} from '../src/renderer/NoviceSetupPage.js';
 import { SettingsPage } from '../src/renderer/SettingsPage.js';
 import { Sidebar } from '../src/renderer/Sidebar.js';
 import { Workbench } from '../src/renderer/Workbench.js';
-import type { BudgetGuardStatus, GlobalAiSettingsView, NoviceEnvSummary } from '../src/renderer/api.js';
+import type {
+  BudgetGuardStatus,
+  GlobalAiSettingsView,
+  NoviceEnvSummary,
+  ProviderProfileView,
+} from '../src/renderer/api.js';
 
 function makeBudget(overrides: Partial<BudgetGuardStatus> = {}): BudgetGuardStatus {
   return {
@@ -334,5 +343,268 @@ describe('AISS-N1B 模块 B & C：NoviceSetupPage 与双入口渲染', () => {
     expect(settingsHtml).toContain('data-testid="budget-guard-card"');
     expect(settingsHtml).toContain('settings-span-all');
     expect(settingsHtml).toContain(BUDGET_HONESTY_DISCLOSURE);
+  });
+});
+
+describe('AISS-N1B R2 定点回归：异步竞态、空态禁写、同帧防重入与陈旧缓存清理', () => {
+  const readyProfile: ProviderProfileView = {
+    id: 'deepseek_r2test01',
+    presetId: 'deepseek',
+    presetName: 'DeepSeek',
+    label: 'DeepSeek · deepseek-chat',
+    protocol: 'openai_compat',
+    endpoint: 'https://api.deepseek.com',
+    endpointOrigin: 'https://api.deepseek.com',
+    officialEndpoint: true,
+    model: 'deepseek-chat',
+    requiresKey: true,
+    configured: true,
+    available: true,
+    last4: '9012',
+    verifiedAt: '2026-12-22T00:00:00.000Z',
+    toolCallingSupported: true,
+    executorReady: true,
+    toolWarning: null,
+    unavailableReason: null,
+  };
+
+  function makeAiSettings(profiles: ProviderProfileView[]): GlobalAiSettingsView {
+    return {
+      codex: { available: false, statusLabel: '不可用', detail: '未安装' },
+      claudeKey: { configured: false, available: false, last4: null, verifiedAt: null, unavailableReason: null },
+      roles: { chief: 'codex', reviewer: 'none', claudeModel: 'claude-opus-5-5' },
+      sameAiNotice: null,
+      availableClaudeModels: ['claude-opus-5-5'],
+      defaultExecutor: 'codex',
+      providerProfiles: profiles,
+    };
+  }
+
+  it('P1-1：onSaveDefaultExecutor 抛错时仍执行 onRefresh() 并展示部分失败提示；卸载后立即中止副作用', async () => {
+    let refreshCalls = 0;
+    let secretDraft = 'sk-ds-r2-9012';
+    let connectError: string | null = null;
+    let connectNotice: string | null = null;
+    let connecting = false;
+    let connectedProfile: ProviderProfileView | null = null;
+    const connectingRef = { current: false };
+    const mountedRef = { current: true };
+
+    await runNoviceDeepSeekConnect({
+      secretDraft,
+      connecting,
+      connectingRef,
+      mountedRef,
+      onSaveAndTestProvider: async () => ({
+        ok: true,
+        profile: readyProfile,
+        message: '连接测试通过',
+      }),
+      onSaveDefaultExecutor: async () => {
+        throw new Error('CAS 写入冲突');
+      },
+      onRefresh: async () => {
+        refreshCalls += 1;
+      },
+      setConnecting: (v) => {
+        connecting = v;
+      },
+      setConnectError: (v) => {
+        connectError = v;
+      },
+      setConnectNotice: (v) => {
+        connectNotice = v;
+      },
+      setSecretDraft: (v) => {
+        secretDraft = v;
+      },
+      onProfileConnected: (p) => {
+        connectedProfile = p;
+      },
+    });
+
+    expect(refreshCalls).toBe(1);
+    expect(secretDraft).toBe('');
+    expect(connectedProfile).toEqual(readyProfile);
+    expect(connectError).toContain('DeepSeek 已连通，但设为默认执行者失败');
+    expect(connectError).toContain('CAS 写入冲突');
+    expect(connectNotice).toBeNull();
+    expect(connecting).toBe(false);
+    expect(connectingRef.current).toBe(false);
+
+    // 卸载防护：saveAndTestProvider 挂起期间组件卸载，决议后不再调用 onSaveDefaultExecutor / onRefresh / setState
+    let resolveProvider!: (v: { ok: true; profile: ProviderProfileView; message: string }) => void;
+    const pendingProvider = new Promise<{ ok: true; profile: ProviderProfileView; message: string }>((r) => {
+      resolveProvider = r;
+    });
+    let unmountExecCalls = 0;
+    let unmountRefreshCalls = 0;
+    let postUnmountSetCalls = 0;
+    const unmountMountedRef = { current: true };
+    const unmountConnectingRef = { current: false };
+
+    const flow = runNoviceDeepSeekConnect({
+      secretDraft: 'sk-ds-unmount-1234',
+      connecting: false,
+      connectingRef: unmountConnectingRef,
+      mountedRef: unmountMountedRef,
+      onSaveAndTestProvider: () => pendingProvider,
+      onSaveDefaultExecutor: async () => {
+        unmountExecCalls += 1;
+        return makeAiSettings([readyProfile]);
+      },
+      onRefresh: async () => {
+        unmountRefreshCalls += 1;
+      },
+      setConnecting: () => {
+        if (!unmountMountedRef.current) postUnmountSetCalls += 1;
+      },
+      setConnectError: () => {
+        if (!unmountMountedRef.current) postUnmountSetCalls += 1;
+      },
+      setConnectNotice: () => {
+        if (!unmountMountedRef.current) postUnmountSetCalls += 1;
+      },
+      setSecretDraft: () => {
+        if (!unmountMountedRef.current) postUnmountSetCalls += 1;
+      },
+      onProfileConnected: () => {
+        if (!unmountMountedRef.current) postUnmountSetCalls += 1;
+      },
+    });
+
+    unmountMountedRef.current = false;
+    resolveProvider({ ok: true, profile: readyProfile, message: 'ok' });
+    await flow;
+
+    expect(unmountExecCalls).toBe(0);
+    expect(unmountRefreshCalls).toBe(0);
+    expect(postUnmountSetCalls).toBe(0);
+    expect(unmountConnectingRef.current).toBe(false);
+  });
+
+  it('P1-2：BudgetGuardCard 在 budget === null 时所有输入与提交控件均 disabled，且点击提交不触发 onSave', async () => {
+    let saveCalls = 0;
+    const onSave = async () => {
+      saveCalls += 1;
+      return makeBudget({ enabled: true });
+    };
+
+    const htmlNullWithSave = renderToStaticMarkup(
+      createElement(BudgetGuardCard, {
+        budget: null,
+        onSave,
+      }),
+    );
+
+    for (const testId of [
+      'budget-enabled-toggle',
+      'budget-limit-cny',
+      'budget-limit-requests',
+      'budget-save-button',
+    ]) {
+      const tagMatch = htmlNullWithSave.match(new RegExp(`<[^>]*data-testid="${testId}"[^>]*>`));
+      expect(tagMatch, `应渲染 ${testId}`).not.toBeNull();
+      expect(tagMatch![0], `${testId} 在 budget === null 时必须 disabled`).toMatch(/\bdisabled(?:="")?\b/);
+    }
+
+    const dirtyRef = { current: false };
+    const savingRef = { current: false };
+    await submitBudgetGuardForm({
+      budget: null,
+      onSave,
+      saving: false,
+      savingRef,
+      dirtyRef,
+      enabledDraft: false,
+      limitCnyDraft: '30',
+      limitRequestsDraft: '',
+      setSaving: () => undefined,
+      setErrorField: () => undefined,
+      setErrorMsg: () => undefined,
+      setSavedMsg: () => undefined,
+      setEnabledDraft: () => undefined,
+      setLimitCnyDraft: () => undefined,
+      setLimitRequestsDraft: () => undefined,
+    });
+
+    expect(saveCalls).toBe(0);
+    expect(dirtyRef.current).toBe(false);
+    expect(savingRef.current).toBe(false);
+  });
+
+  it('P2-1：NoviceSetupPage 连续同帧双击仅触发一次 onSaveAndTestProvider，且 aiSettings 刷新后不再回退陈旧 lastConnectedProfile', async () => {
+    let providerCalls = 0;
+    let resolveFirst!: (v: { ok: true; profile: ProviderProfileView; message: string }) => void;
+    const firstPromise = new Promise<{ ok: true; profile: ProviderProfileView; message: string }>((r) => {
+      resolveFirst = r;
+    });
+    const connectingRef = { current: false };
+    const mountedRef = { current: true };
+    const baseSettings = makeAiSettings([]);
+    const lastConnectedBox: {
+      current: { profile: ProviderProfileView; aiSettingsSnapshot: GlobalAiSettingsView | null } | null;
+    } = { current: null };
+
+    const makeCtx = () => ({
+      secretDraft: 'sk-ds-dblclick-9012',
+      connecting: false, // 模拟同帧 React 尚未 commit 重渲染时的旧 state
+      connectingRef,
+      mountedRef,
+      onSaveAndTestProvider: () => {
+        providerCalls += 1;
+        return firstPromise;
+      },
+      onSaveDefaultExecutor: async () => makeAiSettings([readyProfile]),
+      onRefresh: async () => undefined,
+      setConnecting: () => undefined,
+      setConnectError: () => undefined,
+      setConnectNotice: () => undefined,
+      setSecretDraft: () => undefined,
+      onProfileConnected: (profile: ProviderProfileView) => {
+        lastConnectedBox.current = { profile, aiSettingsSnapshot: baseSettings };
+      },
+    });
+
+    const p1 = runNoviceDeepSeekConnect(makeCtx());
+    const p2 = runNoviceDeepSeekConnect(makeCtx());
+    expect(providerCalls).toBe(1);
+
+    resolveFirst({ ok: true, profile: readyProfile, message: 'ok' });
+    await Promise.all([p1, p2]);
+    expect(providerCalls).toBe(1);
+    expect(connectingRef.current).toBe(false);
+    expect(lastConnectedBox.current).not.toBeNull();
+
+    // aiSettings 尚未刷新（同一快照引用）时可短暂兜底
+    const snap = lastConnectedBox.current!;
+    const activeBeforeRefresh = snap.aiSettingsSnapshot === baseSettings ? snap.profile : null;
+    expect(resolveReadyDeepSeekProfile(baseSettings, activeBeforeRefresh)).toEqual(readyProfile);
+
+    // aiSettings 刷新为已删除/失效配置的新快照后，不再回退陈旧 lastConnectedProfile
+    const refreshedSettings = makeAiSettings([
+      { ...readyProfile, available: false, executorReady: false, unavailableReason: '密钥已失效' },
+    ]);
+    const activeAfterRefresh = snap.aiSettingsSnapshot === refreshedSettings ? snap.profile : null;
+    expect(activeAfterRefresh).toBeNull();
+    expect(resolveReadyDeepSeekProfile(refreshedSettings, activeAfterRefresh)).toBeNull();
+
+    const noopAsync = async () => {
+      throw new Error('unused');
+    };
+    const htmlAfterRefresh = renderToStaticMarkup(
+      createElement(NoviceSetupPage, {
+        summary: makeNoviceSummary(false),
+        aiSettings: refreshedSettings,
+        budget: makeBudget(),
+        onRefresh: () => undefined,
+        onSwitchToPro: () => undefined,
+        onOpenAdvancedSettings: () => undefined,
+        onSaveAndTestProvider: noopAsync,
+        onSaveDefaultExecutor: noopAsync,
+        onSaveBudget: noopAsync,
+      }),
+    );
+    expect(htmlAfterRefresh).not.toContain('data-testid="novice-deepseek-connected"');
   });
 });

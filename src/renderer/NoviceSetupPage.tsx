@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type {
   BudgetGuardPatch,
   BudgetGuardStatus,
@@ -59,6 +59,98 @@ function stateTagMeta(state: CheckState): { cls: string; label: string } {
   return { cls: 'tag warn', label: '待确认' };
 }
 
+export function resolveReadyDeepSeekProfile(
+  aiSettings: GlobalAiSettingsView | null,
+  lastConnectedProfile: ProviderProfileView | null,
+): ProviderProfileView | null {
+  const profiles = aiSettings?.providerProfiles ?? [];
+  return (
+    profiles.find(
+      (p) => p.presetId === 'deepseek' && p.model === 'deepseek-chat' && p.configured && p.available && p.executorReady,
+    ) ??
+    profiles.find((p) => p.presetId === 'deepseek' && p.configured && p.available && p.executorReady) ??
+    (lastConnectedProfile?.executorReady ? lastConnectedProfile : null)
+  );
+}
+
+export interface NoviceDeepSeekConnectContext {
+  secretDraft: string;
+  existingProfileId?: string;
+  connecting: boolean;
+  connectingRef: { current: boolean };
+  mountedRef: { current: boolean };
+  onSaveAndTestProvider: NoviceSetupPageProps['onSaveAndTestProvider'];
+  onSaveDefaultExecutor: NoviceSetupPageProps['onSaveDefaultExecutor'];
+  onRefresh: NoviceSetupPageProps['onRefresh'];
+  setConnecting: (v: boolean) => void;
+  setConnectError: (v: string | null) => void;
+  setConnectNotice: (v: string | null) => void;
+  setSecretDraft: (v: string) => void;
+  onProfileConnected: (profile: ProviderProfileView) => void;
+}
+
+export async function runNoviceDeepSeekConnect(ctx: NoviceDeepSeekConnectContext): Promise<void> {
+  if (ctx.connecting || ctx.connectingRef.current) return;
+  const trimmed = ctx.secretDraft.trim();
+  if (!trimmed) {
+    ctx.setConnectError('请先粘贴从 DeepSeek 开放平台复制的密钥，再点击「验证并连接」。');
+    ctx.setConnectNotice(null);
+    return;
+  }
+
+  ctx.connectingRef.current = true;
+  ctx.setConnecting(true);
+  ctx.setConnectError(null);
+  ctx.setConnectNotice(null);
+  try {
+    const res = await ctx.onSaveAndTestProvider({
+      ...(ctx.existingProfileId ? { id: ctx.existingProfileId } : {}),
+      presetId: 'deepseek',
+      endpoint: DEEPSEEK_API_ENDPOINT,
+      model: 'deepseek-chat',
+      secret: trimmed,
+    });
+    if (!ctx.mountedRef.current) return;
+    if (!res.ok) {
+      ctx.setConnectError(res.message);
+      return;
+    }
+    ctx.setSecretDraft('');
+    ctx.onProfileConnected(res.profile);
+    if (res.profile.executorReady) {
+      let defaultExecError: string | null = null;
+      try {
+        await ctx.onSaveDefaultExecutor(`api:${res.profile.id}`);
+      } catch (execErr) {
+        const detail = execErr instanceof Error && execErr.message ? `（${execErr.message}）` : '';
+        defaultExecError = `DeepSeek 已连通，但设为默认执行者失败${detail}`;
+      } finally {
+        await ctx.onRefresh();
+      }
+      if (!ctx.mountedRef.current) return;
+      if (defaultExecError) {
+        ctx.setConnectError(defaultExecError);
+      } else {
+        ctx.setConnectNotice(
+          `DeepSeek（deepseek-chat）已连接并自动设为默认执行者${res.profile.last4 ? `（密钥尾号 ${res.profile.last4}）` : ''}。`,
+        );
+      }
+    } else {
+      await ctx.onRefresh();
+      if (!ctx.mountedRef.current) return;
+      ctx.setConnectError(res.message || '密钥已验证，但当前模型未通过自动改码能力测试，无法自动设为默认执行者。');
+    }
+  } catch (err) {
+    if (!ctx.mountedRef.current) return;
+    ctx.setConnectError(err instanceof Error ? err.message : '连接验证失败，请检查网络与密钥后重试。');
+  } finally {
+    ctx.connectingRef.current = false;
+    if (ctx.mountedRef.current) {
+      ctx.setConnecting(false);
+    }
+  }
+}
+
 /**
  * 新手建站模式 N1 引导页（AISS-N1B 模块 B）：
  * 面向零代码新手，全大白话呈现三类运行环境体检、DeepSeek 3 步开通向导与本地预算保护卡片。
@@ -86,18 +178,31 @@ export function NoviceSetupPage({
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
-  const [lastConnectedProfile, setLastConnectedProfile] = useState<ProviderProfileView | null>(null);
+  const [lastConnected, setLastConnected] = useState<{
+    profile: ProviderProfileView;
+    aiSettingsSnapshot: GlobalAiSettingsView | null;
+  } | null>(null);
+  const mountedRef = useRef(true);
+  const connectingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setLastConnected((cur) => (cur && cur.aiSettingsSnapshot !== aiSettings ? null : cur));
+  }, [aiSettings]);
 
   const profiles = aiSettings?.providerProfiles ?? [];
   const existingDeepSeekChat = profiles.find(
     (p) => p.presetId === 'deepseek' && p.model === 'deepseek-chat',
   );
-  const readyDeepSeekProfile =
-    profiles.find(
-      (p) => p.presetId === 'deepseek' && p.model === 'deepseek-chat' && p.configured && p.available && p.executorReady,
-    ) ??
-    profiles.find((p) => p.presetId === 'deepseek' && p.configured && p.available && p.executorReady) ??
-    (lastConnectedProfile?.executorReady ? lastConnectedProfile : null);
+  const activeLastConnectedProfile =
+    lastConnected && lastConnected.aiSettingsSnapshot === aiSettings ? lastConnected.profile : null;
+  const readyDeepSeekProfile = resolveReadyDeepSeekProfile(aiSettings, activeLastConnectedProfile);
 
   const deepseekConnected = Boolean(readyDeepSeekProfile || summary?.primaryChannel.ready);
   const deepseekLast4 = readyDeepSeekProfile?.last4 ?? null;
@@ -105,46 +210,23 @@ export function NoviceSetupPage({
 
   const handleConnectDeepSeek = async (e: FormEvent) => {
     e.preventDefault();
-    if (connecting) return;
-    const trimmed = secretDraft.trim();
-    if (!trimmed) {
-      setConnectError('请先粘贴从 DeepSeek 开放平台复制的密钥，再点击「验证并连接」。');
-      setConnectNotice(null);
-      return;
-    }
-
-    setConnecting(true);
-    setConnectError(null);
-    setConnectNotice(null);
-    try {
-      const res = await onSaveAndTestProvider({
-        ...(existingDeepSeekChat ? { id: existingDeepSeekChat.id } : {}),
-        presetId: 'deepseek',
-        endpoint: DEEPSEEK_API_ENDPOINT,
-        model: 'deepseek-chat',
-        secret: trimmed,
-      });
-      if (!res.ok) {
-        setConnectError(res.message);
-        return;
-      }
-      setSecretDraft('');
-      setLastConnectedProfile(res.profile);
-      if (res.profile.executorReady) {
-        await onSaveDefaultExecutor(`api:${res.profile.id}`);
-        await onRefresh();
-        setConnectNotice(
-          `DeepSeek（deepseek-chat）已连接并自动设为默认执行者${res.profile.last4 ? `（密钥尾号 ${res.profile.last4}）` : ''}。`,
-        );
-      } else {
-        await onRefresh();
-        setConnectError(res.message || '密钥已验证，但当前模型未通过自动改码能力测试，无法自动设为默认执行者。');
-      }
-    } catch (err) {
-      setConnectError(err instanceof Error ? err.message : '连接验证失败，请检查网络与密钥后重试。');
-    } finally {
-      setConnecting(false);
-    }
+    await runNoviceDeepSeekConnect({
+      secretDraft,
+      ...(existingDeepSeekChat ? { existingProfileId: existingDeepSeekChat.id } : {}),
+      connecting,
+      connectingRef,
+      mountedRef,
+      onSaveAndTestProvider,
+      onSaveDefaultExecutor,
+      onRefresh,
+      setConnecting,
+      setConnectError,
+      setConnectNotice,
+      setSecretDraft,
+      onProfileConnected: (profile) => {
+        setLastConnected({ profile, aiSettingsSnapshot: aiSettings });
+      },
+    });
   };
 
   return (
@@ -161,6 +243,7 @@ export function NoviceSetupPage({
             data-testid="novice-refresh-env"
             disabled={refreshing}
             onClick={() => {
+              setLastConnected(null);
               void onRefresh();
             }}
           >

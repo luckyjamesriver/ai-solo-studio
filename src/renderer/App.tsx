@@ -339,7 +339,7 @@ export function App() {
     if (res.ok && mountedRef.current) {
       refreshAiSettings();
       refreshDisclosure();
-      if (noviceEnv !== null && screen.kind !== 'novice_setup') void refreshNoviceEnv();
+      if (noviceEnv !== null) void refreshNoviceEnv();
     }
     return res;
   };

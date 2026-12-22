@@ -66,6 +66,60 @@ export function validateBudgetDraft(
   };
 }
 
+export interface SubmitBudgetGuardContext {
+  budget: BudgetGuardStatus | null;
+  onSave: ((patch: BudgetGuardPatch) => Promise<BudgetGuardStatus>) | undefined;
+  saving: boolean;
+  savingRef: { current: boolean };
+  dirtyRef: { current: boolean };
+  enabledDraft: boolean;
+  limitCnyDraft: string;
+  limitRequestsDraft: string;
+  setSaving: (v: boolean) => void;
+  setErrorField: (v: 'cny' | 'requests' | null) => void;
+  setErrorMsg: (v: string | null) => void;
+  setSavedMsg: (v: string | null) => void;
+  setEnabledDraft: (v: boolean) => void;
+  setLimitCnyDraft: (v: string) => void;
+  setLimitRequestsDraft: (v: string) => void;
+  focusInvalidField?: (field: 'cny' | 'requests') => void;
+}
+
+export async function submitBudgetGuardForm(ctx: SubmitBudgetGuardContext): Promise<void> {
+  if (!ctx.onSave || !ctx.budget || ctx.saving || ctx.savingRef.current) return;
+  ctx.setErrorMsg(null);
+  ctx.setErrorField(null);
+  ctx.setSavedMsg(null);
+
+  const validated = validateBudgetDraft(ctx.enabledDraft, ctx.limitCnyDraft, ctx.limitRequestsDraft);
+  if (!validated.ok) {
+    ctx.setErrorField(validated.field);
+    ctx.setErrorMsg(validated.message);
+    ctx.focusInvalidField?.(validated.field);
+    return;
+  }
+
+  ctx.savingRef.current = true;
+  ctx.setSaving(true);
+  try {
+    const updated = await ctx.onSave(validated.patch);
+    ctx.dirtyRef.current = false;
+    ctx.setEnabledDraft(updated.enabled);
+    ctx.setLimitCnyDraft(String(updated.monthlyLimitCny));
+    ctx.setLimitRequestsDraft(updated.monthlyRequestLimit != null ? String(updated.monthlyRequestLimit) : '');
+    ctx.setSavedMsg(
+      updated.enabled
+        ? `本地月度预算保护已开启并保存（月限 ¥${updated.monthlyLimitCny.toFixed(2)}${updated.monthlyRequestLimit != null ? ` / ${updated.monthlyRequestLimit} 次` : ''}）。`
+        : '本地月度预算设置已保存（当前未启用自动拦截）。',
+    );
+  } catch (err) {
+    ctx.setErrorMsg(err instanceof Error ? err.message : '保存预算设置失败，请稍后重试。');
+  } finally {
+    ctx.savingRef.current = false;
+    ctx.setSaving(false);
+  }
+}
+
 export interface BudgetGuardCardProps {
   budget: BudgetGuardStatus | null;
   onSave?: (patch: BudgetGuardPatch) => Promise<BudgetGuardStatus>;
@@ -96,6 +150,8 @@ export function BudgetGuardCard({ budget, onSave, compact = false, className = '
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const controlsDisabled = saving || !onSave || !budget;
 
   useEffect(() => {
     if (!budget || dirtyRef.current) return;
@@ -116,37 +172,28 @@ export function BudgetGuardCard({ budget, onSave, compact = false, className = '
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!onSave || saving) return;
-    setErrorMsg(null);
-    setErrorField(null);
-    setSavedMsg(null);
-
-    const validated = validateBudgetDraft(enabledDraft, limitCnyDraft, limitRequestsDraft);
-    if (!validated.ok) {
-      setErrorField(validated.field);
-      setErrorMsg(validated.message);
-      if (validated.field === 'cny') cnyInputRef.current?.focus();
-      else reqInputRef.current?.focus();
-      return;
-    }
-
-    setSaving(true);
-    try {
-      const updated = await onSave(validated.patch);
-      dirtyRef.current = false;
-      setEnabledDraft(updated.enabled);
-      setLimitCnyDraft(String(updated.monthlyLimitCny));
-      setLimitRequestsDraft(updated.monthlyRequestLimit != null ? String(updated.monthlyRequestLimit) : '');
-      setSavedMsg(
-        updated.enabled
-          ? `本地月度预算保护已开启并保存（月限 ¥${updated.monthlyLimitCny.toFixed(2)}${updated.monthlyRequestLimit != null ? ` / ${updated.monthlyRequestLimit} 次` : ''}）。`
-          : '本地月度预算设置已保存（当前未启用自动拦截）。',
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '保存预算设置失败，请稍后重试。');
-    } finally {
-      setSaving(false);
-    }
+    if (!onSave || !budget || saving || savingRef.current) return;
+    await submitBudgetGuardForm({
+      budget,
+      onSave,
+      saving,
+      savingRef,
+      dirtyRef,
+      enabledDraft,
+      limitCnyDraft,
+      limitRequestsDraft,
+      setSaving,
+      setErrorField,
+      setErrorMsg,
+      setSavedMsg,
+      setEnabledDraft,
+      setLimitCnyDraft,
+      setLimitRequestsDraft,
+      focusInvalidField: (field) => {
+        if (field === 'cny') cnyInputRef.current?.focus();
+        else reqInputRef.current?.focus();
+      },
+    });
   };
 
   const sectionClass = ['box', compact ? 'budget-card-compact' : '', className].filter(Boolean).join(' ');
@@ -203,8 +250,9 @@ export function BudgetGuardCard({ budget, onSave, compact = false, className = '
             type="checkbox"
             data-testid="budget-enabled-toggle"
             checked={enabledDraft}
-            disabled={saving || !onSave}
+            disabled={controlsDisabled}
             onChange={(e) => {
+              if (!budget || !onSave || saving || savingRef.current) return;
               dirtyRef.current = true;
               setEnabledDraft(e.target.checked);
               setErrorMsg(null);
@@ -231,9 +279,10 @@ export function BudgetGuardCard({ budget, onSave, compact = false, className = '
               data-testid="budget-limit-cny"
               aria-invalid={errorField === 'cny' ? 'true' : undefined}
               value={limitCnyDraft}
-              disabled={saving || !onSave}
+              disabled={controlsDisabled}
               placeholder="例如 30"
               onChange={(e) => {
+                if (!budget || !onSave || saving || savingRef.current) return;
                 dirtyRef.current = true;
                 setLimitCnyDraft(e.target.value);
                 if (errorField === 'cny') setErrorField(null);
@@ -258,9 +307,10 @@ export function BudgetGuardCard({ budget, onSave, compact = false, className = '
               data-testid="budget-limit-requests"
               aria-invalid={errorField === 'requests' ? 'true' : undefined}
               value={limitRequestsDraft}
-              disabled={saving || !onSave}
+              disabled={controlsDisabled}
               placeholder="留空不限，例如 500"
               onChange={(e) => {
+                if (!budget || !onSave || saving || savingRef.current) return;
                 dirtyRef.current = true;
                 setLimitRequestsDraft(e.target.value);
                 if (errorField === 'requests') setErrorField(null);
@@ -275,7 +325,7 @@ export function BudgetGuardCard({ budget, onSave, compact = false, className = '
           <button
             type="submit"
             className="secondary"
-            disabled={saving || !onSave}
+            disabled={controlsDisabled}
             data-testid="budget-save-button"
           >
             {saving ? '保存中…' : '保存预算设置'}

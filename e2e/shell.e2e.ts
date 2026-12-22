@@ -4302,12 +4302,18 @@ describe('阶段 N1B：新手模式接入向导、DeepSeek 三步连通与本地
     );
     expect(aiAfter.defaultExecutor).toMatch(/^api:deepseek_/);
 
-    // 核验磁盘记录文件绝不含明文密钥
+    // 核验磁盘记录文件与 ADR 0005 事件日志（events.jsonl）绝不含明文密钥，且断言实际扫描文件数 > 0
     const walkDisk = (dir: string): string[] =>
       fs.existsSync(dir)
         ? fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walkDisk(path.join(dir, e.name)) : [path.join(dir, e.name)]))
         : [];
-    for (const f of walkDisk(path.join(data, 'records'))) {
+    const recordFiles = walkDisk(path.join(data, 'records'));
+    const eventsLogPath = path.join(data, 'events.jsonl');
+    const scannedFiles = [...recordFiles, ...(fs.existsSync(eventsLogPath) ? [eventsLogPath] : [])];
+    expect(recordFiles.length).toBeGreaterThan(0);
+    expect(fs.existsSync(eventsLogPath)).toBe(true);
+    expect(scannedFiles.length).toBeGreaterThan(0);
+    for (const f of scannedFiles) {
       const raw = fs.readFileSync(f, 'utf8');
       expect(raw, f).not.toContain(GOOD_KEY);
       expect(raw, f).not.toContain(BAD_KEY);
@@ -4343,6 +4349,13 @@ describe('阶段 N1B：新手模式接入向导、DeepSeek 三步连通与本地
     await a.page.getByTestId('novice-open-advanced-settings').click();
     await a.page.getByTestId('settings-page').waitFor();
     expect(await a.page.getByTestId('tab-settings-ai').getAttribute('aria-selected')).toBe('true');
+    await a.page.waitForFunction(
+      (expectedExec) =>
+        (document.querySelector('[data-testid="global-role-executor"]') as HTMLSelectElement | null)?.value === expectedExec,
+      aiAfter.defaultExecutor,
+    );
+    expect(await a.page.getByTestId('global-role-executor').inputValue()).toBe(aiAfter.defaultExecutor);
+    expect(await a.page.getByTestId('global-role-executor').inputValue()).toMatch(/^api:deepseek_/);
     expect(await a.page.getByTestId('budget-enabled-toggle').isChecked()).toBe(true);
     expect(await a.page.getByTestId('budget-limit-cny').inputValue()).toBe('58.5');
     expect(await a.page.getByTestId('budget-honesty-disclosure').innerText()).toContain('官方最终账单');
