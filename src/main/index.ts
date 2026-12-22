@@ -6,6 +6,7 @@ import { setSupplementalPath } from '../core/env/host-env.js';
 import { resolveHostTools, resolveTool } from '../core/env/path.js';
 import { validateProjectPath } from '../core/env/project-path.js';
 import { runHealthCheck, type HealthReport } from '../core/env/health.js';
+import { buildNoviceEnvSummary, type NoviceEnvSummary } from '../core/env/runtime-tiers.js';
 import * as G from '../core/git/git.js';
 import type { SandboxCommandRunner } from '../core/checks/scripts.js';
 import type { DetectResult } from '../core/executor/types.js';
@@ -25,6 +26,7 @@ import { ClaudeApiThinker } from '../core/thinking/claude-api.js';
 import { ClaudeCliThinker, DEV_PERSONAL_ENV } from '../core/thinking/claude-cli.js';
 import { CodexThinker } from '../core/thinking/codex.js';
 import { RecentProjects } from '../core/app/recent.js';
+import { BudgetGuard } from '../core/app/budget-guard.js';
 import { DisclosureStore, buildDisclosure } from '../core/app/disclosure.js';
 import { AppStore } from '../core/app/app-store.js';
 import { ClaudeKeyStore, type SecretVault } from '../core/app/claude-key.js';
@@ -105,6 +107,22 @@ const claudeKeyStore = () => new ClaudeKeyStore(dataDir(), safeStorageVault, STO
 const providerProfileStore = () => new ProviderProfileStore(dataDir(), safeStorageVault, STORE_OPTS);
 const subscriptionCliStore = () => new SubscriptionCliStore(dataDir(), STORE_OPTS);
 const aiSettingsStore = () => new AiSettingsStore(dataDir(), STORE_OPTS);
+let budgetGuardSingleton: BudgetGuard | null = null;
+function getBudgetGuard(): BudgetGuard {
+  if (!budgetGuardSingleton) {
+    budgetGuardSingleton = new BudgetGuard(dataDir(), STORE_OPTS);
+  }
+  return budgetGuardSingleton;
+}
+function resolveBundledBinDir(): string | undefined {
+  if (app.isPackaged) {
+    return typeof process.resourcesPath === 'string' && process.resourcesPath
+      ? path.join(process.resourcesPath, 'bin')
+      : undefined;
+  }
+  const fromEnv = process.env.STUDIO_BUNDLED_BIN_DIR?.trim();
+  return fromEnv || undefined;
+}
 const TOOLS = ['git', 'node', 'npm', 'codex'] as const;
 
 const SUB_PROBE_TTL_MS = 5 * 60_000;
@@ -378,6 +396,7 @@ async function createController(dir: string): Promise<TaskController> {
           model: profile.model,
           requiresKey: profile.requiresKey,
           getSecret: () => providerProfileStore().getSecret(profileId),
+          budgetGuard: getBudgetGuard(),
           ...(sandboxRunner ? { sandboxRunner } : {}),
         }),
         ...(sandboxRunner ? { sandboxRunner } : {}),
@@ -416,6 +435,7 @@ async function createController(dir: string): Promise<TaskController> {
         ? new ClaudeApiThinker({
             ...(model ? { model } : {}),
             getSecret: () => claudeKeyStore().getSecret(),
+            budgetGuard: getBudgetGuard(),
           })
         : new CodexThinker({ command: codexPath }),
     pickDirectory: async () => {
@@ -683,7 +703,41 @@ async function disclosure() {
   return { content, accepted: await disclosureStore().get() };
 }
 
+async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
+  const bundledBinDir = resolveBundledBinDir();
+  const activeEntry = openProjects.find(openProjects.activeId);
+  const activeDir = activeEntry?.path ?? null;
+  const tools = await resolveHostTools(['git', 'node', 'npm'], {
+    ...(bundledBinDir ? { bundledBinDir } : {}),
+  });
+  const report = await runHealthCheck({
+    tools,
+    processPath: process.env.PATH ?? '',
+    projectDir: activeDir,
+    executor: 'codex',
+    codex: null,
+    verifiedCodexVersion: VERIFIED_CODEX_VERSION,
+  });
+  const [profiles, subs] = await Promise.all([
+    providerProfileStore().listProfiles().catch(() => null),
+    subscriptionCliStore()
+      .listViews((cliId) => probeSubscriptionCli(cliId, { onlyIfEnabled: true }))
+      .catch(() => []),
+  ]);
+  const installedExternalClis = subs.filter((s) => s.enabled && s.installed).length;
+  return buildNoviceEnvSummary({
+    healthItems: report.items,
+    providerProfiles: profiles,
+    projectOpen: activeDir !== null,
+    dataDir: dataDir(),
+    installedExternalClis,
+  });
+}
+
 ipcMain.handle('env:detect', () => health());
+ipcMain.handle('novice:envSummary', () => noviceEnvSummary());
+ipcMain.handle('budget:get', () => getBudgetGuard().getStatus());
+ipcMain.handle('budget:save', (_e, input: unknown) => getBudgetGuard().updateConfig(input));
 ipcMain.handle('projects:listOpen', () => openProjects.listSummaries());
 ipcMain.handle('projects:close', (_e, projectId: unknown) => openProjects.close(projectId));
 ipcMain.handle('workbench:get', () => openProjects.getWorkbench());

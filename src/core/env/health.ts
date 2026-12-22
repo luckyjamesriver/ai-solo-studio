@@ -26,8 +26,8 @@ export interface HealthItem {
   layers: Layers;
   /** 汇总：任一层 fail → fail；否则任一层 unknown → unknown；否则 pass（na 不计） */
   overall: 'pass' | 'fail' | 'unknown';
-  /** 工具位置与发现方式（path = 当前 PATH 中找到；fallback = 通过补全路径找到） */
-  foundVia: 'path' | 'fallback' | null;
+  /** 工具位置与发现方式（bundled = App 内置；path = 当前 PATH 中找到；fallback = 通过补全路径找到） */
+  foundVia: 'bundled' | 'path' | 'fallback' | null;
   location?: string;
   version?: string;
   /** 不通过或未知时的一句“怎么办” */

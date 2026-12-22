@@ -36,8 +36,8 @@ export interface ToolLocation {
   /** 解析符号链接后的真实路径 */
   realPath: string;
   dir: string;
-  /** path = 在当前 PATH 中找到；fallback = 通过补全的候选位置找到 */
-  via: 'path' | 'fallback';
+  /** bundled = App 内置便携目录找到；path = 在当前 PATH 中找到；fallback = 通过补全的候选位置找到 */
+  via: 'bundled' | 'path' | 'fallback';
 }
 
 /** 去重并只保留绝对路径（空项与相对项不可信，丢弃）。符号链接指向同一目录的重复项也会合并。 */
@@ -61,8 +61,11 @@ export async function uniqueAbsoluteDirs(dirs: readonly string[]): Promise<strin
   return out;
 }
 
-/** 目录里是否有名为 name 的可执行文件（跟随符号链接；断链、目录、不可执行都算没有）。 */
+/** 目录里是否有名为 name 的可执行文件（跟随符号链接；断链、目录、不可执行或非法文件名都算没有）。 */
 export async function findExecutable(dir: string, name: string): Promise<{ path: string; realPath: string } | null> {
+  if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || path.basename(name) !== name) {
+    return null;
+  }
   const p = path.join(dir, name);
   try {
     const st = await fs.stat(p);
@@ -75,12 +78,21 @@ export async function findExecutable(dir: string, name: string): Promise<{ path:
 }
 
 export interface ResolveOptions {
+  /** 可选：App 内置便携二进制目录（例如打包后的 Contents/Resources/bin），优先级高于 PATH 与 fallback */
+  bundledBinDir?: string;
   /** 当前 PATH 字符串（默认 process.env.PATH） */
   pathEnv?: string;
   candidates?: readonly string[];
 }
 
 export async function resolveTool(name: string, opts: ResolveOptions = {}): Promise<ToolLocation | null> {
+  if (opts.bundledBinDir) {
+    const bundledDirs = await uniqueAbsoluteDirs([opts.bundledBinDir]);
+    for (const dir of bundledDirs) {
+      const f = await findExecutable(dir, name);
+      if (f) return { name, ...f, dir, via: 'bundled' };
+    }
+  }
   const pathDirs = await uniqueAbsoluteDirs((opts.pathEnv ?? process.env.PATH ?? '').split(':'));
   for (const dir of pathDirs) {
     const f = await findExecutable(dir, name);
