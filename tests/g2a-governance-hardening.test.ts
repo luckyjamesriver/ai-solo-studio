@@ -789,6 +789,16 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
       localApfsProbe: async () => ({ ok: true as const }),
       requireLocalVolume: async () => undefined,
     }));
+    vi.doMock('../src/core/persistence/index.js', async () => {
+      const actual = await vi.importActual<typeof import('../src/core/persistence/index.js')>(
+        '../src/core/persistence/index.js',
+      );
+      return {
+        ...actual,
+        localApfsProbe: async () => ({ ok: true as const }),
+        requireLocalVolume: async () => undefined,
+      };
+    });
     vi.doMock('../src/core/thinking/codex.js', () => ({
       CodexThinker: class {
         async detect() {
@@ -931,12 +941,33 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         return origRecord.call(this, dir);
       });
 
+      const awaitBarrier = async (enteredP: Promise<void>, reqP: Promise<unknown>, label: string): Promise<void> => {
+        let reached = false;
+        await Promise.race([
+          enteredP.then(() => {
+            reached = true;
+          }),
+          reqP.then(
+            (val) => {
+              if (!reached) throw new Error(`屏障 ${label} 未触发，请求已提前返回：${JSON.stringify(val)}`);
+            },
+            (err) => {
+              if (!reached) {
+                throw new Error(
+                  `屏障 ${label} 未触发，请求已提前抛错：${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+                );
+              }
+            },
+          ),
+        ]);
+      };
+
       try {
         // 场景 A：慢速打开 repoA（已打开 repoA/.studio RecordStore）期间发起快速打开 repoB
         const gateA = makeGate(repoA);
         pickedDir = repoA;
         const reqA = choose(fakeEvent) as Promise<{ kind: string; status?: { id: string; path: string } }>;
-        await gateA.enteredP;
+        await awaitBarrier(gateA.enteredP, reqA, 'gateA');
 
         pickedDir = repoB;
         const resB = (await choose(fakeEvent)) as { kind: string; status?: { id: string; path: string } };
@@ -962,7 +993,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         const gateC = makeGate(repoC);
         pickedDir = repoC;
         const reqC1 = choose(fakeEvent) as Promise<{ kind: string; status?: { id: string; path: string } }>;
-        await gateC.enteredP;
+        await awaitBarrier(gateC.enteredP, reqC1, 'gateC');
 
         const resC2 = (await choose(fakeEvent)) as { kind: string; status?: { id: string; path: string } };
         expect(resC2.kind).toBe('opened');
@@ -982,7 +1013,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         expect(needsInit.kind).toBe('needs_init');
         const gateInit = makeGate(nonGitDir);
         const reqInit = initProject(fakeEvent, true) as Promise<{ kind: string }>;
-        await gateInit.enteredP;
+        await awaitBarrier(gateInit.enteredP, reqInit, 'gateInit');
         pickedDir = repoB;
         const resB2 = (await choose(fakeEvent)) as { kind: string; status?: { path: string } };
         expect(resB2.kind).toBe('opened');
@@ -997,12 +1028,12 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         const gateE = makeGate(repoE);
         pickedDir = repoE;
         const reqE1 = choose(fakeEvent) as Promise<{ kind: string }>;
-        await gateE.enteredP;
+        await awaitBarrier(gateE.enteredP, reqE1, 'gateE');
         const storeE = openedByRoot.get(path.join(repoE, '.studio'));
         expect(storeE).toBeDefined();
         const openGateE2 = makeOpenFailGate(path.join(repoE, '.studio'));
         const reqE2 = choose(fakeEvent) as Promise<{ kind: string }>;
-        await openGateE2.enteredP;
+        await awaitBarrier(openGateE2.enteredP, reqE2, 'openGateE2');
         gateE.release();
         expect(await reqE1).toEqual({ kind: 'cancelled' });
         expect(closedStores.has(storeE!)).toBe(false);
@@ -1014,7 +1045,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         const openGateF = makeOpenFailGate(path.join(repoF, '.studio'));
         pickedDir = repoF;
         const reqF1 = choose(fakeEvent) as Promise<{ kind: string }>;
-        await openGateF.enteredP;
+        await awaitBarrier(openGateF.enteredP, reqF1, 'openGateF');
         pickedDir = repoB;
         const resB3 = (await choose(fakeEvent)) as { kind: string; status?: { path: string } };
         expect(resB3.kind).toBe('opened');
@@ -1026,7 +1057,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         const statusGateBExisting = makeStatusGate(repoB, statusErrExisting);
         pickedDir = repoB;
         const reqBStaleEio = choose(fakeEvent) as Promise<{ kind: string }>;
-        await statusGateBExisting.enteredP;
+        await awaitBarrier(statusGateBExisting.enteredP, reqBStaleEio, 'statusGateBExisting');
         pickedDir = repoC;
         const resC3 = (await choose(fakeEvent)) as { kind: string; status?: { path: string } };
         expect(resC3.kind).toBe('opened');
@@ -1037,16 +1068,16 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
         const gateD = makeGate(repoD);
         pickedDir = repoD;
         const reqD = choose(fakeEvent) as Promise<{ kind: string }>;
-        await gateD.enteredP;
+        await awaitBarrier(gateD.enteredP, reqD, 'gateD');
         const statusGateG = makeStatusGate(repoG);
         pickedDir = repoG;
         const reqG = choose(fakeEvent) as Promise<{ kind: string }>;
-        await statusGateG.enteredP;
+        await awaitBarrier(statusGateG.enteredP, reqG, 'statusGateG');
         const statusErrNew = Object.assign(new Error('EIO: new listTasksRaw failed'), { code: 'EIO' });
         const statusGateH = makeStatusGate(repoH, statusErrNew);
         pickedDir = repoH;
         const reqH = choose(fakeEvent) as Promise<{ kind: string }>;
-        await statusGateH.enteredP;
+        await awaitBarrier(statusGateH.enteredP, reqH, 'statusGateH');
 
         mainWin.emitClosed();
         gateD.release();
@@ -1079,6 +1110,7 @@ describe('G2A 回归 5 · src/main/index.ts 打开项目代际复核与 RecordSt
       await importedRecordStore?.closeAll().catch(() => undefined);
       vi.doUnmock('electron');
       vi.doUnmock('../src/core/persistence/volume.js');
+      vi.doUnmock('../src/core/persistence/index.js');
       vi.doUnmock('../src/core/thinking/codex.js');
       vi.doUnmock('../src/core/env/path.js');
       vi.resetModules();
