@@ -2,7 +2,7 @@
 
 > 给任何参与本项目的 AI（规划者、评审者、执行体）以及新加入的人：开始工作前先读这份文档。
 > 它记录“为什么是现在这样”。具体规格见 docs/REQUIREMENTS_REPORT.md（索引：v1.4 + v1.5），具体决定见 docs/adr/。
-> 最后更新：2026-11-08（rebuild 分支，M2 收尾完成；M3-A 进行中；授权规则更新）
+> 最后更新：2026-12-22（rebuild 分支，工程治理 G0–G3 收口完成；Node 26 LTS 迁移实测通过）
 
 ---
 
@@ -67,7 +67,7 @@
 
 ## 7. 踩过的坑（不要再踩）
 
-- **Node 26 下 Electron 安装会静默失败**（解压中途退出、install 返回 0）。开发固定 Node 22（.nvmrc）。
+- **Node 运行时与 `@types/node` 版本边界（G3 实测结论）**：历史上早期 Node 26 版本下曾出现 Electron 安装静默失败（解压中途退出、install 返回 0），故曾暂锁 Node 22。2026-12-22 `AISS-GOV-G3` 在宿主 **Node 26 LTS（`v26.15.1`）** 与 **Electron `45.0.0`** 上完成冷装（`ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && node node_modules/electron/install.js`）及全量 6 项门禁（`typecheck`、`test`、`build`、`smoke`、`e2e`、`probes`）实测，历史静默失败未复现，已正式升级开发与 CI 运行时至 **Node 26 LTS**（`.nvmrc` 为 `26`，`engines.node` 为 `">=26.0.0 <27"`）。同时将 `@types/node` 精确锁定在 **`24.19.4`**（对齐 Electron 45.0.0 内置 Node `v24.22.0` 且满足 ADR 0008 发布满 14 天要求），防止编译期误用 Electron 运行时不具备的 Node 26 专属 API。
 - **用户全局配置会泄漏进执行**：用户的 AI 工具全局配置可能关闭沙箱或自动允许操作，用户的 MCP 服务器与连接器也会进入会话。适配器必须显式传入全部安全参数、隔离用户全局配置，并有测试保证；做不到的（如 AGENTS.md）要如实记为已知限制。
 - **停止请求不能有被吞掉的窗口**：start() 的准备阶段、执行体刚启动时 stop() 都必须生效。
 - **对用户配置里不存在的 MCP 名字写 enabled=false 会让 Codex 无法启动**：名单必须来自 `config/read`，不能用 `codex mcp list`。
