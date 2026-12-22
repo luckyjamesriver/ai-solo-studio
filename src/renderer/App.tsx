@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EnvOnboarding } from './EnvOnboarding.js';
+import { NoviceSetupPage } from './NoviceSetupPage.js';
 import { ProjectBoard, type ProjectBoardTab } from './ProjectBoard.js';
 import { Disclosure, SettingsPage, type SettingsTab } from './SettingsPage.js';
 import { Sidebar, type SidebarActive } from './Sidebar.js';
@@ -8,11 +9,14 @@ import { Workbench } from './Workbench.js';
 import { ChatGPTView } from './ChatGPTView.js';
 import {
   studio,
+  type BudgetGuardPatch,
+  type BudgetGuardStatus,
   type ClaudeKeySaveResult,
   type ClaudeKeyStatus,
   type DisclosureState,
   type GlobalAiSettingsView,
   type HealthReport,
+  type NoviceEnvSummary,
   type OpenResult,
   type ProjectStatus,
   type RecentProject,
@@ -33,6 +37,7 @@ const EMPTY_WORKBENCH: WorkbenchView = {
 
 export type AppScreen =
   | { kind: 'onboarding' }
+  | { kind: 'novice_setup' }
   | { kind: 'workbench' }
   | { kind: 'project'; projectId: string; tab: ProjectBoardTab }
   | { kind: 'task'; projectId: string; taskId: string }
@@ -55,10 +60,15 @@ export function App() {
   const [showDisc, setShowDisc] = useState(false);
   const [claudeKey, setClaudeKey] = useState<ClaudeKeyStatus | null>(null);
   const [aiSettings, setAiSettings] = useState<GlobalAiSettingsView | null>(null);
+  const [noviceEnv, setNoviceEnv] = useState<NoviceEnvSummary | null>(null);
+  const [noviceRefreshing, setNoviceRefreshing] = useState(false);
+  const [budgetGuard, setBudgetGuard] = useState<BudgetGuardStatus | null>(null);
 
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef<Record<string, number>>({});
   const aiSettingsSeqRef = useRef(0);
+  const noviceEnvSeqRef = useRef(0);
+  const budgetSeqRef = useRef(0);
   const userNavigatedRef = useRef(false);
 
   const navigate = useCallback((next: AppScreen) => {
@@ -85,6 +95,46 @@ export function App() {
   const refreshClaudeKey = useCallback(() => {
     refreshAiSettings();
   }, [refreshAiSettings]);
+
+  const refreshNoviceEnv = useCallback(async () => {
+    if (typeof studio().getNoviceEnvSummary !== 'function') return;
+    const seq = ++noviceEnvSeqRef.current;
+    setNoviceRefreshing(true);
+    try {
+      const s = await studio().getNoviceEnvSummary();
+      if (mountedRef.current && noviceEnvSeqRef.current === seq) {
+        setNoviceEnv(s);
+      }
+    } catch (e) {
+      if (mountedRef.current && noviceEnvSeqRef.current === seq) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (mountedRef.current && noviceEnvSeqRef.current === seq) {
+        setNoviceRefreshing(false);
+      }
+    }
+  }, []);
+
+  const refreshBudgetGuard = useCallback(async () => {
+    if (typeof studio().getBudgetGuard !== 'function') return;
+    const seq = ++budgetSeqRef.current;
+    try {
+      const b = await studio().getBudgetGuard();
+      if (mountedRef.current && budgetSeqRef.current === seq) {
+        setBudgetGuard(b);
+      }
+    } catch (e) {
+      if (mountedRef.current && budgetSeqRef.current === seq) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  }, []);
+
+  const refreshNoviceAll = useCallback(async () => {
+    refreshAiSettings();
+    await Promise.all([refreshNoviceEnv(), refreshBudgetGuard()]);
+  }, [refreshAiSettings, refreshNoviceEnv, refreshBudgetGuard]);
 
   const refreshDisclosure = useCallback(() => {
     studio()
@@ -193,6 +243,14 @@ export function App() {
   const activeTask = screen.kind === 'task' ? activeTaskList.find((t) => t.id === screen.taskId) ?? null : null;
 
   useEffect(() => {
+    if (screen.kind === 'novice_setup') {
+      void refreshNoviceAll();
+    } else if (screen.kind === 'settings' && screen.tab === 'ai') {
+      void refreshBudgetGuard();
+    }
+  }, [screen, refreshNoviceAll, refreshBudgetGuard]);
+
+  useEffect(() => {
     const handleRefresh = () => {
       refreshWorkbench();
       if (activeProjectId) loadProjectData(activeProjectId);
@@ -281,6 +339,7 @@ export function App() {
     if (res.ok && mountedRef.current) {
       refreshAiSettings();
       refreshDisclosure();
+      if (noviceEnv !== null) void refreshNoviceEnv();
     }
     return res;
   };
@@ -291,6 +350,7 @@ export function App() {
     if (mountedRef.current && aiSettingsSeqRef.current === seq) {
       setAiSettings(updated);
       refreshDisclosure();
+      if (noviceEnv !== null) void refreshNoviceEnv();
     }
     return updated;
   };
@@ -301,6 +361,16 @@ export function App() {
     if (mountedRef.current && aiSettingsSeqRef.current === seq) {
       setAiSettings(updated);
       refreshDisclosure();
+      if (noviceEnv !== null) void refreshNoviceEnv();
+    }
+    return updated;
+  };
+
+  const handleSaveBudgetGuard = async (patch: BudgetGuardPatch): Promise<BudgetGuardStatus> => {
+    const seq = ++budgetSeqRef.current;
+    const updated = await studio().saveBudgetGuard(patch);
+    if (mountedRef.current && budgetSeqRef.current === seq) {
+      setBudgetGuard(updated);
     }
     return updated;
   };
@@ -425,9 +495,11 @@ export function App() {
         ? { kind: 'settings' }
         : screen.kind === 'onboarding'
           ? { kind: 'onboarding' }
-          : screen.kind === 'chatgpt_web'
-            ? { kind: 'chatgpt_web' }
-            : { kind: 'workbench' };
+          : screen.kind === 'novice_setup'
+            ? { kind: 'novice_setup' }
+            : screen.kind === 'chatgpt_web'
+              ? { kind: 'chatgpt_web' }
+              : { kind: 'workbench' };
 
   const currentProjectStatus =
     activeProjectId
@@ -451,6 +523,9 @@ export function App() {
           navigate({ kind: 'workbench' });
           refreshWorkbench();
         }}
+        onSelectNoviceSetup={() => {
+          navigate({ kind: 'novice_setup' });
+        }}
         onSelectProject={(id) => selectProject(id, 'tasks')}
         onOpenProject={() => handleOpenResult(studio().chooseProject())}
         onSelectSettings={() => {
@@ -472,6 +547,31 @@ export function App() {
             error={error}
             onRefresh={() => refreshEnv()}
             onContinue={() => navigate({ kind: 'workbench' })}
+            onEnterNoviceMode={() => navigate({ kind: 'novice_setup' })}
+          />
+        )}
+
+        {screen.kind === 'novice_setup' && (
+          <NoviceSetupPage
+            summary={noviceEnv}
+            aiSettings={aiSettings}
+            budget={budgetGuard}
+            refreshing={noviceRefreshing}
+            error={error}
+            notice={notice}
+            onRefresh={refreshNoviceAll}
+            onSwitchToPro={() => {
+              navigate({ kind: 'workbench' });
+              refreshWorkbench();
+            }}
+            onOpenAdvancedSettings={() => {
+              navigate({ kind: 'settings', tab: 'ai' });
+              refreshAiSettings();
+              void refreshBudgetGuard();
+            }}
+            onSaveAndTestProvider={handleSaveAndTestProvider}
+            onSaveDefaultExecutor={handleSaveDefaultExecutor}
+            onSaveBudget={handleSaveBudgetGuard}
           />
         )}
 
@@ -489,6 +589,7 @@ export function App() {
             onOpenRecent={(id) => handleOpenResult(studio().openRecent(id))}
             onNewTask={(pid) => selectProject(pid, 'tasks')}
             onInitConsent={(consent) => handleOpenResult(studio().initProject(consent))}
+            onEnterNoviceMode={() => navigate({ kind: 'novice_setup' })}
           />
         )}
 
@@ -562,10 +663,14 @@ export function App() {
             env={env}
             claudeKey={claudeKey}
             aiSettings={aiSettings}
+            budgetGuard={budgetGuard}
             error={error}
             onTabChange={(tab) => {
               setScreen({ kind: 'settings', tab });
-              if (tab === 'ai') refreshAiSettings();
+              if (tab === 'ai') {
+                refreshAiSettings();
+                void refreshBudgetGuard();
+              }
             }}
             onShowDisclosure={() => setShowDisc(true)}
             onRefreshEnv={() => {
@@ -581,6 +686,7 @@ export function App() {
             onFetchProviderModels={handleFetchProviderModels}
             onEnableSubscriptionCli={handleEnableSubscriptionCli}
             onDisableSubscriptionCli={handleDisableSubscriptionCli}
+            onSaveBudgetGuard={handleSaveBudgetGuard}
           />
         )}
 

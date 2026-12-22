@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   APPROVED_EXTERNAL_SERVICES,
   CHATGPT_WEB_URL,
+  DEEPSEEK_API_ENDPOINT,
+  DEEPSEEK_PLATFORM_URL,
   validateApprovedExternalUrl,
 } from '../src/renderer/externalServices.js';
 
@@ -9,6 +11,9 @@ describe('外部服务配置与可信来源校验机制', () => {
   it('正确配置批准的外部服务清单', () => {
     expect(APPROVED_EXTERNAL_SERVICES.chatgpt).toBeDefined();
     expect(CHATGPT_WEB_URL).toBe('https://chatgpt.com');
+    expect(APPROVED_EXTERNAL_SERVICES.deepseek).toBeDefined();
+    expect(DEEPSEEK_PLATFORM_URL).toBe('https://platform.deepseek.com');
+    expect(DEEPSEEK_API_ENDPOINT).toBe('https://api.deepseek.com');
   });
 
   it('合法的官方与授权 OAuth 来源校验通过', () => {
@@ -19,6 +24,9 @@ describe('外部服务配置与可信来源校验机制', () => {
       'https://login.live.com/oauth20_authorize.srf',
       'https://appleid.apple.com/auth/authorize',
       'https://accounts.google.com/o/oauth2/v2/auth',
+      'https://platform.deepseek.com',
+      'https://platform.deepseek.com/api_keys',
+      'https://api.deepseek.com',
     ];
 
     for (const u of validUrls) {
@@ -32,6 +40,7 @@ describe('外部服务配置与可信来源校验机制', () => {
     const rejectedProtocols = [
       'http://chatgpt.com',
       'http://chatgpt.com/test',
+      'http://platform.deepseek.com',
       'javascript:alert(1)',
       'file:///etc/passwd',
       'data:text/html,<html></html>',
@@ -50,6 +59,7 @@ describe('外部服务配置与可信来源校验机制', () => {
       'https://chatgpt.evil.com',
       'https://not-chatgpt.com',
       'https://api.openai.com.attacker.com',
+      'https://deepseek.com.evil.com',
       'https://my-proxy.internal:8080',
     ];
 

@@ -477,6 +477,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 textarea,
 input[type="text"],
 input[type="password"],
+input[type="number"],
 input[type="search"],
 input[type="url"],
 input[type="email"],
@@ -493,6 +494,7 @@ select {
 }
 input[type="text"],
 input[type="password"],
+input[type="number"],
 input[type="search"],
 input[type="url"],
 input[type="email"],
@@ -502,6 +504,7 @@ select {
 textarea,
 input[type="text"],
 input[type="password"],
+input[type="number"],
 input[type="search"],
 input[type="url"],
 input[type="email"] {
@@ -778,4 +781,112 @@ blockquote { margin: 6px 0; padding-left: 10px; border-left: 3px solid var(--col
 }
 @media (max-width: 860px) {
   .conflict-diff-cols { grid-template-columns: 1fr; }
+}
+
+/* 阶段 N1B：新手建站准备页与可复用本地预算保护卡片（全部引用 tokens.css 变量） */
+.novice-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.novice-banner-ready {
+  border-color: var(--color-ok);
+  background: var(--color-stage-done-bg);
+}
+.novice-guidance-list,
+.novice-steps {
+  margin: 4px 0 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.novice-tier-block {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  background: var(--color-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.novice-fold {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  background: var(--color-surface-subtle);
+}
+.novice-fold > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.novice-fold-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.novice-connect-form {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.novice-connect-row {
+  gap: 8px;
+  align-items: center;
+}
+.novice-advanced-fold {
+  margin-top: 14px;
+}
+.budget-stats {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-subtle);
+}
+.budget-stat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.budget-form {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.budget-toggle-row {
+  margin-top: 0;
+  cursor: pointer;
+}
+.budget-toggle-row input[type="checkbox"] {
+  width: auto;
+  margin-top: 3px;
+  flex: 0 0 auto;
+}
+.budget-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-grid);
+}
+.budget-fields > div {
+  min-width: 0;
+}
+.budget-actions {
+  gap: 8px;
+}
+.budget-disclosure {
+  margin: 12px 0 0;
+  color: var(--color-muted);
+  font-size: var(--text-muted);
+}
+.budget-card-compact .budget-stats {
+  margin-top: 8px;
 }

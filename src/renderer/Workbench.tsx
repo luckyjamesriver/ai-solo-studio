@@ -14,6 +14,7 @@ interface WorkbenchProps {
   onOpenRecent: (id: string) => void;
   onNewTask: (projectId: string) => void;
   onInitConsent: (consent: boolean) => void;
+  onEnterNoviceMode?: () => void;
 }
 
 /**
@@ -33,6 +34,7 @@ export function Workbench({
   onOpenRecent,
   onNewTask,
   onInitConsent,
+  onEnterNoviceMode,
 }: WorkbenchProps) {
   const matchesFilter = (item: WorkbenchEntry) =>
     filterProjectId === 'all' || item.projectId === null || item.projectId === filterProjectId;
@@ -67,6 +69,16 @@ export function Workbench({
               </option>
             ))}
           </select>
+          {onEnterNoviceMode && (
+            <button
+              type="button"
+              className="secondary"
+              data-testid="enter-novice-mode"
+              onClick={onEnterNoviceMode}
+            >
+              进入新手建站引导
+            </button>
+          )}
           {targetProjectId ? (
             <button
               type="button"

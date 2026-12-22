@@ -3,6 +3,7 @@ import { COPY } from './copy.js';
 
 export type SidebarActive =
   | { kind: 'workbench' }
+  | { kind: 'novice_setup' }
   | { kind: 'project'; projectId: string }
   | { kind: 'settings' }
   | { kind: 'onboarding' }
@@ -16,6 +17,7 @@ interface SidebarProps {
   hasAbnormalDecision: boolean;
   onToggleCollapse: () => void;
   onSelectWorkbench: () => void;
+  onSelectNoviceSetup?: () => void;
   onSelectProject: (projectId: string) => void;
   onOpenProject: () => void;
   onSelectSettings: () => void;
@@ -36,6 +38,7 @@ export function Sidebar({
   hasAbnormalDecision,
   onToggleCollapse,
   onSelectWorkbench,
+  onSelectNoviceSetup,
   onSelectProject,
   onOpenProject,
   onSelectSettings,
@@ -67,6 +70,19 @@ export function Sidebar({
           </span>
         )}
       </button>
+
+      {onSelectNoviceSetup && (
+        <button
+          type="button"
+          className={`nav${active.kind === 'novice_setup' ? ' on' : ''}`}
+          data-testid="nav-novice-setup"
+          aria-label="新手建站引导"
+          title="新手建站引导"
+          onClick={onSelectNoviceSetup}
+        >
+          <span className="nav-label">{collapsed ? '新' : '新手建站引导'}</span>
+        </button>
+      )}
 
       {!collapsed && <div className="grp">{COPY.navProjectsGroup}</div>}
 
