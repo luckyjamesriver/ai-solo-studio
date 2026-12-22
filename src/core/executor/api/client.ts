@@ -1,7 +1,16 @@
 import { ANTHROPIC_API_VERSION } from '../../thinking/claude-api.js';
 import type { ApiProtocol } from './catalog.js';
 
-export type ApiErrorCategory = 'invalid_key' | 'network_error' | 'service_unavailable' | 'tools_unsupported';
+export type ApiErrorCategory = 'invalid_key' | 'network_error' | 'service_unavailable' | 'tools_unsupported' | 'budget_exceeded';
+
+export type BudgetCheckResult =
+  | { allowed: true; warning?: string }
+  | { allowed: false; reason: string; disclosure: string };
+
+export interface BudgetGuardHook {
+  checkBeforeRequest(now?: Date): Promise<BudgetCheckResult>;
+  recordUsage(usage: { estimatedCostCny?: number; requests?: number }, now?: Date): Promise<unknown>;
+}
 
 export interface AgentToolSpec {
   name: string;
@@ -39,6 +48,8 @@ export interface ModelTurnRequest {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
+  budgetGuard?: BudgetGuardHook;
+  estimatedCostCny?: number;
 }
 
 export type ModelTurnResponse =
@@ -357,8 +368,54 @@ function requestHeaders(protocol: ApiProtocol, secret?: string | null): Record<s
   return headers;
 }
 
+function estimateUsageCostCny(parsed: Record<string, unknown>, fallback: number): number {
+  const usage = parsed.usage as Record<string, unknown> | undefined;
+  const usageMeta = parsed.usageMetadata as Record<string, unknown> | undefined;
+  const promptTokens =
+    typeof usage?.prompt_tokens === 'number'
+      ? usage.prompt_tokens
+      : typeof usage?.input_tokens === 'number'
+        ? usage.input_tokens
+        : typeof usageMeta?.promptTokenCount === 'number'
+          ? usageMeta.promptTokenCount
+          : 0;
+  const completionTokens =
+    typeof usage?.completion_tokens === 'number'
+      ? usage.completion_tokens
+      : typeof usage?.output_tokens === 'number'
+        ? usage.output_tokens
+        : typeof usageMeta?.candidatesTokenCount === 'number'
+          ? usageMeta.candidatesTokenCount
+          : 0;
+  const total = promptTokens + completionTokens;
+  if (total > 0) {
+    // 保守本地估算（按约 0.005 元 / 千 token 计），仅用于客户端本地熔断，不代表厂商账单
+    return Math.max(0.001, Math.round((total / 1000) * 0.005 * 10_000) / 10_000);
+  }
+  return fallback;
+}
+
 /** 对三大协议发起单轮模型调用（纯 Node fetch，不缓存任何密钥）。 */
 export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTurnResponse> {
+  if (req.budgetGuard) {
+    let check: BudgetCheckResult;
+    try {
+      check = await req.budgetGuard.checkBeforeRequest();
+    } catch (err) {
+      return {
+        ok: false,
+        category: 'budget_exceeded',
+        message: `本地预算保护检查失败，已安全拦截本次请求：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    if (!check.allowed) {
+      return {
+        ok: false,
+        category: 'budget_exceeded',
+        message: `${check.reason} ${check.disclosure}`,
+      };
+    }
+  }
   const doFetch = req.fetchImpl ?? globalThis.fetch;
   if (typeof doFetch !== 'function') {
     return { ok: false, category: 'service_unavailable', message: '当前运行环境不支持 fetch 请求。' };
@@ -396,15 +453,28 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
   }
 
   const rawText = await res.text().catch(() => '');
+  const defaultCost = typeof req.estimatedCostCny === 'number' && Number.isFinite(req.estimatedCostCny) && req.estimatedCostCny >= 0
+    ? req.estimatedCostCny
+    : 0.01;
   if (!res.ok) {
+    if (req.budgetGuard) {
+      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: 0 }).catch(() => undefined);
+    }
     return { ok: false, ...classifyHttpFailure(res.status, rawText, req.secret), status: res.status };
   }
   try {
     const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
+    if (req.budgetGuard) {
+      const est = estimateUsageCostCny(parsed, defaultCost);
+      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: est }).catch(() => undefined);
+    }
     if (req.protocol === 'anthropic') return decodeAnthropicResponse(parsed, req.secret);
     if (req.protocol === 'gemini') return decodeGeminiResponse(parsed, req.secret);
     return decodeOpenAiResponse(parsed, req.secret);
   } catch {
+    if (req.budgetGuard) {
+      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: defaultCost }).catch(() => undefined);
+    }
     return { ok: false, category: 'service_unavailable', message: '服务返回了无法解析的 JSON 响应。' };
   }
 }

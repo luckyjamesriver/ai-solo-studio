@@ -3,6 +3,9 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 
 const api = {
   detectEnvironment: () => ipcRenderer.invoke('env:detect'),
+  getNoviceEnvSummary: () => ipcRenderer.invoke('novice:envSummary'),
+  getBudgetGuard: () => ipcRenderer.invoke('budget:get'),
+  saveBudgetGuard: (input: BudgetGuardPatchInput) => ipcRenderer.invoke('budget:save', input),
   chooseProject: () => ipcRenderer.invoke('project:choose'),
   recentProjects: () => ipcRenderer.invoke('project:recent'),
   openRecent: (id: string) => ipcRenderer.invoke('project:openRecent', id),
@@ -136,6 +139,13 @@ interface SubscriptionEnableInput {
   cliId: string;
   riskAck: boolean;
   model?: string;
+}
+
+interface BudgetGuardPatchInput {
+  enabled?: boolean;
+  monthlyLimitCny?: number;
+  monthlyRequestLimit?: number | null;
+  warnThresholdRatio?: number;
 }
 
 interface SaveProgressEvent {

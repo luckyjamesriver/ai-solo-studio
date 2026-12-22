@@ -6,7 +6,7 @@ export interface HealthItem {
   label: string;
   layers: Record<LayerKey, Layer>;
   overall: 'pass' | 'fail' | 'unknown';
-  foundVia: 'path' | 'fallback' | null;
+  foundVia: 'bundled' | 'path' | 'fallback' | null;
   location?: string;
   version?: string;
   advice?: string;
@@ -102,6 +102,21 @@ export type {
 } from '../core/app/ai-settings.js';
 export type { ApiProtocol, ApiProviderPreset, BuiltinApiProviderId } from '../core/executor/api/catalog.js';
 export type { ProviderProfileView, SaveProviderProfileResult } from '../core/app/provider-profiles.js';
+export type {
+  CheckState,
+  ExternalCliPlatformSupport,
+  NoviceEnvSummary,
+  PreviewPortProbeResult,
+  PrimaryChannelSummary,
+  Sha256VerifyResult,
+  SystemDiagnostics,
+  TypeASummary,
+  TypeAToolSource,
+  TypeAToolSummary,
+  TypeBSummary,
+  TypeCSummary,
+} from '../core/env/runtime-tiers.js';
+export type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
 export type { SubscriptionCliId } from '../core/executor/cli/subscriptions.js';
 export type {
   SubscriptionCliView,
@@ -144,6 +159,8 @@ import type { AcceptanceActionResult, ImportExternalResult, UndoHistoryResult } 
 import type { SaveHistoryView } from '../core/acceptance/history.js';
 import type { CloseProjectResult, OpenProjectSummary, WorkbenchView } from '../core/app/open-projects.js';
 import type { TaskView } from '../core/app/task-view.js';
+import type { NoviceEnvSummary } from '../core/env/runtime-tiers.js';
+import type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
 export interface RequirementEditInput { id?: string; text: string }
@@ -200,6 +217,9 @@ interface StudioApi {
   openChatGPTInSystemBrowser(): Promise<{ ok: boolean }>;
   onSaveProgress(listener: (ev: SaveProgressEvent) => void): () => void;
   detectEnvironment(): Promise<HealthReport>;
+  getNoviceEnvSummary(): Promise<NoviceEnvSummary>;
+  getBudgetGuard(): Promise<BudgetGuardStatus>;
+  saveBudgetGuard(input: BudgetGuardPatch): Promise<BudgetGuardStatus>;
   chooseProject(): Promise<OpenResult>;
   recentProjects(): Promise<RecentProject[]>;
   openRecent(id: string): Promise<OpenResult>;

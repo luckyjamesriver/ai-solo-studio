@@ -23,6 +23,7 @@ import {
   testProviderConnection,
   type AgentToolSpec,
   type AgentTurnMessage,
+  type BudgetGuardHook,
 } from '../api/client.js';
 
 export interface ApiAgentExecutorOptions {
@@ -35,6 +36,7 @@ export interface ApiAgentExecutorOptions {
   requiresKey?: boolean;
   getSecret: () => Promise<string | null>;
   sandboxRunner?: SandboxCommandRunner;
+  budgetGuard?: BudgetGuardHook;
   fetchImpl?: typeof fetch;
   maxSteps?: number;
   commandTimeoutMs?: number;
@@ -779,6 +781,7 @@ export class ApiAgentExecutor implements Executor {
               messages,
               tools: AGENT_TOOLS,
               maxTokens: 4096,
+              ...(this.opts.budgetGuard ? { budgetGuard: this.opts.budgetGuard } : {}),
               ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
               signal: ac.signal,
             });
