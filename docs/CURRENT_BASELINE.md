@@ -1,14 +1,14 @@
 # AI Solo Studio — 当前工程基线 (CURRENT_BASELINE)
 
-**更新时间：** 2026-11-25
+**更新时间：** 2026-12-22
 **权威基线分支：** `rebuild` (`origin/rebuild`)
-**产品代码交付基线 (Product Code Merge SHA)：** `1c65aedd808b14207d8b6db6ef0d68ee3b065194`（PR #7 Merged）
-**当前任务基线（Reference HEAD，本文件更新时点）：** `ce04628ff428b6a7be6583e38949fe6aa6179fc2`（基线同步 PR #8 的合并提交；本文件更新提交会再推进动态 HEAD，产品交付基线仍以 `1c65aed` 为准）
-**工程状态声明：** `AISS_A1_MERGED_VERIFIED_COMPLETE`
-**基线解耦与治理原则：** 严格区分三类 SHA，禁止自引用循环：
-1. **产品合入 SHA**：`1c65aed`（PR #7 合并提交，静态唯一准绳）；
-2. **动态主干 HEAD**：基线同步、工程治理与文档提交会正常推进，不以它替代产品合入 SHA；
-3. **索引构建 SHA**：CRG 图数据库构建时点（见 §四），与以上两者分离登记。
+**产品代码交付基线 (Product Code Merge SHA)：** `24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`，PR #12 Merged）
+**当前任务基线（Reference HEAD，本文件更新时点）：** `24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（G2B 文档同步提交会再推进动态主干 HEAD，产品代码交付基线仍以 `24d67ec` 为准）
+**工程状态声明：** `AISS_GOV_G2A_MERGED_VERIFIED_COMPLETE`
+**基线解耦与治理原则：** 严格区分三类 SHA，禁止自引用循环（`AGENTS.md` §3）：
+1. **产品代码合入 SHA**：`24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（PR #12 合并提交，Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`，静态唯一准绳）；
+2. **动态主干 HEAD**：基线同步、工程治理与文档提交会正常推进，不以它替代产品代码合入 SHA；
+3. **本地索引构建 SHA**：CRG 图数据库构建时点（见 §四），与以上两者分离登记。
 
 ---
 
@@ -16,9 +16,9 @@
 
 | 层次划分 | 覆盖范围与分支路径 | 当前真实状态与事实边界 |
 |---|---|---|
-| **第一层：主线已合并 (Mainline Merged)** | 分支：`origin/rebuild`<br>产品代码基线: `1c65aed`<br>(动态 HEAD 随文档与工程治理推进) | • **M0 / M1 / M2 / M3-BASE** 基础架构稳固。<br>• **PR #1 (Merged)**：CI 最小恢复与安全边界（`1b5fe76`）。<br>• **PR #2 (Merged)**：修复 ADR 0005 存储语义、消除 URL 逃逸、收敛单源 SOP 蓝图（`443773c`）。<br>• **PR #4 (Merged)**：统一 7 字段代理交付回复强制标准与全局工作区规则（`442c73f` / `255e635`）。<br>• **PR #5 (Merged)**：代码地图、基线记忆与 CRG 索引试点及失效降级规范（`441770f` / `dfa38ef`）。<br>• **PR #3 (Merged)**：ChatGPT 网页安全交互、方案受控导入门禁与审查反馈包（`9aecd45` / `f2900a8`）。<br>• **PR #7 (Merged)**：AISS-A1 可信证据链 R1–R4 与合入前门禁收尾（MERGE_SHA `1c65aed`；批准 HEAD `1a454e4`；产品代码提交 `a739d02`）。此层代码为目前正式交付产品基线。<br>• **PR #8 (Merged)**：A1 合入后工程基线同步（docs-only；MERGE_SHA `ce04628`；合并结果 tree 与分支 HEAD `394fbcc` 一致，无产品代码改动）。 |
-| **第二层：独立 PR 待审 (Open PRs Pending Review)** | 当前无 OPEN PR | • PR #7（A1）与基线同步 PR #8 均已合入；`docs/novice-website-mode` 仍为本地独立分支（未提 PR，等待维护者裁定）。 |
-| **第三层：本地工作区在研未提交 (Local In-Progress / Uncommitted)** | 路径：`/Users/jamesho/ai-solo-studio-rebuild`<br>（原工作区未提交文件） | • 包含 8 个未提交修改（`e2e/shell.e2e.ts`, `src/core/app/task-controller.ts`, `src/core/thinking/index.ts`, `App.tsx`, `SettingsPage.tsx`，以及未跟踪的 `autonomous-feedback-loop.ts`, `chatgpt-devkit.ts`, `tests/autonomous-feedback-loop.test.ts`）。<br>• 8 个文件 SHA-256 在 A1 全程与收尾时逐一核对一致（见 `docs/reviews/AISS-A1-MERGE-AND-FINAL-CLOSEOUT-001/workspace-protection-after.txt`）。<br>• **严格约束**：受 100% 隔离保护，严禁画入当前主线架构，不能作为现有代码引用。 |
+| **第一层：主线已合并 (Mainline Merged)** | 分支：`origin/rebuild`<br>产品代码基线: `24d67ec`（Tree `c878d30`）<br>(动态 HEAD 随文档与工程治理推进) | • **M0 / M1 / M2 / M3-BASE** 基础架构稳固。<br>• **PR #1–#6 (Merged)**：CI 最小恢复、ADR 0005 语义修复、P0-2 ChatGPT 安全伴侣视界（`9aecd45`）、7 字段交付标准、代码地图与 CRG 索引规范。<br>• **PR #7 / #8 / #9 (Merged)**：AISS-A1 可信证据链 R1–R4 与合入前门禁收尾（`1c65aed`）及 A1 基线文档闭环（`ce04628`、`9e460ae`）。<br>• **G0（唯一主仓收敛）**：收敛至单一独立本地 APFS 主仓 `/Volumes/AISS-Dev/ai-solo-studio`，升级 `AGENTS.md` 治理权威，旧目录归档至只读目录 `/Volumes/AISS-Dev/archive/`。<br>• **PR #10 (Merged，G1A)**：治理基线、Smoke 门禁与核心稳定性收口（MERGE_SHA `1a1fd35`）。<br>• **PR #11 (Merged，G1B)**：执行体物理路径守卫、ACP 生命周期与原子工作树写入硬化（MERGE_SHA `5144c66`）。<br>• **PR #12 (Merged，G2A)**：CI 硬化、双平台测试竞态清零、Seatbelt 永久红线与 G1 登记项闭环（MERGE_SHA `24d67ec`，Tree SHA `c878d30`）。此层代码为目前正式交付产品基线。 |
+| **第二层：独立 PR 待审 (Open PRs Pending Review)** | 当前无产品代码 OPEN PR | • PR #10 / #11 / #12 均已合入；`docs/novice-website-mode` 仍为本地独立分支（未提 PR，等待 Owner 裁定 5 项前置架构决策）。 |
+| **第三层：本地工作区状态 (Local Workspace)** | 唯一合法主仓：`/Volumes/AISS-Dev/ai-solo-studio`<br>隔离任务工作树：`.worktrees/<TASK_ID>`（结单即删） | • 主仓干净跟踪 `origin/rebuild`，不再存在已在 G0 归档删除的旧工作区目录。<br>• 历史一次性归档包仅存于 `/Volumes/AISS-Dev/archive/`（只读留底，严禁引用为主线源码）。<br>• 严禁在主仓外新建兄弟目录或副本；执行过程报告落盘至 `.review/<TASK_ID>/`（被 `.gitignore` 忽略）。 |
 
 ---
 
@@ -27,45 +27,33 @@
 ### 2.1 P0-2 ChatGPT 安全交互（PR #3，保持有效）
 
 - **合入身份**：PR #3，主干 MERGE_SHA `9aecd45d94f0574930f833d83633cf9ac76ae744`，PR HEAD `f2900a8583625dd96fa76e65bdc96e65ec77e774`。
-- **已验证边界**：独立沙箱伴侣窗口（专属分区、双权限全拒绝、零 preload）、域名白名单与 302/iframe/弹窗拦截、方案全要素导入门禁与防重锁、反馈包脱敏与人工核验、真实 Electron DOM 权限查询 E2E。
+- **已验证边界**：独立沙箱伴侣窗口（专属分区 `persist:ai_solo_chatgpt`、双权限全拒绝、零 preload）、域名白名单与 302/iframe/弹窗拦截、方案全要素导入门禁与防重锁、反馈包脱敏与人工核验、真实 Electron DOM 权限查询 E2E。
 - **未验证**：伴侣视界内真实登录态 `LIVE_LOGIN_NOT_VERIFIED`；交互仍为人工确认式（Human-in-the-loop）。
 - **详细证据**：`docs/reports/2026-11-24-chatgpt-interaction-final-delta.md`。
 
-### 2.2 AISS-A1 可信证据链（PR #7，已合入并关闭）
+### 2.2 AISS-A1 可信证据链（PR #7，保持有效）
 
-**合入与批准身份**
+- **合入身份**：PR #7，主干 MERGE_SHA `1c65aedd808b14207d8b6db6ef0d68ee3b065194`（批准 HEAD `1a454e4`；产品代码提交 `a739d02`）。
+- **已交付能力**：统一宿主证据模型（`src/core/evidence/*`）、唯一裁决入口（`adjudicate*`）、Vitest JSON + stdout 交叉核对可信通过语义、保存前完整试检查证据集合硬阻断门禁、范围确认与重启恢复一致性。
+- **详细证据**：`docs/reviews/AISS-A1-MERGE-AND-FINAL-CLOSEOUT-001.md`。
 
-| 项 | 值 |
-| :-- | :-- |
-| PR / 目标分支 | #7 `feat/aiss-a1-trusted-evidence-001` → `rebuild`（MERGED，2026-11-24T19:28:38Z） |
-| 独立复核批准 HEAD | `1a454e45be12810f8ab8fb2b4b6f6e5157880420` |
-| 产品代码提交 | `a739d024233cd0a099ab63ef2b1cbceddcd38db1` |
-| 主干 MERGE_SHA | `1c65aedd808b14207d8b6db6ef0d68ee3b065194`（父：`e69ca85` + `1a454e4`，合并结果 tree = 批准 HEAD tree） |
-| 合并前基线 | `e69ca8511a17acfc4427954af13ef6d364ffb553` |
+### 2.3 工程治理阶段收口（G0 → G1A → G1B → G2A）
 
-**已交付能力（真实源码与门禁）**
+| 阶段 / PR | 合并提交 SHA | 核心交付与真实验证 |
+| :-- | :-- | :-- |
+| **G0（主仓与治理收敛）** | —（工作区与 `AGENTS.md` 治理基线） | 收敛至唯一独立主仓 `/Volumes/AISS-Dev/ai-solo-studio`；历史旧目录归档至 `/Volumes/AISS-Dev/archive/` 只读留底；确立 `AGENTS.md` 全局治理权威与唯一目录铁律。 |
+| **G1A（PR #10 Merged）** | `1a1fd350fb78a4acd209c7e5b9ee903973c662ef` | 主进程窗口状态机与防重入 `will-quit`（`src/main/lifecycle.ts`）、`RecordStore.closeAll()` 代际门控防租约泄漏、无头冒烟脚本硬化（`scripts/smoke.mjs` 6/6 白名单与零 Node 泄露）、新增 `tests/g1a-baseline-probes.test.ts`（11 项探针）。 |
+| **G1B（PR #11 Merged）** | `5144c66d92c022c2545ee92eb53c024425ae1f1a` | 收敛执行体物理路径守卫（`src/core/executor/path-guard.ts`）、身份安全与 `O_EXCL` 原子防 TOCTOU 写入（`src/core/persistence/worktree-fs.ts`）、ACP 权限回复 drain 与生命周期硬化（`src/core/executor/adapters/acp.ts`）、新增 `tests/g1b-executor-probes.test.ts`（21 项探针）。 |
+| **G2A（PR #12 Merged）** | `24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`<br>（Tree `c878d30b428d6a7f651fb52e76c4d535649a07e7`） | 1. **CI 门禁硬化**：`.gitignore` 忽略 `.claude/`；`.github/workflows/ci.yml` 增加 `fail-fast: false` 及 `Electron headless smoke (macOS)` 门禁步骤。<br>2. **双平台测试竞态清零**：修复 `tests/stage6-save-ui.test.ts`（等待 `!v.busy`）与 `tests/multi-project.test.ts`（停机收敛等待与 APFS 清理重试）。<br>3. **Seatbelt 永久红线**：`src/core/executor/sandbox/seatbelt.ts` 委托 `containsDotGit` 拦截 APFS 大小写 `.GIT` 变体，`fullTrust` 仍强制附加跨工具敏感目录读写拒绝与 `.git` 写拒绝，`worktree_read_only` 禁止降级，非 `ENOENT`/`ENOTDIR` git 元数据 I/O 错 fail-closed。<br>4. **G1 登记 4 项防御闭环**：`worktree-fs.ts` 以 `O_NONBLOCK` 拦截无写端 FIFO 且 `unlink` 失败 fail-closed；`acp.ts` 正常结单与 `stop()` 后回收常驻子进程；`task-controller.ts` 新增 `withTaskOp` 对称互斥与 `applyPlan` 锁内派生；`src/main/index.ts` 拆分只读 `buildProjectStatus` 并完成打开项目代际复核防租约泄漏。<br>5. **回归与双平台 CI 实证**：新增 `tests/g2a-governance-hardening.test.ts`（8 项聚焦回归）；PR #12 CI Run `50955977193` **4/4 `success`**、`rebuild` 主干 push CI Run `50958025413` **4/4 `success`**（覆盖 `test (ubuntu-latest)`、`test (macos-latest)` 含 macOS headless smoke 与 E2E、`probes (ubuntu-latest)`、`probes (macos-latest)`）。 |
 
-1. **统一宿主证据模型**：`src/core/evidence/model.ts` / `inventory.ts` / `vitest.ts` / `validate.ts`；证据绑定项目根、任务、轮次、验收版本、被测 tree、任务副本、试合并提交、evidenceId。
-2. **统一裁决唯一入口**：`adjudicateEvidence` / `adjudicateStoredProof` / `adjudicateCheckResult` / `adjudicateTaskEvidence` / `adjudicateTrialEvidenceSet`；失败优先，归属优先，证据完整优先；历史记录缺绑定显式降级，不补造通过。
-3. **可信测试通过语义**：Vitest JSON 报告 + 运行窗口/计数一致性/失败优先 + **stdout 交叉核对**；零测试、全跳过、报告被复用/损坏、范围削弱均不得算通过。
-4. **保存门禁**：写主项目前完成完整证据集合裁决；真实失败与身份失效为硬阻断（`confirmUnchecked` 不能绕过）；合法未检查保存仍须用户明确确认；写入后强制 `mergeCommit === trialCommit` 并核对任务内容漂移。
-5. **试检查与范围确认**：试检查证据强制绑定本次 trialCommit 及其 tree；用户确认必须绑定内容 + 静态范围 + 实际执行清单 + 验收版本；确认后的重跑必须取得经统一裁决 `verified` 的新证据，否则保持待确认并继续阻断保存。
-6. **持久化与恢复**：`SaveRecord` / `OpLog` 携带 `trialCommit`、`trialCommitTree`、`acceptanceRev`、`projectRootHash`、`trialWorktreePathHash`、`expectedChecks`、`evidenceIds`、`trialChecks`；启动恢复与历史展示复用同一裁决口径。
-7. **诚实展示与反馈包**：验收卡/证据页/保存历史/ChatGPT 反馈包区分 verified / failed / not_checked / unverified / invalidated；失败与不可信有独立文案。
-
-**真实验证范围**
-
-- 反向探针：**45 项**（既有 40 项 + 合入前门禁收尾新增 5 项），真实 Git / 真实 Vitest / 真实 RecordStore / 真实 SIGKILL 中断；旧候选同一组新探针 **4 failed / 1 passed**，新候选 **45/45 passed**。
-- 全量单测 **773 passed / 38 skipped / 0 failed**；Electron E2E **56 passed**；标准 Seatbelt 25 项真实项目 **25/25**（save/undo tree 一致）。
-- 精确 CI：产品代码提交 `a739d02` Run `45451164433` 4/4；批准 HEAD `1a454e4` Run `45455480459` 4/4；合并提交 `1c65aed` Run `45470615272` 4/4（详见 §六 与最终验收报告）。
-
-**已接受风险（沿用既有登记，不重新打开）**
+**已接受风险（沿用既有登记 + G2A 豁免项）**
 
 1. 检查报告目录为保守保留：同一任务副本内按检查次数增长、不设上限（随副本回收）。
 2. 标准 Seatbelt 断网/端口限制沿用 R1 的 OPEN 登记；未扩大沙箱权限。
-3. `full_trust` 模式下执行体与用户同权限；不构成对同权限攻击的隔离保证。
+3. `full_trust` 模式下执行体与用户同权限（仅由 Seatbelt 永久红线守住跨工具敏感目录读写与 `.git` 写保护）；不构成对同权限攻击的完全隔离保证。
 4. 历史轮次缺少 `acceptanceRev` 时只允许跳过该一项；版本/树/项目/副本/试合并提交仍强制核对。
 5. CRG/Graphify 为本地索引，不参与 CI；Graphify 语义边未生成（见 §四）。
+6. **G2A 豁免基线既有 P2**：`TaskController.addExtraDir` 在系统目录选择弹窗挂起期间，若并发将任务执行模式切换为 `full_trust`，锁内派生落盘时沿用更安全的 `standard` 权限模式，不自动放宽权限。
 
 **未验证 / 未实现（如实登记）**
 
@@ -74,17 +62,15 @@
 - ChatGPT 伴侣视界真实登录态：`LIVE_LOGIN_NOT_VERIFIED`（P0-2 既有）。
 - **A2–A6 能力均未实现**：本文件不预注册、不承诺、不描述其存在；任何后续能力须在其实现并有真实源码/测试证据后另行登记。
 
-**详细证据**：`docs/reviews/AISS-A1-TRUSTED-EVIDENCE-001.md` … `-R4-FINAL-CLOSEOUT-001.md`、`docs/reviews/AISS-A1-R4-LAST-DELTA-001.md`、`docs/reviews/AISS-A1-PREMERGE-GATE-CLOSEOUT-001.md`、`docs/reviews/AISS-A1-MERGE-AND-FINAL-CLOSEOUT-001.md`。
-
 ---
 
 ## 三、 关键决策与架构优先级（Decision Precedence）
 
-1. **最高优先级：已批准的正式 ADR 与最新修订**
-   - **ADR 0010**（多执行体与订阅策略）：通用 AI API Key 为官方推荐；本地订阅 CLI 需默认关闭、逐服务商风险弹窗、如实声明隔离上限；严禁跨工具接触凭证、严禁回退到无沙箱宿主执行测试。
-   - **ADR 0005 & 0006**：文件存储为唯一持久化载体；`PersistenceService`（`store.ts`）为唯一写入者（CAS + events.jsonl + 启动对账）；`.studio/` 不入 Git。
-   - **ADR 0007 & 0008**：单测 / Electron 冒烟 / E2E 严格分层；新增依赖精确版本且发布满 14 天，禁止未受审原生模块。
-2. **第二优先级：项目级通用规范**（`docs/standards/AGENT_REPORTING_STANDARD.md`，PR #4 已合并）：7 字段回执、证据完整落盘、未验证写 `NOT_VERIFIED`。
+1. **最高优先级：Owner 最新明确授权与已批准的正式 ADR**
+   - **ADR 0010**（多执行体与订阅策略）：通用 AI API Key 为官方推荐；本地订阅 CLI 默认关闭、逐服务商风险确认；严禁跨工具接触凭证、严禁回退无沙箱宿主执行测试。
+   - **ADR 0005 & 0006**：文件存储为唯一持久化载体；`RecordStore`（`src/core/persistence/store.ts`）为唯一写入者（CAS + `events.jsonl` + 启动对账）；`.studio/` 不入 Git。
+   - **ADR 0007 & 0008**：单测 / Electron 无头冒烟 / E2E 严格分层；新增依赖精确版本且发布满 14 天，禁止未受审原生模块。
+2. **第二优先级：`AGENTS.md` 与项目级通用规范**（`docs/standards/AGENT_REPORTING_STANDARD.md`）：7 字段回执、证据落盘 `.review/<TASK_ID>/`、未验证写 `NOT_VERIFIED`。
 3. **第三优先级：当前基线与代码地图**（本文件 / `docs/engineering/CODE_MAP.md`）：必须 100% 映射 `origin/rebuild` 真实存在的模块、函数签名与测试套件。
 4. **历史演进参考**（`docs/plans/`、`docs/reports/`）：仅作背景；与上述 ADR/基线冲突的早期描述一律失效。
 
@@ -92,30 +78,32 @@
 
 ## 四、 本地代码索引与辅助机制有效性声明
 
-### 4.1 Code Review Graph（本轮真实构建与检索核验）
+### 4.1 Code Review Graph（G2B 真实重建与检索核验）
 
-- **`build_sha`**：`1c65aedd808b14207d8b6db6ef0d68ee3b065194`（= 产品合入 SHA；本机 `code-review-graph 2.4.0` 在干净检出上执行 `update --brief`，工具自报 `Built at commit: 1c65aedd808b`）。
-- **索引规模**：**3691 节点 / 56359 边 / 271 文件**（2026-11-25T03:32:01 更新）。
-- **`source_equivalence`**：`true`（构建后至本文件所在 HEAD 的改动仅为 `docs/`；`git diff --name-only 1c65aed..<本文件 HEAD> -- src tests e2e package.json vitest*.ts` 为空）。
-- **`exact_head_match`**：`false`（本文件提交会推进动态 HEAD）——构建时点匹配，登记时点不再 exact。
+- **`build_sha`**：`24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（= G2A 产品合入 SHA；本机 `code-review-graph 2.4.0` 在唯一主仓 `/Volumes/AISS-Dev/ai-solo-studio` `rebuild` 分支干净检出上重建，`status` 自报 `Built at commit: 24d67ec28db2`）。
+- **索引规模**：**3915 节点 / 61826 边 / 280 文件**（`2026-12-22T11:14:41` 更新）。
+- **`source_equivalence`**：`true`（构建后至本文件所在 HEAD 的改动仅为授权文档；`git diff --name-only 24d67ec..<本文件 HEAD> -- src tests e2e scripts package.json package-lock.json vitest*.ts .github` 为空）。
+- **`exact_head_match`**：`false`（G2B 文档同步提交会推进动态 HEAD）——构建时点匹配，登记时点不再 exact。
 - **索引注册状态**：`SOURCE_EQUIVALENT`（仅可用于源码等价前提下的符号/引用检索辅助；**不得**作为 exact-HEAD 的 PR 审查、验收或发布证据）。按 `docs/engineering/INDEX_PILOT_EVALUATION.md` 原则 1，涉及精确 HEAD 的结论一律降级为 Git / Ripgrep 原生检索。
-- **实际可用性核验（本次真实执行）**：`code-review-graph search "adjudicateTrialEvidenceSet"` → 命中 1 个节点：`src/core/evidence/adjudicate.ts:371-459`（Function，签名 `(input: TrialEvidenceSetInput) -> TrialEvidenceSetResult`）。
-- **索引位置**：工作树内 `.code-review-graph/`（被 `.gitignore` 排除，不入库）。A1 收尾工作树退役后索引可随时用 `code-review-graph update` 重建。
-- **失效降级策略**：`exact_head_match: false` 时开发代理立即降级为 Git / Ripgrep 原生源码检索，严禁阻塞开发，不引入常驻索引守护进程。
+- **实际可用性核验（本次真实执行）**：`code-review-graph search "withTaskOp"` → 命中 1 个节点：`src/core/app/task-controller.ts:297-311`（`TaskController.withTaskOp`，Function）。
+- **索引位置**：主仓内 `.code-review-graph/`（被 `.gitignore` 排除，严禁入库）。
+- **失效降级策略**：`exact_head_match: false` 时开发代理立即降级为 Git / Ripgrep 原生源码检索，严禁阻塞开发。
 
 ### 4.2 Graphify
 
-- **语义索引状态：`NOT_VERIFIED`。** 本轮 `graphify update . --no-cluster` 仅完成 AST 抽取（3518 节点）；落盘 `graphify-out/graph.json` 实测 **0 条边**；未配置任何 LLM/外部服务，未生成语义边。**不把 AST 抽取冒充语义索引。**
-- `graphify-out/` 不入 Git，检查后已删除，可重复生成；MCP `graphify-shm` 指向其他项目（`PROJECT_SCOPE_MISMATCH`），与本仓库无关。
-- 详细记录：`docs/reviews/AISS-A1-MERGE-AND-FINAL-CLOSEOUT-001/gates/graphify-status.txt`。
+- **语义索引状态：`NOT_VERIFIED`。** 仅曾完成 AST 抽取、0 条语义边，未配置 LLM/外部服务。**不把 AST 抽取冒充语义索引**，亦不得跨项目调用其他仓库图谱 MCP。
 
 ---
 
-## 五、 任务台账与能力状态（A2–A6 未实现）
+## 五、 任务台账与能力路线（A2–A6 未实现）
 
 | 任务 | 状态 | 说明 |
 | :-- | :-- | :-- |
 | `AISS-P0-2-CHATGPT-SECURE-INTERACTION-001` | `COMPLETE`（PR #3 Merged） | 见 §2.1。 |
-| `AISS-A1-TRUSTED-EVIDENCE-001`（R1–R4 + 合入前门禁收尾 + 合入收尾） | **`AISS_A1_MERGED_VERIFIED_COMPLETE`**（PR #7 Merged，MERGE_SHA `1c65aed`） | 见 §2.2；最终验收报告 `docs/reviews/AISS-A1-MERGE-AND-FINAL-CLOSEOUT-001.md`。 |
+| `AISS-A1-TRUSTED-EVIDENCE-001` | `COMPLETE`（PR #7–#9 Merged） | 见 §2.2。 |
+| `AISS-GOV-G0` / `G1A` / `G1B` | `COMPLETE`（PR #10 / #11 Merged） | 唯一主仓收敛 + 生命周期/路径守卫/原子写入/ACP 硬化，见 §2.3。 |
+| `AISS-GOV-G2A` | `COMPLETE`（PR #12 Merged，SHA `24d67ec`） | CI 硬化 + 测试竞态清零 + Seatbelt 永久红线 + G1 登记项闭环，双平台 CI 4/4 全绿。 |
+| `AISS-GOV-G2B` | `IN_PROGRESS`（本批文档同步） | 基线文档、代码地图与项目指令入口同步 + 本地 CRG 索引重建（纯文档，零源码改动）。 |
+| `AISS-GOV-G3` | `PLANNED` | Node 22 EOL 迁移评估与验证（优先实测 Node 26 LTS，如不兼容回退 Node 24 LTS）。 |
+| `docs/novice-website-mode`（新手建站模式 N0–N7） | 本地独立分支，未提 PR | 治理验收通过后作为第一产品交付目标，当前等待 Owner 裁定 5 项前置架构决策。 |
 | A2–A6 | **未实现 / 未登记** | 不预注册、不承诺；不得在文档或界面中描述为已存在能力。 |
-| `docs/novice-website-mode`（新手建站 PRD） | 本地独立分支，未提 PR | 等待维护者裁定 5 项方案，未开工。 |
