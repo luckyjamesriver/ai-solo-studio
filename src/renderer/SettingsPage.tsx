@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type {
   ApiProviderPreset,
+  BudgetGuardPatch,
+  BudgetGuardStatus,
   ChiefRoleChoice,
   ClaudeKeySaveResult,
   ClaudeKeyStatus,
@@ -14,6 +16,7 @@ import type {
   SubscriptionEnableInput,
   SubscriptionEnableResult,
 } from './api.js';
+import { BudgetGuardCard } from './BudgetGuardCard.js';
 import { HealthList } from './HealthList.js';
 import { COPY } from './copy.js';
 
@@ -102,6 +105,7 @@ export function SettingsPage({
   env,
   claudeKey = null,
   aiSettings = null,
+  budgetGuard = null,
   error,
   onTabChange,
   onShowDisclosure,
@@ -115,12 +119,14 @@ export function SettingsPage({
   onFetchProviderModels,
   onEnableSubscriptionCli,
   onDisableSubscriptionCli,
+  onSaveBudgetGuard,
 }: {
   tab: SettingsTab;
   disc: DisclosureState | null;
   env: HealthReport | null;
   claudeKey?: ClaudeKeyStatus | null;
   aiSettings?: GlobalAiSettingsView | null;
+  budgetGuard?: BudgetGuardStatus | null;
   error: string | null;
   onTabChange: (tab: SettingsTab) => void;
   onShowDisclosure: () => void;
@@ -146,6 +152,7 @@ export function SettingsPage({
   }) => Promise<{ ok: boolean; models?: string[]; message?: string }>;
   onEnableSubscriptionCli?: (input: SubscriptionEnableInput) => Promise<SubscriptionEnableResult>;
   onDisableSubscriptionCli?: (id: string) => Promise<GlobalAiSettingsView>;
+  onSaveBudgetGuard?: (patch: BudgetGuardPatch) => Promise<BudgetGuardStatus>;
 }) {
   const uid = useId();
   const keyInputId = `${uid}-claude-secret`;
@@ -1055,6 +1062,13 @@ export function SettingsPage({
               )}
             </div>
           </section>
+
+          <BudgetGuardCard
+            budget={budgetGuard}
+            {...(onSaveBudgetGuard ? { onSave: onSaveBudgetGuard } : {})}
+            compact
+            className="settings-span-all"
+          />
 
           {subModalItem && (
             <div className="overlay">

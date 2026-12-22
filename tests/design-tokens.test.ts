@@ -47,7 +47,7 @@ describe('视觉规范与随包字体（UI v2.1 第 10 节）', () => {
         for (const u of urls) {
           // 必须只允许 https 且必须属于已批准的安全来源
           expect(u.startsWith('https://'), `${u} 必须使用 https 协议`).toBe(true);
-          expect(u).toMatch(/^https:\/\/(?:[a-zA-Z0-9-]+\.)*(?:chatgpt\.com|openai\.com|live\.com|apple\.com|google\.com)(?:\/.*)?$/);
+          expect(u).toMatch(/^https:\/\/(?:(?:[a-zA-Z0-9-]+\.)*(?:chatgpt\.com|openai\.com|live\.com|apple\.com|google\.com)|(?:platform|api)\.deepseek\.com)(?:\/.*)?$/);
         }
       } else {
         expect(content, `${f} 不得包含硬编码外部网址（外部服务须在 externalServices.ts 统一定义）`).not.toMatch(/https?:\/\//);

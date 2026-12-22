@@ -27,9 +27,20 @@ export const APPROVED_EXTERNAL_SERVICES = {
       'https://accounts.google.com',
     ],
   },
+  deepseek: {
+    id: 'deepseek',
+    name: 'DeepSeek Open Platform',
+    url: 'https://platform.deepseek.com',
+    allowedOrigins: [
+      'https://platform.deepseek.com',
+      'https://api.deepseek.com',
+    ],
+  },
 } as const;
 
 export const CHATGPT_WEB_URL = APPROVED_EXTERNAL_SERVICES.chatgpt.url;
+export const DEEPSEEK_PLATFORM_URL = APPROVED_EXTERNAL_SERVICES.deepseek.url;
+export const DEEPSEEK_API_ENDPOINT = 'https://api.deepseek.com';
 
 export interface UrlValidationResult {
   readonly ok: boolean;

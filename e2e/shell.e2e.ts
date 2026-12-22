@@ -4168,3 +4168,189 @@ export function multiply(a, b) {
     });
   });
 });
+
+describe('阶段 N1B：新手模式接入向导、DeepSeek 三步连通与本地预算保护（E2E）', () => {
+  it('工作台进入新手引导 → 三类体检未就绪态 → DeepSeek 连通并自动设为默认执行者 → 预算持久化与诚实声明 → 跳转设置页复核 → 平滑返回专业工作台', async () => {
+    const GOOD_KEY = 'sk-ds-novice-7788';
+    const BAD_KEY = 'sk-ds-wrong-0000';
+
+    // 1. 启动本地假 DeepSeek OpenAI-compat 服务（支持 auth + PING_TOOL 工具调用握手）
+    const dsSrv = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c as Buffer));
+      req.on('end', () => {
+        if (req.headers.authorization !== `Bearer ${GOOD_KEY}`) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Incorrect API key provided' } }));
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          model?: string;
+          tools?: { function?: { name?: string } }[];
+        };
+        const toolNames = (body.tools ?? []).map((t) => t.function?.name ?? '');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (toolNames.includes('PING_TOOL')) {
+          res.end(
+            JSON.stringify({
+              model: body.model ?? 'deepseek-chat',
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [{ id: 'tc_ping_n1b', type: 'function', function: { name: 'PING_TOOL', arguments: '{}' } }],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            model: body.model ?? 'deepseek-chat',
+            choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((r) => dsSrv.listen(0, '127.0.0.1', () => r()));
+    servers.push(dsSrv);
+    const dsOrigin = `http://127.0.0.1:${(dsSrv.address() as { port: number }).port}`;
+
+    const data = mk('n1b-novice-e2e');
+    const a = await launch(data);
+    await a.page.getByRole('button', { name: '暂不同意，先看看' }).click();
+
+    // 冷启动默认屏保持 env-onboarding，且提供「进入新手建站引导」入口
+    await a.page.getByTestId('env-onboarding').waitFor();
+    expect(await a.page.getByTestId('enter-novice-mode').isVisible()).toBe(true);
+    await a.page.getByTestId('onboarding-continue').click();
+    await a.page.getByTestId('workbench').waitFor();
+
+    // 在主进程内将发往 https://api.deepseek.com 的 fetch 转发到本地假服务
+    await a.app.evaluate(
+      (_el, { dsTarget }) => {
+        const origFetch = globalThis.fetch.bind(globalThis);
+        globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.startsWith('https://api.deepseek.com')) {
+            const mapped = `${dsTarget}${url.slice('https://api.deepseek.com'.length)}`;
+            return origFetch(mapped, init);
+          }
+          return origFetch(input, init);
+        }) as typeof fetch;
+      },
+      { dsTarget: dsOrigin },
+    );
+
+    // 2. 从工作台点击「进入新手建站引导」→ 核验侧栏宽度与三类体检未就绪态
+    const sideWidth = (await a.page.getByTestId('sidebar').boundingBox())!.width;
+    expect(sideWidth).toBeGreaterThanOrEqual(200);
+    expect(sideWidth).toBeLessThanOrEqual(220);
+
+    await a.page.getByTestId('enter-novice-mode').click();
+    await a.page.getByTestId('novice-setup-page').waitFor();
+    await a.page.getByTestId('novice-tier-a').waitFor({ timeout: 30_000 });
+
+    expect(await a.page.getByTestId('novice-ready-banner').getAttribute('data-ready')).toBe('false');
+    expect(await a.page.getByTestId('novice-ready-banner').innerText()).toContain('还需完成以下准备');
+    const tierHealthText = await a.page.getByTestId('novice-tier-health').innerText();
+    expect(tierHealthText).toContain('Git');
+    expect(tierHealthText).toContain('Node.js');
+    expect(tierHealthText).toContain('npm');
+    expect(await a.page.getByTestId('novice-disk-status').innerText()).toContain('磁盘');
+    expect(await a.page.getByTestId('novice-port-status').innerText()).toContain('端口');
+
+    // Type B 外部 AI CLI 默认折叠，展开后可见 SHA-256 说明
+    const tierBOpenBefore = await a.page.getByTestId('novice-tier-b').evaluate((el) => (el as HTMLDetailsElement).open);
+    expect(tierBOpenBefore).toBe(false);
+    await a.page.locator('[data-testid="novice-tier-b"] > summary').click();
+    expect(await a.page.getByTestId('novice-tier-b').innerText()).toContain('SHA-256');
+
+    // 3. DeepSeek 3 步向导：错误密钥被拒且不回显 → 正确密钥连通并自动设为默认执行者
+    const dsCardText = await a.page.getByTestId('novice-deepseek-card').innerText();
+    expect(dsCardText).toContain('https://platform.deepseek.com');
+    expect(dsCardText).toContain('API Keys');
+    expect(await a.page.getByTestId('novice-deepseek-key').getAttribute('type')).toBe('password');
+
+    await a.page.getByTestId('novice-deepseek-key').fill(BAD_KEY);
+    await a.page.getByTestId('novice-deepseek-connect').click();
+    await a.page.getByTestId('novice-deepseek-error').waitFor();
+    const badErr = await a.page.getByTestId('novice-deepseek-error').innerText();
+    expect(badErr).not.toContain(BAD_KEY);
+    expect(await a.page.getByTestId('novice-ready-banner').getAttribute('data-ready')).toBe('false');
+
+    await a.page.getByTestId('novice-deepseek-key').fill(GOOD_KEY);
+    await a.page.getByTestId('novice-deepseek-connect').click();
+    await a.page.getByTestId('novice-deepseek-notice').waitFor({ timeout: 30_000 });
+    await a.page.waitForFunction(
+      () => document.querySelector('[data-testid="novice-ready-banner"]')?.getAttribute('data-ready') === 'true',
+      undefined,
+      { timeout: 30_000 },
+    );
+
+    expect(await a.page.getByTestId('novice-ready-banner').innerText()).toContain('环境已就绪，AI 已连接');
+    expect(await a.page.getByTestId('novice-deepseek-connected').innerText()).toContain('DeepSeek（deepseek-chat）已连接');
+    expect(await a.page.getByTestId('novice-deepseek-connected').innerText()).toContain('7788');
+    expect(await a.page.getByTestId('novice-deepseek-key').inputValue()).toBe('');
+
+    const aiAfter = await a.page.evaluate(() =>
+      (window as unknown as { studio: { getAiSettings: () => Promise<{ defaultExecutor?: string }> } }).studio.getAiSettings(),
+    );
+    expect(aiAfter.defaultExecutor).toMatch(/^api:deepseek_/);
+
+    // 核验磁盘记录文件绝不含明文密钥
+    const walkDisk = (dir: string): string[] =>
+      fs.existsSync(dir)
+        ? fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walkDisk(path.join(dir, e.name)) : [path.join(dir, e.name)]))
+        : [];
+    for (const f of walkDisk(path.join(data, 'records'))) {
+      const raw = fs.readFileSync(f, 'utf8');
+      expect(raw, f).not.toContain(GOOD_KEY);
+      expect(raw, f).not.toContain(BAD_KEY);
+    }
+
+    // 4. 本地月度预算保护：核验诚实声明 → 非法输入报错且不丢失输入 → 开启并保存 → 刷新后持久化生效
+    const disclosureText = await a.page.getByTestId('budget-honesty-disclosure').innerText();
+    expect(disclosureText).toContain('本地客户端');
+    expect(disclosureText).toContain('官方最终账单');
+
+    await a.page.getByTestId('budget-limit-cny').fill('0');
+    await a.page.getByTestId('budget-save-button').click();
+    await a.page.getByTestId('budget-save-error').waitFor();
+    expect(await a.page.getByTestId('budget-limit-cny').inputValue()).toBe('0');
+
+    await a.page.getByTestId('budget-enabled-toggle').check();
+    await a.page.getByTestId('budget-limit-cny').fill('58.5');
+    await a.page.getByTestId('budget-limit-requests').fill('200');
+    await a.page.getByTestId('budget-save-button').click();
+    await a.page.getByTestId('budget-save-notice').waitFor();
+
+    // 触发刷新核验持久化生效
+    await a.page.getByTestId('novice-refresh-env').click();
+    await a.page.waitForFunction(() => !(document.querySelector('[data-testid="novice-refresh-env"]') as HTMLButtonElement | null)?.disabled);
+    expect(await a.page.getByTestId('budget-enabled-toggle').isChecked()).toBe(true);
+    expect(await a.page.getByTestId('budget-limit-cny').inputValue()).toBe('58.5');
+    expect(await a.page.getByTestId('budget-limit-requests').inputValue()).toBe('200');
+
+    // 5. 展开折叠的高级 AI 区并跳转设置页 → 验证默认执行者与复用的预算卡片一致
+    const advOpenBefore = await a.page.getByTestId('novice-advanced-ai').evaluate((el) => (el as HTMLDetailsElement).open);
+    expect(advOpenBefore).toBe(false);
+    await a.page.locator('[data-testid="novice-advanced-ai"] > summary').click();
+    await a.page.getByTestId('novice-open-advanced-settings').click();
+    await a.page.getByTestId('settings-page').waitFor();
+    expect(await a.page.getByTestId('tab-settings-ai').getAttribute('aria-selected')).toBe('true');
+    expect(await a.page.getByTestId('budget-enabled-toggle').isChecked()).toBe(true);
+    expect(await a.page.getByTestId('budget-limit-cny').inputValue()).toBe('58.5');
+    expect(await a.page.getByTestId('budget-honesty-disclosure').innerText()).toContain('官方最终账单');
+
+    // 6. 回到新手引导页并点击「切换到专业工作台」平滑返回 workbench
+    await a.page.getByTestId('nav-novice-setup').click();
+    await a.page.getByTestId('novice-setup-page').waitFor();
+    await a.page.getByTestId('novice-switch-pro').click();
+    await a.page.getByTestId('workbench').waitFor();
+  });
+});
