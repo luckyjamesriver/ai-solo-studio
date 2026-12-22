@@ -3,10 +3,12 @@ import type { BudgetCheckResult, BudgetGuardHook } from '../executor/api/client.
 
 const BUDGET_RECORD_ID = 'budget-guard';
 const DEFAULT_MONTHLY_LIMIT_CNY = 30;
+const MIN_MONTHLY_LIMIT_CNY = 0.01;
 const MAX_MONTHLY_LIMIT_CNY = 100_000;
 const MAX_MONTHLY_REQUEST_LIMIT = 1_000_000;
 const DEFAULT_WARN_THRESHOLD_RATIO = 0.8;
 const MONTH_KEY_RE = /^\d{4}-\d{2}$/;
+const ALLOWED_PATCH_KEYS = new Set(['enabled', 'monthlyLimitCny', 'monthlyRequestLimit', 'warnThresholdRatio']);
 
 /**
  * 强制诚实边界声明（PRD v0.2 §2.1 & §3.1）：
@@ -77,7 +79,10 @@ function sanitizeStoredState(raw: Record<string, unknown> | null, now: Date): { 
 
   const enabled = raw.enabled === true;
   const monthlyLimitCny =
-    typeof raw.monthlyLimitCny === 'number' && Number.isFinite(raw.monthlyLimitCny) && raw.monthlyLimitCny > 0 && raw.monthlyLimitCny <= MAX_MONTHLY_LIMIT_CNY
+    typeof raw.monthlyLimitCny === 'number' &&
+    Number.isFinite(raw.monthlyLimitCny) &&
+    raw.monthlyLimitCny >= MIN_MONTHLY_LIMIT_CNY &&
+    raw.monthlyLimitCny <= MAX_MONTHLY_LIMIT_CNY
       ? roundCny(raw.monthlyLimitCny)
       : base.monthlyLimitCny;
   const monthlyRequestLimit =
@@ -122,12 +127,21 @@ function sanitizeStoredState(raw: Record<string, unknown> | null, now: Date): { 
   };
 }
 
-/** 严格校验来自 IPC 或调用方的预算配置更新入参，拒绝 NaN / Infinity / 负数 / 越界值。 */
+/** 严格校验来自 IPC 或调用方的预算配置更新入参，拒绝 NaN / Infinity / 负数 / 越界值 / 未知键 / 空补丁。 */
 export function validateBudgetGuardPatch(raw: unknown): BudgetGuardPatch {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('预算设置参数格式无效。');
   }
   const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length === 0) {
+    throw new Error('预算设置不能为空，请至少提供一项要修改的配置。');
+  }
+  for (const key of keys) {
+    if (!ALLOWED_PATCH_KEYS.has(key)) {
+      throw new Error(`预算设置包含不支持的参数字段：${key}`);
+    }
+  }
   const patch: BudgetGuardPatch = {};
 
   if ('enabled' in obj && obj.enabled !== undefined) {
@@ -141,10 +155,10 @@ export function validateBudgetGuardPatch(raw: unknown): BudgetGuardPatch {
     if (
       typeof obj.monthlyLimitCny !== 'number' ||
       !Number.isFinite(obj.monthlyLimitCny) ||
-      obj.monthlyLimitCny <= 0 ||
+      obj.monthlyLimitCny < MIN_MONTHLY_LIMIT_CNY ||
       obj.monthlyLimitCny > MAX_MONTHLY_LIMIT_CNY
     ) {
-      throw new Error(`月度预算上限必须为大于 0 且不超过 ${MAX_MONTHLY_LIMIT_CNY} 元的有效数字。`);
+      throw new Error(`月度预算上限必须为 ${MIN_MONTHLY_LIMIT_CNY} 到 ${MAX_MONTHLY_LIMIT_CNY} 元之间的有效数字。`);
     }
     patch.monthlyLimitCny = roundCny(obj.monthlyLimitCny);
   }
@@ -177,6 +191,9 @@ export function validateBudgetGuardPatch(raw: unknown): BudgetGuardPatch {
     patch.warnThresholdRatio = obj.warnThresholdRatio;
   }
 
+  if (Object.keys(patch).length === 0) {
+    throw new Error('预算设置不能为空，请至少提供一项要修改的配置。');
+  }
   return patch;
 }
 
@@ -244,9 +261,20 @@ function toStatus(state: BudgetGuardState): BudgetGuardStatus {
  */
 export class BudgetGuard implements BudgetGuardHook {
   private readonly app: AppStore;
+  private gate: Promise<void> = Promise.resolve();
+  private inFlightRequests = 0;
 
   constructor(dataDir: string, storeOpts: AppStoreOptions = {}) {
     this.app = new AppStore(dataDir, storeOpts);
+  }
+
+  private withGate<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.gate.then(fn, fn);
+    this.gate = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   async getStatus(now: Date = new Date()): Promise<BudgetGuardStatus> {
@@ -257,55 +285,71 @@ export class BudgetGuard implements BudgetGuardHook {
 
   async updateConfig(rawPatch: unknown, now: Date = new Date()): Promise<BudgetGuardStatus> {
     const patch = validateBudgetGuardPatch(rawPatch);
-    const saved = await this.app.update(
-      BUDGET_RECORD_ID,
-      defaultState(now) as unknown as Record<string, unknown>,
-      (cur) => {
-        const { state } = sanitizeStoredState(cur, now);
-        const next: BudgetGuardState = {
-          ...state,
-          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-          ...(patch.monthlyLimitCny !== undefined ? { monthlyLimitCny: patch.monthlyLimitCny } : {}),
-          ...(patch.monthlyRequestLimit !== undefined ? { monthlyRequestLimit: patch.monthlyRequestLimit } : {}),
-          ...(patch.warnThresholdRatio !== undefined ? { warnThresholdRatio: patch.warnThresholdRatio } : {}),
-          updatedAt: now.toISOString(),
-        };
-        return next as unknown as Record<string, unknown>;
-      },
-      'budget-guard-update',
-    );
-    return toStatus(sanitizeStoredState(saved, now).state);
-  }
-
-  async checkBeforeRequest(now: Date = new Date()): Promise<BudgetCheckResult> {
-    const raw = await this.app.read(BUDGET_RECORD_ID);
-    const { state, rolledOver } = sanitizeStoredState(raw, now);
-    if (rolledOver) {
-      await this.app.update(
+    return this.withGate(async () => {
+      const saved = await this.app.update(
         BUDGET_RECORD_ID,
         defaultState(now) as unknown as Record<string, unknown>,
         (cur) => {
-          const sanitized = sanitizeStoredState(cur, now).state;
-          return { ...sanitized, updatedAt: now.toISOString() } as unknown as Record<string, unknown>;
+          const { state } = sanitizeStoredState(cur, now);
+          const next: BudgetGuardState = {
+            ...state,
+            ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+            ...(patch.monthlyLimitCny !== undefined ? { monthlyLimitCny: patch.monthlyLimitCny } : {}),
+            ...(patch.monthlyRequestLimit !== undefined ? { monthlyRequestLimit: patch.monthlyRequestLimit } : {}),
+            ...(patch.warnThresholdRatio !== undefined ? { warnThresholdRatio: patch.warnThresholdRatio } : {}),
+            updatedAt: now.toISOString(),
+          };
+          return next as unknown as Record<string, unknown>;
         },
-        'budget-guard-month-rollover',
+        'budget-guard-update',
       );
-    }
-    if (!state.enabled) {
-      return { allowed: true };
-    }
-    const ev = evaluateState(state);
-    if (ev.limitReached) {
-      return {
-        allowed: false,
-        reason: ev.limitReason ?? '已触发本地月度预算熔断，已停止继续发出云端 AI 请求。',
-        disclosure: BUDGET_HONESTY_DISCLOSURE,
+      return toStatus(sanitizeStoredState(saved, now).state);
+    });
+  }
+
+  async checkBeforeRequest(now: Date = new Date()): Promise<BudgetCheckResult> {
+    return this.withGate(async () => {
+      const raw = await this.app.read(BUDGET_RECORD_ID);
+      let { state, rolledOver } = sanitizeStoredState(raw, now);
+      if (rolledOver) {
+        const saved = await this.app.update(
+          BUDGET_RECORD_ID,
+          defaultState(now) as unknown as Record<string, unknown>,
+          (cur) => {
+            const sanitized = sanitizeStoredState(cur, now).state;
+            return { ...sanitized, updatedAt: now.toISOString() } as unknown as Record<string, unknown>;
+          },
+          'budget-guard-month-rollover',
+        );
+        state = sanitizeStoredState(saved, now).state;
+      }
+      if (!state.enabled) {
+        return { allowed: true };
+      }
+      const effectiveState: BudgetGuardState = {
+        ...state,
+        requestCount: state.requestCount + this.inFlightRequests,
       };
-    }
-    if (ev.warningActive && ev.warningMessage) {
-      return { allowed: true, warning: ev.warningMessage };
-    }
-    return { allowed: true };
+      const ev = evaluateState(effectiveState);
+      if (ev.limitReached) {
+        return {
+          allowed: false,
+          reason: ev.limitReason ?? '已触发本地月度预算熔断，已停止继续发出云端 AI 请求。',
+          disclosure: BUDGET_HONESTY_DISCLOSURE,
+        };
+      }
+      this.inFlightRequests += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+      };
+      if (ev.warningActive && ev.warningMessage) {
+        return { allowed: true, warning: ev.warningMessage, release };
+      }
+      return { allowed: true, release };
+    });
   }
 
   async recordUsage(usage: BudgetUsageRecord, now: Date = new Date()): Promise<BudgetGuardStatus> {
@@ -317,21 +361,23 @@ export class BudgetGuard implements BudgetGuardHook {
     if (typeof addRequests !== 'number' || !Number.isInteger(addRequests) || addRequests < 0) {
       throw new Error('请求计数增量必须为非负整数。');
     }
-    const saved = await this.app.update(
-      BUDGET_RECORD_ID,
-      defaultState(now) as unknown as Record<string, unknown>,
-      (cur) => {
-        const { state } = sanitizeStoredState(cur, now);
-        const next: BudgetGuardState = {
-          ...state,
-          spentEstimateCny: roundCny(state.spentEstimateCny + addCost),
-          requestCount: state.requestCount + addRequests,
-          updatedAt: now.toISOString(),
-        };
-        return next as unknown as Record<string, unknown>;
-      },
-      'budget-guard-record-usage',
-    );
-    return toStatus(sanitizeStoredState(saved, now).state);
+    return this.withGate(async () => {
+      const saved = await this.app.update(
+        BUDGET_RECORD_ID,
+        defaultState(now) as unknown as Record<string, unknown>,
+        (cur) => {
+          const { state } = sanitizeStoredState(cur, now);
+          const next: BudgetGuardState = {
+            ...state,
+            spentEstimateCny: roundCny(state.spentEstimateCny + addCost),
+            requestCount: state.requestCount + addRequests,
+            updatedAt: now.toISOString(),
+          };
+          return next as unknown as Record<string, unknown>;
+        },
+        'budget-guard-record-usage',
+      );
+      return toStatus(sanitizeStoredState(saved, now).state);
+    });
   }
 }

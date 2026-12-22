@@ -1,6 +1,7 @@
 import { classifyServiceError } from './errors.js';
 import { buildThinkPromptParts, parseStructured } from './prompt.js';
 import type { ThinkRequest, ThinkResult, ThinkUsage, Thinker, ThinkerDetect } from './types.js';
+import type { BudgetCheckResult, BudgetGuardHook } from '../executor/api/client.js';
 
 /** 默认 Anthropic Messages 模型（2026-11-10 查证：https://platform.claude.com/docs/en/about-claude/models/overview）。 */
 export const DEFAULT_CLAUDE_API_MODEL = 'claude-opus-5-5';
@@ -21,6 +22,7 @@ export interface ClaudeApiOptions {
   endpoint?: string;
   /** 按次向主进程取回解密后的 Key；绝不在 Thinking 实例上缓存或落盘明文。 */
   getSecret: () => Promise<string | null>;
+  budgetGuard?: BudgetGuardHook;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -132,143 +134,185 @@ export class ClaudeApiThinker implements Thinker {
       };
     }
 
-    const doFetch = this.options.fetchImpl ?? globalThis.fetch;
-    if (typeof doFetch !== 'function') {
-      return {
-        status: 'failed',
-        rawText: '',
-        sent: parts.sent,
-        service: this.service,
-        error: '当前运行环境不支持 fetch，无法调用 Anthropic API。',
-      };
-    }
-
-    const timeoutMs = request.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
-    let res: Response;
-    try {
-      res = await doFetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': secret,
-          'anthropic-version': ANTHROPIC_API_VERSION,
-        },
-        // 思考者没有工具权限，请求体绝不携带 tools；anthropic-version=2026-10-21 亦不传采样参数
-        body: JSON.stringify({
-          model,
-          max_tokens: maxTokens,
-          system: parts.system,
-          messages: [{ role: 'user', content: parts.user }],
-        }),
-        signal: controller.signal,
-      });
-    } catch (e) {
-      clearTimeout(timer);
-      if (timedOut) {
+    let releaseBudget: (() => void) | undefined;
+    if (this.options.budgetGuard) {
+      let check: BudgetCheckResult;
+      try {
+        check = await this.options.budgetGuard.checkBeforeRequest();
+      } catch (e) {
         return {
-          status: 'timeout',
+          status: 'failed',
           rawText: '',
           sent: parts.sent,
           service: this.service,
-          error: '调用 Anthropic API 超时，请稍后重试。',
+          error: `本地预算保护检查失败，已安全拦截本次请求：${e instanceof Error ? e.message : String(e)}`,
         };
       }
-      const msg = redactSecret(e instanceof Error ? e.message : String(e), secret);
-      return {
-        status: 'failed',
-        rawText: '',
-        sent: parts.sent,
-        service: this.service,
-        error: `网络错误：无法连接到 Anthropic 服务（${msg}）。`,
-      };
-    } finally {
-      clearTimeout(timer);
+      if (!check.allowed) {
+        return {
+          status: 'failed',
+          rawText: '',
+          sent: parts.sent,
+          service: this.service,
+          error: `${check.reason} ${check.disclosure}`,
+        };
+      }
+      releaseBudget = check.release;
     }
 
-    const rawBody = await res.text().catch(() => '');
-    let parsedBody: AnthropicMessagesResponse | null = null;
-    if (rawBody) {
+    try {
+      const doFetch = this.options.fetchImpl ?? globalThis.fetch;
+      if (typeof doFetch !== 'function') {
+        return {
+          status: 'failed',
+          rawText: '',
+          sent: parts.sent,
+          service: this.service,
+          error: '当前运行环境不支持 fetch，无法调用 Anthropic API。',
+        };
+      }
+
+      const timeoutMs = request.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+
+      let res: Response;
       try {
-        parsedBody = JSON.parse(rawBody) as AnthropicMessagesResponse;
-      } catch {
-        parsedBody = null;
+        res = await doFetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': secret,
+            'anthropic-version': ANTHROPIC_API_VERSION,
+          },
+          // 思考者没有工具权限，请求体绝不携带 tools；anthropic-version=2026-10-21 亦不传采样参数
+          body: JSON.stringify({
+            model,
+            max_tokens: maxTokens,
+            system: parts.system,
+            messages: [{ role: 'user', content: parts.user }],
+          }),
+          signal: controller.signal,
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        if (timedOut) {
+          return {
+            status: 'timeout',
+            rawText: '',
+            sent: parts.sent,
+            service: this.service,
+            error: '调用 Anthropic API 超时，请稍后重试。',
+          };
+        }
+        const msg = redactSecret(e instanceof Error ? e.message : String(e), secret);
+        return {
+          status: 'failed',
+          rawText: '',
+          sent: parts.sent,
+          service: this.service,
+          error: `网络错误：无法连接到 Anthropic 服务（${msg}）。`,
+        };
+      } finally {
+        clearTimeout(timer);
       }
-    }
 
-    if (!res.ok || parsedBody?.type === 'error') {
-      const errType = typeof parsedBody?.error?.type === 'string' ? parsedBody.error.type : '';
-      const errMessage = typeof parsedBody?.error?.message === 'string' ? parsedBody.error.message : rawBody.slice(0, 300);
-      const rawDiag = redactSecret(`HTTP ${res.status} ${errType} ${errMessage}`.trim(), secret);
-      const status = classifyServiceError(`${res.status} ${errType} ${errMessage}`) ?? 'failed';
-      return {
-        status,
-        rawText: rawDiag,
-        usage: extractUsage(parsedBody?.usage),
-        sent: parts.sent,
-        service: this.service,
-        error: rawDiag,
-      };
-    }
-
-    if (!parsedBody || !Array.isArray(parsedBody.content)) {
-      return {
-        status: 'incomplete',
-        rawText: redactSecret(rawBody, secret),
-        sent: parts.sent,
-        service: this.service,
-        error: 'Anthropic API 返回了无法识别的响应格式。',
-      };
-    }
-
-    const textParts: string[] = [];
-    const refusedToolRequests: string[] = [];
-    for (const block of parsedBody.content) {
-      if (!block || typeof block !== 'object') continue;
-      if (block.type === 'text' && typeof block.text === 'string') {
-        textParts.push(block.text);
-      } else if (block.type === 'tool_use' && typeof block.name === 'string') {
-        refusedToolRequests.push(block.name);
+      const rawBody = await res.text().catch(() => '');
+      let parsedBody: AnthropicMessagesResponse | null = null;
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody) as AnthropicMessagesResponse;
+        } catch {
+          parsedBody = null;
+        }
       }
-    }
 
-    const rawText = redactSecret(textParts.join('\n').trim(), secret);
-    const usage = extractUsage(parsedBody.usage);
-    const respModel = typeof parsedBody.model === 'string' ? parsedBody.model : model;
-    const isolationEvidence = 'messages-api:tools=0';
+      if (!res.ok || parsedBody?.type === 'error') {
+        if (this.options.budgetGuard) {
+          await this.options.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: 0 }).catch(() => undefined);
+        }
+        const errType = typeof parsedBody?.error?.type === 'string' ? parsedBody.error.type : '';
+        const errMessage = typeof parsedBody?.error?.message === 'string' ? parsedBody.error.message : rawBody.slice(0, 300);
+        const rawDiag = redactSecret(`HTTP ${res.status} ${errType} ${errMessage}`.trim(), secret);
+        const status = classifyServiceError(`${res.status} ${errType} ${errMessage}`) ?? 'failed';
+        return {
+          status,
+          rawText: rawDiag,
+          usage: extractUsage(parsedBody?.usage),
+          sent: parts.sent,
+          service: this.service,
+          error: rawDiag,
+        };
+      }
 
-    const structured = parseStructured(rawText, request.output);
-    if (!structured.ok) {
-      const truncateHint = parsedBody.stop_reason === 'max_tokens' ? '模型达到输出长度上限，' : '';
+      const usage = extractUsage(parsedBody?.usage);
+      if (this.options.budgetGuard) {
+        const totalTokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
+        const estCost =
+          totalTokens > 0
+            ? Math.max(0.001, Math.round((totalTokens / 1000) * 0.005 * 10_000) / 10_000)
+            : 0.01;
+        await this.options.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: estCost }).catch(() => undefined);
+      }
+
+      if (!parsedBody || !Array.isArray(parsedBody.content)) {
+        return {
+          status: 'incomplete',
+          rawText: redactSecret(rawBody, secret),
+          sent: parts.sent,
+          service: this.service,
+          error: 'Anthropic API 返回了无法识别的响应格式。',
+        };
+      }
+
+      const textParts: string[] = [];
+      const refusedToolRequests: string[] = [];
+      for (const block of parsedBody.content) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'text' && typeof block.text === 'string') {
+          textParts.push(block.text);
+        } else if (block.type === 'tool_use' && typeof block.name === 'string') {
+          refusedToolRequests.push(block.name);
+        }
+      }
+
+      const rawText = redactSecret(textParts.join('\n').trim(), secret);
+      const respModel = typeof parsedBody.model === 'string' ? parsedBody.model : model;
+      const isolationEvidence = 'messages-api:tools=0';
+
+      const structured = parseStructured(rawText, request.output);
+      if (!structured.ok) {
+        const truncateHint = parsedBody.stop_reason === 'max_tokens' ? '模型达到输出长度上限，' : '';
+        return {
+          status: 'incomplete',
+          rawText,
+          ...(usage ? { usage } : {}),
+          model: respModel,
+          sent: parts.sent,
+          service: this.service,
+          error: `${truncateHint}${structured.error}`,
+          isolationEvidence,
+          ...(refusedToolRequests.length > 0 ? { refusedToolRequests } : {}),
+        };
+      }
+
       return {
-        status: 'incomplete',
+        status: 'complete',
+        content: structured.content,
         rawText,
         ...(usage ? { usage } : {}),
         model: respModel,
         sent: parts.sent,
         service: this.service,
-        error: `${truncateHint}${structured.error}`,
         isolationEvidence,
         ...(refusedToolRequests.length > 0 ? { refusedToolRequests } : {}),
       };
+    } finally {
+      releaseBudget?.();
     }
-
-    return {
-      status: 'complete',
-      content: structured.content,
-      rawText,
-      ...(usage ? { usage } : {}),
-      model: respModel,
-      sent: parts.sent,
-      service: this.service,
-      isolationEvidence,
-      ...(refusedToolRequests.length > 0 ? { refusedToolRequests } : {}),
-    };
   }
 }

@@ -4,7 +4,7 @@ import type { ApiProtocol } from './catalog.js';
 export type ApiErrorCategory = 'invalid_key' | 'network_error' | 'service_unavailable' | 'tools_unsupported' | 'budget_exceeded';
 
 export type BudgetCheckResult =
-  | { allowed: true; warning?: string }
+  | { allowed: true; warning?: string; release?: () => void }
   | { allowed: false; reason: string; disclosure: string };
 
 export interface BudgetGuardHook {
@@ -397,6 +397,7 @@ function estimateUsageCostCny(parsed: Record<string, unknown>, fallback: number)
 
 /** 对三大协议发起单轮模型调用（纯 Node fetch，不缓存任何密钥）。 */
 export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTurnResponse> {
+  let releaseBudget: (() => void) | undefined;
   if (req.budgetGuard) {
     let check: BudgetCheckResult;
     try {
@@ -415,67 +416,73 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
         message: `${check.reason} ${check.disclosure}`,
       };
     }
+    releaseBudget = check.release;
   }
-  const doFetch = req.fetchImpl ?? globalThis.fetch;
-  if (typeof doFetch !== 'function') {
-    return { ok: false, category: 'service_unavailable', message: '当前运行环境不支持 fetch 请求。' };
-  }
-  const url = buildUrl(req.protocol, req.endpoint, req.model, 'chat');
-  const bodyObj =
-    req.protocol === 'anthropic'
-      ? encodeAnthropicBody(req)
-      : req.protocol === 'gemini'
-        ? encodeGeminiBody(req)
-        : encodeOpenAiBody(req);
-
-  const ac = new AbortController();
-  const timeoutMs = req.timeoutMs ?? 120_000;
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  const onParentAbort = () => ac.abort();
-  req.signal?.addEventListener('abort', onParentAbort, { once: true });
-
-  let res: Response;
   try {
-    res = await doFetch(url, {
-      method: 'POST',
-      headers: requestHeaders(req.protocol, req.secret),
-      body: JSON.stringify(bodyObj),
-      signal: ac.signal,
-    });
-  } catch {
-    if (req.signal?.aborted) {
-      return { ok: false, category: 'network_error', message: '请求已手动取消。' };
+    const doFetch = req.fetchImpl ?? globalThis.fetch;
+    if (typeof doFetch !== 'function') {
+      return { ok: false, category: 'service_unavailable', message: '当前运行环境不支持 fetch 请求。' };
     }
-    return { ok: false, category: 'network_error', message: '网络不通：无法连接到所选 AI 接口地址，请检查网络或代理设置。' };
+    const url = buildUrl(req.protocol, req.endpoint, req.model, 'chat');
+    const bodyObj =
+      req.protocol === 'anthropic'
+        ? encodeAnthropicBody(req)
+        : req.protocol === 'gemini'
+          ? encodeGeminiBody(req)
+          : encodeOpenAiBody(req);
+
+    const ac = new AbortController();
+    const timeoutMs = req.timeoutMs ?? 120_000;
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    const onParentAbort = () => ac.abort();
+    req.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    let res: Response;
+    try {
+      res = await doFetch(url, {
+        method: 'POST',
+        headers: requestHeaders(req.protocol, req.secret),
+        body: JSON.stringify(bodyObj),
+        signal: ac.signal,
+      });
+    } catch {
+      if (req.signal?.aborted) {
+        return { ok: false, category: 'network_error', message: '请求已手动取消。' };
+      }
+      return { ok: false, category: 'network_error', message: '网络不通：无法连接到所选 AI 接口地址，请检查网络或代理设置。' };
+    } finally {
+      clearTimeout(timer);
+      req.signal?.removeEventListener('abort', onParentAbort);
+    }
+
+    const rawText = await res.text().catch(() => '');
+    const defaultCost =
+      typeof req.estimatedCostCny === 'number' && Number.isFinite(req.estimatedCostCny) && req.estimatedCostCny >= 0
+        ? req.estimatedCostCny
+        : 0.01;
+    if (!res.ok) {
+      if (req.budgetGuard) {
+        await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: 0 }).catch(() => undefined);
+      }
+      return { ok: false, ...classifyHttpFailure(res.status, rawText, req.secret), status: res.status };
+    }
+    try {
+      const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
+      if (req.budgetGuard) {
+        const est = estimateUsageCostCny(parsed, defaultCost);
+        await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: est }).catch(() => undefined);
+      }
+      if (req.protocol === 'anthropic') return decodeAnthropicResponse(parsed, req.secret);
+      if (req.protocol === 'gemini') return decodeGeminiResponse(parsed, req.secret);
+      return decodeOpenAiResponse(parsed, req.secret);
+    } catch {
+      if (req.budgetGuard) {
+        await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: defaultCost }).catch(() => undefined);
+      }
+      return { ok: false, category: 'service_unavailable', message: '服务返回了无法解析的 JSON 响应。' };
+    }
   } finally {
-    clearTimeout(timer);
-    req.signal?.removeEventListener('abort', onParentAbort);
-  }
-
-  const rawText = await res.text().catch(() => '');
-  const defaultCost = typeof req.estimatedCostCny === 'number' && Number.isFinite(req.estimatedCostCny) && req.estimatedCostCny >= 0
-    ? req.estimatedCostCny
-    : 0.01;
-  if (!res.ok) {
-    if (req.budgetGuard) {
-      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: 0 }).catch(() => undefined);
-    }
-    return { ok: false, ...classifyHttpFailure(res.status, rawText, req.secret), status: res.status };
-  }
-  try {
-    const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
-    if (req.budgetGuard) {
-      const est = estimateUsageCostCny(parsed, defaultCost);
-      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: est }).catch(() => undefined);
-    }
-    if (req.protocol === 'anthropic') return decodeAnthropicResponse(parsed, req.secret);
-    if (req.protocol === 'gemini') return decodeGeminiResponse(parsed, req.secret);
-    return decodeOpenAiResponse(parsed, req.secret);
-  } catch {
-    if (req.budgetGuard) {
-      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: defaultCost }).catch(() => undefined);
-    }
-    return { ok: false, category: 'service_unavailable', message: '服务返回了无法解析的 JSON 响应。' };
+    releaseBudget?.();
   }
 }
 
@@ -491,6 +498,7 @@ const PING_TOOL: AgentToolSpec = {
 /**
  * 两步最小连接测试（先验证鉴权/模型可用，再验证 Tool Calling 支持）：
  * 仅两步都通过才可作为可执行任务的后台执行者。
+ * 说明（CONTROL 豁免）：本函数为设置页用户手动触发的连通性诊断探针，不纳入自动执行预算熔断，避免超限后无法验证新密钥。
  */
 export async function testProviderConnection(opts: {
   protocol: ApiProtocol;

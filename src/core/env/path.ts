@@ -61,8 +61,11 @@ export async function uniqueAbsoluteDirs(dirs: readonly string[]): Promise<strin
   return out;
 }
 
-/** 目录里是否有名为 name 的可执行文件（跟随符号链接；断链、目录、不可执行都算没有）。 */
+/** 目录里是否有名为 name 的可执行文件（跟随符号链接；断链、目录、不可执行或非法文件名都算没有）。 */
 export async function findExecutable(dir: string, name: string): Promise<{ path: string; realPath: string } | null> {
+  if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || path.basename(name) !== name) {
+    return null;
+  }
   const p = path.join(dir, name);
   try {
     const st = await fs.stat(p);

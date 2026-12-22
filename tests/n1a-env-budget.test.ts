@@ -3,8 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveHostTools, resolveTool } from '../src/core/env/path.js';
-import type { HealthItem, Layers } from '../src/core/env/health.js';
+import { findExecutable, resolveHostTools, resolveTool } from '../src/core/env/path.js';
+import { runHealthCheck, type HealthItem, type Layers } from '../src/core/env/health.js';
 import {
   buildNoviceEnvSummary,
   checkExternalCliPlatformSupport,
@@ -16,6 +16,7 @@ import {
   validateBudgetGuardPatch,
 } from '../src/core/app/budget-guard.js';
 import { callProviderModel } from '../src/core/executor/api/client.js';
+import { ClaudeApiThinker } from '../src/core/thinking/claude-api.js';
 import { RecordStore } from '../src/core/persistence/index.js';
 
 const tmpDirs: string[] = [];
@@ -110,6 +111,24 @@ describe('AISS-N1A 模块 A：便携二进制解析与三类运行环境体检',
 
     // 4. process.env.PATH 零污染
     expect(process.env.PATH).toBe(originalPath);
+  });
+
+  it('findExecutable（P2-1）：拒绝空名、相对穿越（../node）与含路径分隔符（a/b）的非法工具名', async () => {
+    const parentDir = makeTempDir('aiss-n1a-traversal-');
+    const childDir = path.join(parentDir, 'bin');
+    fs.mkdirSync(childDir);
+    makeExecutable(parentDir, 'node');
+    makeExecutable(childDir, 'valid');
+    fs.mkdirSync(path.join(childDir, 'a'));
+    makeExecutable(path.join(childDir, 'a'), 'b');
+
+    expect(await findExecutable(childDir, 'valid')).not.toBeNull();
+    expect(await findExecutable(childDir, '../node')).toBeNull();
+    expect(await findExecutable(childDir, 'a/b')).toBeNull();
+    expect(await findExecutable(childDir, 'a\\b')).toBeNull();
+    expect(await findExecutable(childDir, '..')).toBeNull();
+    expect(await findExecutable(childDir, '.')).toBeNull();
+    expect(await findExecutable(childDir, '')).toBeNull();
   });
 
   it('verifySha256File：正确匹配（含大小写规范化）、篡改字节 fail-closed、非法 hex 长度拒绝', async () => {
@@ -267,6 +286,100 @@ describe('AISS-N1A 模块 A：便携二进制解析与三类运行环境体检',
     expect(unknownState.tiers.typeA.system.diskStatus).toBe('unknown');
     expect(unknownState.tiers.typeC.state).toBe('unknown');
   });
+
+  it('P0-1 联调回归：真实 runHealthCheck({ projectDir: null }) 传入 buildNoviceEnvSummary 时，无项目不阻断就绪、开项目遇 node.compatible=unknown 则阻断', async () => {
+    const tools = await resolveHostTools(['git', 'node', 'npm']);
+    const healthReport = await runHealthCheck({
+      tools,
+      processPath: process.env.PATH ?? '',
+      projectDir: null,
+      executor: 'codex',
+      codex: null,
+      verifiedCodexVersion: '0.0.0',
+    });
+    const nodeItem = healthReport.items.find((i) => i.id === 'node');
+    expect(nodeItem?.layers.installed.state).toBe('pass');
+    expect(nodeItem?.layers.starts.state).toBe('pass');
+    expect(nodeItem?.layers.compatible.state).toBe('unknown');
+    expect(nodeItem?.overall).toBe('unknown');
+
+    const okDisk = async () => 10 * 1024 * 1024 * 1024;
+    const okPort = async (range: readonly [number, number]) => ({
+      range,
+      availablePort: 4321,
+      status: 'pass' as const,
+      note: '端口 4321 可用',
+    });
+    const deepseekReady = [{ presetId: 'deepseek', configured: true, available: true, executorReady: true }];
+
+    // 无已打开项目（新手首次引导常态）→ readyForNovice 必须为 true
+    const withoutProject = await buildNoviceEnvSummary({
+      healthItems: healthReport.items,
+      providerProfiles: deepseekReady,
+      projectOpen: false,
+      platform: 'darwin',
+      arch: 'arm64',
+      osRelease: '24.3.0',
+      diskProbe: okDisk,
+      portProbe: okPort,
+    });
+    expect(withoutProject.tiers.typeA.state).toBe('pass');
+    expect(withoutProject.readyForNovice).toBe(true);
+
+    // 已打开项目且 node.compatible 仍为 unknown → 严格阻断 readyForNovice
+    const withProjectUnknown = await buildNoviceEnvSummary({
+      healthItems: healthReport.items,
+      providerProfiles: deepseekReady,
+      projectOpen: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      osRelease: '24.3.0',
+      diskProbe: okDisk,
+      portProbe: okPort,
+    });
+    expect(withProjectUnknown.tiers.typeA.state).toBe('unknown');
+    expect(withProjectUnknown.readyForNovice).toBe(false);
+  });
+
+  it('P1-4 一致性回归：diskStatus 或 previewPorts 失败时 readyForNovice 必须为 false 且 guidance 包含对应提示', async () => {
+    const passItems = [
+      makeHealthItem('git', 'pass', 'bundled'),
+      makeHealthItem('node', 'pass', 'bundled'),
+      makeHealthItem('npm', 'pass', 'bundled'),
+    ];
+    const deepseekReady = [{ presetId: 'deepseek', configured: true, available: true, executorReady: true }];
+
+    const lowDisk = await buildNoviceEnvSummary({
+      healthItems: passItems,
+      providerProfiles: deepseekReady,
+      platform: 'darwin',
+      arch: 'arm64',
+      osRelease: '24.3.0',
+      diskProbe: async () => 100 * 1024 * 1024, // 100 MB < 500 MB
+      portProbe: async (range) => ({ range, availablePort: 4321, status: 'pass', note: '端口 4321 可用' }),
+    });
+    expect(lowDisk.tiers.typeA.state).toBe('fail');
+    expect(lowDisk.readyForNovice).toBe(false);
+    expect(lowDisk.guidance.some((g) => g.includes('500 MB'))).toBe(true);
+
+    const portsBusy = await buildNoviceEnvSummary({
+      healthItems: passItems,
+      providerProfiles: deepseekReady,
+      platform: 'darwin',
+      arch: 'arm64',
+      osRelease: '24.3.0',
+      diskProbe: async () => 10 * 1024 * 1024 * 1024,
+      portProbe: async (range) => ({
+        range,
+        availablePort: null,
+        status: 'fail',
+        note: '本机常用预览端口 4321–4330 全部被占用，请关闭占用程序后重试。',
+      }),
+    });
+    expect(portsBusy.tiers.typeA.state).toBe('fail');
+    expect(portsBusy.readyForNovice).toBe(false);
+    expect(portsBusy.guidance.some((g) => g.includes('4321–4330'))).toBe(true);
+  });
 });
 
 describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', () => {
@@ -291,7 +404,11 @@ describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', 
     // 消耗 ¥3（未达告警线）→ 放行无 warning
     await guard.recordUsage({ estimatedCostCny: 3, requests: 1 }, jan);
     const okNoWarn = await guard.checkBeforeRequest(jan);
-    expect(okNoWarn).toEqual({ allowed: true });
+    expect(okNoWarn.allowed).toBe(true);
+    if (okNoWarn.allowed) {
+      expect(okNoWarn.warning).toBeUndefined();
+      okNoWarn.release?.();
+    }
 
     // 再消耗 ¥5.5（合计 ¥8.5 >= ¥8）→ 放行但返回 warning
     await guard.recordUsage({ estimatedCostCny: 5.5, requests: 1 }, jan);
@@ -299,6 +416,7 @@ describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', 
     expect(okWarn.allowed).toBe(true);
     if (okWarn.allowed) {
       expect(okWarn.warning).toContain('85%');
+      okWarn.release?.();
     }
 
     // 再消耗 ¥1.5（合计 ¥10 >= ¥10）→ 阻断并附带诚实边界声明
@@ -312,7 +430,11 @@ describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', 
 
     // 跨月（2026-02）自动归零当月统计并恢复放行
     const nextMonthCheck = await guard.checkBeforeRequest(feb);
-    expect(nextMonthCheck).toEqual({ allowed: true });
+    expect(nextMonthCheck.allowed).toBe(true);
+    if (nextMonthCheck.allowed) {
+      expect(nextMonthCheck.warning).toBeUndefined();
+      nextMonthCheck.release?.();
+    }
     const febStatus = await guard.getStatus(feb);
     expect(febStatus.monthKey).toBe('2026-02');
     expect(febStatus.spentEstimateCny).toBe(0);
@@ -337,8 +459,12 @@ describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', 
       null,
       'invalid',
       [],
+      {},
+      { unknownField: 1 },
+      { enabled: true, extraKey: 'bad' },
       { enabled: 'yes' },
       { monthlyLimitCny: 0 },
+      { monthlyLimitCny: 0.00001 },
       { monthlyLimitCny: -5 },
       { monthlyLimitCny: Number.NaN },
       { monthlyLimitCny: Number.POSITIVE_INFINITY },
@@ -406,5 +532,71 @@ describe('AISS-N1A 模块 B：本地月度预算熔断阀与 API 前置拦截', 
     }
     // 关键断言：被拦截后 fetch 绝未被再次调用
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('P1-3 并发回归：monthlyRequestLimit=1 下并发两次 callProviderModel 仅允许 1 次发网、另 1 次零请求熔断；ClaudeApiThinker 同样受预算熔断保护', async () => {
+    const dataDir = makeTempDir('aiss-n1a-race-');
+    const guard = new BudgetGuard(dataDir);
+    await guard.updateConfig({ enabled: true, monthlyLimitCny: 10, monthlyRequestLimit: 1 });
+
+    const fetchSpy = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 50, completion_tokens: 50 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const [r1, r2] = await Promise.all([
+      callProviderModel({
+        protocol: 'openai_compat',
+        endpoint: 'https://api.deepseek.com',
+        model: 'deepseek-chat',
+        secret: 'sk-test-race',
+        messages: [{ role: 'user', content: 'req 1' }],
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        budgetGuard: guard,
+      }),
+      callProviderModel({
+        protocol: 'openai_compat',
+        endpoint: 'https://api.deepseek.com',
+        model: 'deepseek-chat',
+        secret: 'sk-test-race',
+        messages: [{ role: 'user', content: 'req 2' }],
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        budgetGuard: guard,
+      }),
+    ]);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const results = [r1, r2];
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    const blocked = results.find((r) => !r.ok);
+    expect(blocked).toBeDefined();
+    if (blocked && !blocked.ok) {
+      expect(blocked.category).toBe('budget_exceeded');
+      expect(blocked.message).toContain(BUDGET_HONESTY_DISCLOSURE);
+    }
+
+    // ClaudeApiThinker 在已达预算上限时也必须零网络请求拦截
+    const thinkerFetch = vi.fn();
+    const thinker = new ClaudeApiThinker({
+      getSecret: async () => 'sk-ant-test-key',
+      budgetGuard: guard,
+      fetchImpl: thinkerFetch as unknown as typeof fetch,
+    });
+    const thinkRes = await thinker.think({
+      role: 'planner',
+      system: 'sys',
+      context: { required: [] },
+      task: 'hello',
+      output: { type: 'object', properties: {}, required: [] },
+    });
+    expect(thinkRes.status).toBe('failed');
+    expect(thinkRes.error).toContain(BUDGET_HONESTY_DISCLOSURE);
+    expect(thinkerFetch).toHaveBeenCalledTimes(0);
   });
 });

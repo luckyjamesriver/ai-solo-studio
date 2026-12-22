@@ -113,6 +113,8 @@ export interface NoviceEnvSummaryInput {
   healthItems: readonly HealthItem[];
   /** 来自 ProviderProfileStore.listProfiles() 的已配置 API 通道；若读取失败可传 null 标 unknown */
   providerProfiles: readonly ProviderProfileBrief[] | null;
+  /** 可选：当前是否已打开项目（默认 false；无已打开项目时不因项目级 node.compatible=unknown 阻断新手就绪态） */
+  projectOpen?: boolean;
   /** 可选：数据目录路径，用于探测磁盘可用空间 */
   dataDir?: string;
   /** 可选：已安装并启用的外部 CLI 数量 */
@@ -362,6 +364,7 @@ export async function buildNoviceEnvSummary(input: NoviceEnvSummaryInput): Promi
     node: 'Node.js',
     npm: 'npm',
   };
+  const projectOpen = input.projectOpen === true;
   const itemById = new Map(input.healthItems.map((item) => [item.id, item]));
   const typeATools: TypeAToolSummary[] = requiredIds.map((id) => {
     const item = itemById.get(id);
@@ -374,10 +377,21 @@ export async function buildNoviceEnvSummary(input: NoviceEnvSummaryInput): Promi
         advice: `尚未完成 ${labels[id]} 检测，请重新运行环境体检。`,
       };
     }
+    let state: CheckState = item.overall;
+    if (id === 'node' && !projectOpen) {
+      const installed = item.layers.installed.state;
+      const starts = item.layers.starts.state;
+      state =
+        installed === 'fail' || starts === 'fail'
+          ? 'fail'
+          : installed === 'pass' && starts === 'pass'
+            ? 'pass'
+            : 'unknown';
+    }
     return {
       id,
       label: item.label,
-      state: item.overall,
+      state,
       source: sourceFromVia(item.foundVia),
       ...(item.version ? { version: item.version } : {}),
       ...(item.advice ? { advice: item.advice } : {}),
@@ -477,13 +491,16 @@ export async function buildNoviceEnvSummary(input: NoviceEnvSummaryInput): Promi
     };
   }
 
-  const coreToolsPass = typeATools.every((t) => t.state === 'pass');
   const hasReadyAiChannel = typeC.readyChannelCount > 0;
-  const readyForNovice = coreToolsPass && hasReadyAiChannel;
+  const readyForNovice = typeA.state === 'pass' && hasReadyAiChannel;
 
   const guidance: string[] = [];
-  if (!coreToolsPass) {
-    guidance.push(...typeATools.filter((t) => t.state !== 'pass').map((t) => t.advice ?? `请先修复 ${t.label} 运行环境。`));
+  if (typeA.state !== 'pass') {
+    if (typeA.advice.length > 0) {
+      guidance.push(...typeA.advice);
+    } else {
+      guidance.push(...typeATools.filter((t) => t.state !== 'pass').map((t) => t.advice ?? `请先修复 ${t.label} 运行环境。`));
+    }
   }
   if (!hasReadyAiChannel) {
     guidance.push(typeC.note);

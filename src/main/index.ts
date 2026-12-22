@@ -115,12 +115,13 @@ function getBudgetGuard(): BudgetGuard {
   return budgetGuardSingleton;
 }
 function resolveBundledBinDir(): string | undefined {
-  const fromEnv = process.env.STUDIO_BUNDLED_BIN_DIR?.trim();
-  if (fromEnv) return fromEnv;
-  if (app.isPackaged && typeof process.resourcesPath === 'string' && process.resourcesPath) {
-    return path.join(process.resourcesPath, 'bin');
+  if (app.isPackaged) {
+    return typeof process.resourcesPath === 'string' && process.resourcesPath
+      ? path.join(process.resourcesPath, 'bin')
+      : undefined;
   }
-  return undefined;
+  const fromEnv = process.env.STUDIO_BUNDLED_BIN_DIR?.trim();
+  return fromEnv || undefined;
 }
 const TOOLS = ['git', 'node', 'npm', 'codex'] as const;
 
@@ -434,6 +435,7 @@ async function createController(dir: string): Promise<TaskController> {
         ? new ClaudeApiThinker({
             ...(model ? { model } : {}),
             getSecret: () => claudeKeyStore().getSecret(),
+            budgetGuard: getBudgetGuard(),
           })
         : new CodexThinker({ command: codexPath }),
     pickDirectory: async () => {
@@ -726,6 +728,7 @@ async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
   return buildNoviceEnvSummary({
     healthItems: report.items,
     providerProfiles: profiles,
+    projectOpen: activeDir !== null,
     dataDir: dataDir(),
     installedExternalClis,
   });
