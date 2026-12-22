@@ -5,7 +5,7 @@
   "description": "AI 软件开发与验收工作台：你决定做什么，AI 负责实现，工作台负责证明结果、控制风险、随时可撤销。",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=22.22.2 <23"
+    "node": ">=26.0.0 <27"
   },
   "type": "module",
   "main": "dist-electron/main/index.js",
@@ -25,7 +25,7 @@
     "think": "npm run build:core && node scripts/think.mjs"
   },
   "devDependencies": {
-    "@types/node": "22.20.5",
+    "@types/node": "24.19.4",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "4.7.0",
