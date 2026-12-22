@@ -3,8 +3,8 @@
 **更新时间：** 2026-12-22
 **权威基线分支：** `rebuild` (`origin/rebuild`)
 **产品代码交付基线 (Product Code Merge SHA)：** `24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`，PR #12 Merged）
-**当前任务基线（Reference HEAD，本文件更新时点）：** `6f96677da43715f04358c8063a1b94ee24fa3260`（PR #13 Merged，G2B 文档同步；G3 Node 26 LTS 迁移与治理终审收口提交会再推进动态主干 HEAD，产品代码交付基线仍以 `24d67ec` 为准）
-**工程状态声明：** `AISS_GOV_G0_TO_G3_GOVERNANCE_COMPLETE`
+**当前任务基线（Reference HEAD，本文件更新时点）：** `e49f7e57d8bd9e5c88aeeea9bc07ed40e1d74e2b`（PR #14 Merged，G3 Node 26 LTS 升级与治理终审收口；N0 架构裁决落盘与文档入干提交会再推进动态主干 HEAD，产品代码交付基线仍以 `24d67ec` 为准）
+**工程状态声明：** `AISS_GOV_G0_TO_G3_GOVERNANCE_COMPLETE` ｜ `N0_LOCKED_READY_FOR_N1`（`APPROVED_BY_OWNER_2026_12_22`）
 **运行时与类型基线：** 开发与 CI 运行时锁定 **Node 26 LTS**（`.nvmrc` = `26`，`engines.node` = `">=26.0.0 <27"`）；`@types/node` 锁定 **`24.19.4`**（精确对齐 Electron `45.0.0` 内置 Node `v24.22.0`，防止编译期误用 Electron 运行时不具备的 Node 26 专属 API）。
 **基线解耦与治理原则：** 严格区分三类 SHA，禁止自引用循环（`AGENTS.md` §3）：
 1. **产品代码合入 SHA**：`24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（PR #12 合并提交，Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`，静态唯一准绳）；
@@ -17,8 +17,8 @@
 
 | 层次划分 | 覆盖范围与分支路径 | 当前真实状态与事实边界 |
 |---|---|---|
-| **第一层：主线已合并 (Mainline Merged)** | 分支：`origin/rebuild`<br>产品代码基线: `24d67ec`（Tree `c878d30`）<br>(动态 HEAD 随文档与工程治理推进) | • **M0 / M1 / M2 / M3-BASE** 基础架构稳固。<br>• **PR #1–#6 (Merged)**：CI 最小恢复、ADR 0005 语义修复、P0-2 ChatGPT 安全伴侣视界（`9aecd45`）、7 字段交付标准、代码地图与 CRG 索引规范。<br>• **PR #7 / #8 / #9 (Merged)**：AISS-A1 可信证据链 R1–R4 与合入前门禁收尾（`1c65aed`）及 A1 基线文档闭环（`ce04628`、`9e460ae`）。<br>• **G0（唯一主仓收敛）**：收敛至单一独立本地 APFS 主仓 `/Volumes/AISS-Dev/ai-solo-studio`，升级 `AGENTS.md` 治理权威，旧目录归档至只读目录 `/Volumes/AISS-Dev/archive/`。<br>• **PR #10 (Merged，G1A)**：治理基线、Smoke 门禁与核心稳定性收口（MERGE_SHA `1a1fd35`）。<br>• **PR #11 (Merged，G1B)**：执行体物理路径守卫、ACP 生命周期与原子工作树写入硬化（MERGE_SHA `5144c66`）。<br>• **PR #12 (Merged，G2A)**：CI 硬化、双平台测试竞态清零、Seatbelt 永久红线与 G1 登记项闭环（MERGE_SHA `24d67ec`，Tree SHA `c878d30`）。此层代码为目前正式交付产品基线。<br>• **PR #13 (Merged，G2B)**：基线文档、代码地图与项目指令入口同步 + 本地 CRG 索引重建（MERGE_SHA `6f96677`，纯文档零源码改动）。<br>• **G3（Node 26 LTS 迁移与治理收口）**：宿主 Node `v26.15.1` 冷装与 6/6 本地门禁实测全过；`.nvmrc` / `package.json` / CI 升级至 Node 26 LTS，`@types/node` 锁定 `24.19.4` 对齐 Electron 45.0.0 内置 Node `v24.22.0`；工程治理阶段（G0–G3）全部闭环。 |
-| **第二层：独立 PR 待审 (Open PRs Pending Review)** | 当前无产品代码 OPEN PR | • PR #10 / #11 / #12 均已合入；`docs/novice-website-mode` 仍为本地独立分支（未提 PR，等待 Owner 裁定 5 项前置架构决策）。 |
+| **第一层：主线已合并 (Mainline Merged)** | 分支：`origin/rebuild`<br>产品代码基线: `24d67ec`（Tree `c878d30`）<br>(动态 HEAD 随文档与工程治理推进) | • **M0 / M1 / M2 / M3-BASE** 基础架构稳固。<br>• **PR #1–#6 (Merged)**：CI 最小恢复、ADR 0005 语义修复、P0-2 ChatGPT 安全伴侣视界（`9aecd45`）、7 字段交付标准、代码地图与 CRG 索引规范。<br>• **PR #7 / #8 / #9 (Merged)**：AISS-A1 可信证据链 R1–R4 与合入前门禁收尾（`1c65aed`）及 A1 基线文档闭环（`ce04628`、`9e460ae`）。<br>• **G0（唯一主仓收敛）**：收敛至单一独立本地 APFS 主仓 `/Volumes/AISS-Dev/ai-solo-studio`，升级 `AGENTS.md` 治理权威，旧目录归档至只读目录 `/Volumes/AISS-Dev/archive/`。<br>• **PR #10 (Merged，G1A)**：治理基线、Smoke 门禁与核心稳定性收口（MERGE_SHA `1a1fd35`）。<br>• **PR #11 (Merged，G1B)**：执行体物理路径守卫、ACP 生命周期与原子工作树写入硬化（MERGE_SHA `5144c66`）。<br>• **PR #12 (Merged，G2A)**：CI 硬化、双平台测试竞态清零、Seatbelt 永久红线与 G1 登记项闭环（MERGE_SHA `24d67ec`，Tree SHA `c878d30`）。此层代码为目前正式交付产品基线。<br>• **PR #13 (Merged，G2B)**：基线文档、代码地图与项目指令入口同步 + 本地 CRG 索引重建（MERGE_SHA `6f96677`，纯文档零源码改动）。<br>• **PR #14 (Merged，G3)**：宿主 Node `v26.15.1` 冷装与 6/6 本地门禁实测全过；`.nvmrc` / `package.json` / CI 升级至 Node 26 LTS，`@types/node` 锁定 `24.19.4` 对齐 Electron 45.0.0 内置 Node `v24.22.0`（MERGE_SHA `e49f7e5`）；工程治理阶段（G0–G3）全部闭环。<br>• **N0（Novice Website Mode 架构裁决锁定与文档入干）**：无损移植 6 份 v0.2 设计文档至 `rebuild`，写入 Owner 于 2026-12-22 正式批准的 5 项架构裁决（`APPROVED_BY_OWNER_2026_12_22`）与 N0 退出确认，状态迁至 `N0_LOCKED_READY_FOR_N1`（纯文档零源码改动）。 |
+| **第二层：独立 PR 待审 (Open PRs Pending Review)** | 当前无产品代码 OPEN PR | • PR #10 / #11 / #12 / #13 / #14 均已合入；Novice Website Mode 6 份 v0.2 设计文档与 5 项已批准架构裁决已移植并合入主干 `rebuild`（`origin/docs/novice-website-mode` 仅保留为历史设计提交只读参考分支）。 |
 | **第三层：本地工作区状态 (Local Workspace)** | 唯一合法主仓：`/Volumes/AISS-Dev/ai-solo-studio`<br>隔离任务工作树：`.worktrees/<TASK_ID>`（结单即删） | • 主仓干净跟踪 `origin/rebuild`，不再存在已在 G0 归档删除的旧工作区目录。<br>• 历史一次性归档包仅存于 `/Volumes/AISS-Dev/archive/`（只读留底，严禁引用为主线源码）。<br>• 严禁在主仓外新建兄弟目录或副本；执行过程报告落盘至 `.review/<TASK_ID>/`（被 `.gitignore` 忽略）。 |
 
 ---
@@ -47,7 +47,22 @@
 | **G1B（PR #11 Merged）** | `5144c66d92c022c2545ee92eb53c024425ae1f1a` | 收敛执行体物理路径守卫（`src/core/executor/path-guard.ts`）、身份安全与 `O_EXCL` 原子防 TOCTOU 写入（`src/core/persistence/worktree-fs.ts`）、ACP 权限回复 drain 与生命周期硬化（`src/core/executor/adapters/acp.ts`）、新增 `tests/g1b-executor-probes.test.ts`（21 项探针）。 |
 | **G2A（PR #12 Merged）** | `24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`<br>（Tree `c878d30b428d6a7f651fb52e76c4d535649a07e7`） | 1. **CI 门禁硬化**：`.gitignore` 忽略 `.claude/`；`.github/workflows/ci.yml` 增加 `fail-fast: false` 及 `Electron headless smoke (macOS)` 门禁步骤。<br>2. **双平台测试竞态清零**：修复 `tests/stage6-save-ui.test.ts`（等待 `!v.busy`）与 `tests/multi-project.test.ts`（停机收敛等待与 APFS 清理重试）。<br>3. **Seatbelt 永久红线**：`src/core/executor/sandbox/seatbelt.ts` 委托 `containsDotGit` 拦截 APFS 大小写 `.GIT` 变体，`fullTrust` 仍强制附加跨工具敏感目录读写拒绝与 `.git` 写拒绝，`worktree_read_only` 禁止降级，非 `ENOENT`/`ENOTDIR` git 元数据 I/O 错 fail-closed。<br>4. **G1 登记 4 项防御闭环**：`worktree-fs.ts` 以 `O_NONBLOCK` 拦截无写端 FIFO 且 `unlink` 失败 fail-closed；`acp.ts` 正常结单与 `stop()` 后回收常驻子进程；`task-controller.ts` 新增 `withTaskOp` 对称互斥与 `applyPlan` 锁内派生；`src/main/index.ts` 拆分只读 `buildProjectStatus` 并完成打开项目代际复核防租约泄漏。<br>5. **回归与双平台 CI 实证**：新增 `tests/g2a-governance-hardening.test.ts`（8 项聚焦回归）；PR #12 CI Run `50955977193` **4/4 `success`**、`rebuild` 主干 push CI Run `50958025413` **4/4 `success`**（覆盖 `test (ubuntu-latest)`、`test (macos-latest)` 含 macOS headless smoke 与 E2E、`probes (ubuntu-latest)`、`probes (macos-latest)`）。 |
 | **G2B（PR #13 Merged）** | `6f96677da43715f04358c8063a1b94ee24fa3260` | 同步 `CURRENT_BASELINE.md`、`CODE_MAP.md` 与代理入口文档，并在唯一主仓干净检出上重建本地 CRG 索引（纯文档，零源码改动）。 |
-| **G3（Node 26 LTS 升级与治理终审收口）** | 本批交付（PR 待合入后由主干推进） | 宿主 **Node 26 LTS（`v26.15.1`）** 冷装 `npm ci` + `electron/install.js`（Electron `45.0.0`）及 6/6 全量本地门禁（`typecheck`、`test`、`build`、`smoke`、`e2e`、`probes`）全部通过；升级 `.nvmrc`、`package.json`（`engines.node: ">=26.0.0 <27"`）与 `.github/workflows/ci.yml` 至 Node 26 LTS；`@types/node` 锁定 **`24.19.4`**（对齐 Electron 45.0.0 内置 Node `v24.22.0`）；零源码/测试改动，工程治理全套闭环。 |
+| **G3（PR #14 Merged）** | `e49f7e57d8bd9e5c88aeeea9bc07ed40e1d74e2b` | 宿主 **Node 26 LTS（`v26.15.1`）** 冷装 `npm ci` + `electron/install.js`（Electron `45.0.0`）及 6/6 全量本地门禁（`typecheck`、`test`、`build`、`smoke`、`e2e`、`probes`）全部通过；升级 `.nvmrc`、`package.json`（`engines.node: ">=26.0.0 <27"`）与 `.github/workflows/ci.yml` 至 Node 26 LTS；`@types/node` 锁定 **`24.19.4`**（对齐 Electron 45.0.0 内置 Node `v24.22.0`）；零源码/测试改动，工程治理全套闭环。 |
+
+### 2.4 Novice Website Mode N0 退出确认与架构裁决锁定（2026-12-22 闭环）
+
+- **N0 退出确认**：N0 底座稳固门已由 G1–G3 全绿基线确认通过并获 Owner 批准闭环：
+  - **产品代码基线**：`24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`）
+  - **运行时基线**：Node 26 LTS（`e49f7e57d8bd9e5c88aeeea9bc07ed40e1d74e2b`）
+  - **全量验证实证**：单测 813 passed / smoke 6/6 / E2E 56/56 / probes 45/45 / 双平台 CI 4/4
+- **5 项已批准架构裁决（`APPROVED_BY_OWNER_2026_12_22` / `N0_LOCKED_READY_FOR_N1`）**：
+  1. **首发平台**：方案 A — **macOS Apple Silicon 首发**，保留 Windows 后续路线。
+  2. **MVP 边界**：方案 A — 首个业务闭环严格收敛至 **N1–N4**（纯展示型网站 + 真实留言表单），N5–N7 保留为后续阶段。
+  3. **默认 AI 通道**：方案 A — 单一已验证主选接入锁定为 **DeepSeek（`deepseek-chat`，复用主干 `src/core/executor/api/catalog.ts` 已实测配置，国内直连低成本）**，其余 OpenAI / Anthropic / Gemini / 订阅 CLI 折叠至“高级设置”。
+  4. **默认边缘托管**：方案 A — 首发默认边缘托管平台锁定为 **Cloudflare Pages**，兼具纯静态资源 ZIP 一键导出保底及中国大陆合规与备案指引。
+  5. **UI 关系**：方案 A — 新手六步向导为主入口，右上角常驻可折叠“专业工作台”开关，共享同一 `src/core/app/task-controller.ts` 与 Git worktree 状态机。
+- **阶段跃迁**：N0 正式闭环，下一阶段正式进入 **N1（极简接入与自包含环境）**。
+- **规范文档**：`docs/requirements/DECISIONS_FOR_OWNER_REVIEW_v0.2.md`、`docs/requirements/PRD_NOVICE_WEBSITE_MODE_v0.2.md`、`docs/plans/2026-11-23-novice-website-mode-n0-n7.md`、`docs/requirements/MATRIX_REQUIREMENTS_TO_FEATURES_v0.2.md`、`docs/requirements/TECHNICAL_CHALLENGES_AND_SOLUTIONS_v0.2.md`、`docs/requirements/REVISION_CHANGELOG_R1_v0.2.md`。
 
 **已接受风险（沿用既有登记 + G2A 豁免项）**
 
@@ -107,6 +122,7 @@
 | `AISS-GOV-G0` / `G1A` / `G1B` | `COMPLETE`（PR #10 / #11 Merged） | 唯一主仓收敛 + 生命周期/路径守卫/原子写入/ACP 硬化，见 §2.3。 |
 | `AISS-GOV-G2A` | `COMPLETE`（PR #12 Merged，SHA `24d67ec`） | CI 硬化 + 测试竞态清零 + Seatbelt 永久红线 + G1 登记项闭环，双平台 CI 4/4 全绿。 |
 | `AISS-GOV-G2B` | `COMPLETE`（PR #13 Merged，SHA `6f96677`） | 基线文档、代码地图与项目指令入口同步 + 本地 CRG 索引重建（纯文档，零源码改动）。 |
-| `AISS-GOV-G3` | `COMPLETE`（工程治理阶段全部闭环） | Node 22 EOL 迁移升级至 **Node 26 LTS**（`@types/node` 锁定 `24.19.4` 对齐 Electron 45.0.0 内置 Node `v24.22.0`），全量本地门禁与双平台 CI 核验；`G0 → G1A → G1B → G2A → G2B → G3` 工程治理全部收口。 |
-| `docs/novice-website-mode`（新手建站模式 N0–N7） | 下一阶段准备启动（N0 架构决策门禁） | 工程治理阶段已全部闭环，下一阶段准备进入 Novice Website Mode（N0 架构决策门禁，等待 Owner 裁定 5 项前置架构决策）。 |
+| `AISS-GOV-G3` | `COMPLETE`（PR #14 Merged，SHA `e49f7e5`） | Node 22 EOL 迁移升级至 **Node 26 LTS**（`@types/node` 锁定 `24.19.4` 对齐 Electron 45.0.0 内置 Node `v24.22.0`），全量本地门禁与双平台 CI 核验；`G0 → G1A → G1B → G2A → G2B → G3` 工程治理全部收口。 |
+| `AISS-N0-CLOSEOUT`（新手建站模式 N0） | `COMPLETE`（`N0_LOCKED_READY_FOR_N1`） | 6 份 v0.2 设计文档无损入干 `rebuild`，Owner 2026-12-22 批准锁定全部 5 项架构裁决（`APPROVED_BY_OWNER_2026_12_22`），登记 N0 退出确认，正式进入 N1。 |
+| Novice Website Mode N1–N4 | 下一阶段正式启动（**N1 极简接入与自包含环境**） | 按已锁定的 5 项架构裁决推进首期展示型建站业务闭环（N1–N4）；N5–N7 保留为后续阶段。 |
 | A2–A6 | **未实现 / 未登记** | 不预注册、不承诺；不得在文档或界面中描述为已存在能力。 |
