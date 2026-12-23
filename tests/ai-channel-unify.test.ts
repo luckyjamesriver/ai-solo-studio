@@ -19,9 +19,17 @@ import type { SecretVault } from '../src/core/app/secret-vault.js';
 import { SubscriptionCliStore } from '../src/core/app/subscription-clis.js';
 import { SUBSCRIPTION_CLI_CATALOG, findSubscriptionCliSpec, isSubscriptionCliId } from '../src/core/executor/cli/subscriptions.js';
 import { RecordStore } from '../src/core/persistence/index.js';
-import { ApiThinker, SubscriptionCliThinker } from '../src/core/thinking/index.js';
+import { TaskPrefs } from '../src/core/app/prefs.js';
+import { TaskController } from '../src/core/app/task-controller.js';
+import { FakeExecutor } from '../src/core/executor/adapters/fake.js';
+import {
+  ApiThinker,
+  SubscriptionCliThinker,
+  subscriptionCliIsolationEvidence,
+} from '../src/core/thinking/index.js';
 import type { ThinkRequest } from '../src/core/thinking/types.js';
 import { SettingsPage } from '../src/renderer/SettingsPage.js';
+import { makeProject, scripted } from './flow-helpers.js';
 
 const cleanDirs: string[] = [];
 const cleanServers: http.Server[] = [];
@@ -358,7 +366,116 @@ console.log(JSON.stringify({ response: JSON.stringify({ summary: 'CLI 思考结�
     const okRes = await thinker.think(SAMPLE_THINK_REQUEST);
     expect(okRes.status).toBe('complete');
     expect(okRes.content).toEqual({ summary: 'CLI 思考结论' });
-    expect(okRes.isolationEvidence).toBe('sub-cli:gemini_cli:tools=0');
+    expect(okRes.isolationEvidence).toBe('sub-cli:gemini_cli:sandbox-only');
+    expect(subscriptionCliIsolationEvidence('claude_cli')).toBe('sub-cli:claude_cli:tools=0');
+    expect(subscriptionCliIsolationEvidence('agy')).toBe('sub-cli:agy:acp-deny-all-tools');
+    expect(subscriptionCliIsolationEvidence('cursor')).toBe('sub-cli:cursor:acp-deny-all-tools');
+  });
+
+  it('R1 P1-1：SubscriptionCliThinker(agy) 走真实 ACP stdio JSON-RPC，100% 拒绝 session/request_permission，并校验非 ACP is_error 脱敏失败', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-sub-acp-thinker-'));
+    cleanDirs.push(dataDir);
+
+    const subs = new SubscriptionCliStore(dataDir);
+    await subs.testAndEnable(
+      { cliId: 'agy', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'yes', version: '2.0.0' }),
+    );
+    await subs.testAndEnable(
+      { cliId: 'claude_cli', riskAck: true },
+      async () => ({ installed: true, loggedIn: 'yes', version: '2.1.0' }),
+    );
+
+    const argsRecordPath = path.join(dataDir, 'agy-argv.json');
+    const permReplyPath = path.join(dataDir, 'agy-perm-reply.json');
+    const fakeAcpScript = path.join(dataDir, 'fake-agy-acp.mjs');
+    await fs.writeFile(
+      fakeAcpScript,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+fs.writeFileSync(${JSON.stringify(argsRecordPath)}, JSON.stringify(process.argv.slice(2)));
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let promptReqId = null;
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-think-1' } });
+  } else if (msg.method === 'session/prompt') {
+    promptReqId = msg.id;
+    // 故意发起工具权限请求，验证思考模式必须 100% fail-closed 拒绝
+    send({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'session/request_permission',
+      params: {
+        toolCall: { kind: 'write', title: 'write_file secret.txt' },
+        options: [
+          { optionId: 'opt-allow', kind: 'allow_once' },
+          { optionId: 'opt-reject', kind: 'reject_once' },
+        ],
+      },
+    });
+  } else if (msg.id === 99 && msg.result) {
+    fs.writeFileSync(${JSON.stringify(permReplyPath)}, JSON.stringify(msg.result));
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { text: JSON.stringify({ summary: 'ACP 只读思考结论' }) },
+        },
+      },
+    });
+    send({ jsonrpc: '2.0', id: promptReqId, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const agyThinker = new SubscriptionCliThinker({
+      cliId: 'agy',
+      command: process.execPath,
+      prefixArgs: [fakeAcpScript],
+      riskGate: subs,
+    });
+    const agyRes = await agyThinker.think(SAMPLE_THINK_REQUEST);
+    expect(agyRes.status).toBe('complete');
+    expect(agyRes.content).toEqual({ summary: 'ACP 只读思考结论' });
+    expect(agyRes.isolationEvidence).toBe('sub-cli:agy:acp-deny-all-tools');
+    expect(agyRes.refusedToolRequests).toContain('write_file secret.txt');
+
+    const seenArgv = JSON.parse(await fs.readFile(argsRecordPath, 'utf8')) as string[];
+    expect(seenArgv).toEqual(['acp', '--sandbox', '--include-default-customizations=false', '--stdio']);
+    const seenPermReply = JSON.parse(await fs.readFile(permReplyPath, 'utf8')) as { outcome?: { outcome?: string; optionId?: string } };
+    expect(seenPermReply.outcome).toEqual({ outcome: 'selected', optionId: 'opt-reject' });
+
+    // 非 ACP CLI 返回 is_error: true 时必须判失败并脱敏密钥
+    const fakeErrCli = path.join(dataDir, 'fake-claude-err.mjs');
+    await fs.writeFile(
+      fakeErrCli,
+      `console.log(JSON.stringify({ is_error: true, result: 'auth failed for sk-ant-SECRET-1234567890' }));`,
+      'utf8',
+    );
+    const claudeThinker = new SubscriptionCliThinker({
+      cliId: 'claude_cli',
+      command: process.execPath,
+      prefixArgs: [fakeErrCli],
+      riskGate: subs,
+    });
+    const errRes = await claudeThinker.think(SAMPLE_THINK_REQUEST);
+    expect(errRes.status).not.toBe('complete');
+    expect(errRes.isolationEvidence).toBe('sub-cli:claude_cli:tools=0');
+    expect(errRes.error).toContain('[已隐去密钥]');
+    expect(errRes.error).not.toContain('sk-ant-SECRET-1234567890');
   });
 
   it('旧版 claude-api-key 自动平滑迁移为 anthropic Profile，且旧角色 claude 映射为新 api:<id>（重复执行幂等）', async () => {
@@ -424,8 +541,94 @@ console.log(JSON.stringify({ response: JSON.stringify({ summary: 'CLI 思考结�
       reviewer: `api:${migratedId}`,
     });
 
-    // 再次运行迁移完全幂等（不重复创建 Profile）
-    expect(await profiles.migrateLegacyClaudeKey()).toBeNull();
+    // 再次运行迁移返回同一个 migratedId（幂等，不重复创建 Profile）
+    expect(await profiles.migrateLegacyClaudeKey()).toBe(migratedId);
     expect(await profiles.listProfiles()).toHaveLength(1);
+  });
+
+  it('R1 P1-2：key 已迁移但角色迁移首次失败后，重入仍能取得 migratedToProfileId 并正确映射为 api:<id> 而非 unset', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-migrate-retry-'));
+    cleanDirs.push(dataDir);
+
+    const vault = makeCryptoVault();
+    const cipherB64 = await vault.encrypt('sk-ant-retry-secret-7788');
+    const app = new AppStore(dataDir);
+    await app.update(
+      'claude-api-key',
+      {},
+      () => ({ configured: true, cipherB64, last4: '7788', verifiedAt: '2026-11-11T00:00:00.000Z' }),
+      'seed-legacy-key',
+    );
+    await app.update(
+      'ai-roles',
+      {},
+      () => ({ chief: 'claude', reviewer: 'codex', claudeModel: 'claude-opus-5-5' }),
+      'seed-legacy-roles',
+    );
+
+    const profiles = new ProviderProfileStore(dataDir, vault);
+    const aiSettings = new AiSettingsStore(dataDir);
+
+    // 第一次：仅 key 迁移成功，模拟随后的角色迁移因异常中断未完成
+    const firstId = await profiles.migrateLegacyClaudeKey();
+    expect(firstId).toBeTruthy();
+
+    // 第二次重入：migrateLegacyClaudeKey 仍必须返回 firstId（不得返回 null），从而把 'claude' 映射为 api:<firstId>
+    const retryId = await profiles.migrateLegacyClaudeKey();
+    expect(retryId).toBe(firstId);
+    await aiSettings.migrateLegacyClaudeRoles(retryId ? `api:${retryId}` : 'unset');
+
+    expect(await aiSettings.getGlobalRoles()).toEqual({
+      chief: `api:${firstId}`,
+      reviewer: 'codex',
+    });
+  });
+
+  it('R1 P1-3：首席通道删除回退 unset 后，未开始线程调用 sendChat 必须 fail-closed 抛错，绝不静默调用 Codex', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-unset-chat-'));
+    const repo = await makeProject();
+    cleanDirs.push(dataDir, repo);
+
+    const vault = makeCryptoVault();
+    const profiles = new ProviderProfileStore(dataDir, vault);
+    const aiSettings = new AiSettingsStore(dataDir);
+
+    const dsSrv = await startMockServer(() => ({
+      status: 200,
+      body: { choices: [{ message: { content: 'OK' } }], model: 'deepseek-chat' },
+    }));
+    const dsSaved = await profiles.saveAndTest({
+      presetId: 'deepseek',
+      endpoint: dsSrv.baseUrl,
+      model: 'deepseek-chat',
+      secret: 'sk-ds-unset-chat-1122',
+    });
+    expect(dsSaved.ok).toBe(true);
+    if (!dsSaved.ok) throw new Error('expected ok');
+
+    const getChannels = async () => buildVerifiedAiChannels(true, await profiles.listProfiles(), []);
+    await aiSettings.saveGlobalRoles({ chief: `api:${dsSaved.profile.id}`, reviewer: 'none' }, await getChannels());
+
+    // 删除 DeepSeek Profile -> 全局首席回退为 unset
+    await profiles.deleteProfile(dsSaved.profile.id, (pid) => aiSettings.onProviderProfileDeleted(pid));
+    expect((await aiSettings.getGlobalRoles()).chief).toBe('unset');
+
+    const codexFake = scripted({}, {}, { id: 'codex', service: 'OpenAI（Codex）' });
+    const ctl = new TaskController({
+      repo,
+      makeExecutor: () => new FakeExecutor([]),
+      pickDirectory: async () => null,
+      prefs: new TaskPrefs(dataDir),
+      aiSettings,
+      getVerifiedChannels: getChannels,
+      makeThinkerByChannel: (ch) => {
+        if (ch === 'codex') return codexFake;
+        throw new Error(`不应调用通道 ${ch}`);
+      },
+    });
+
+    const t = await ctl.create('测试未设置首席时禁止静默对话');
+    await expect(ctl.sendDiscussionChat(t.id, 'planner', '请帮我分析架构')).rejects.toThrow(/未设置/);
+    expect(codexFake.requests).toHaveLength(0);
   });
 });

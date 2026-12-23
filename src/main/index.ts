@@ -107,16 +107,18 @@ const safeStorageVault: SecretVault = {
 const providerProfileStore = () => new ProviderProfileStore(dataDir(), safeStorageVault, STORE_OPTS);
 const subscriptionCliStore = () => new SubscriptionCliStore(dataDir(), STORE_OPTS);
 const aiSettingsStore = () => new AiSettingsStore(dataDir(), STORE_OPTS);
-let legacyClaudeMigrated = false;
+let legacyClaudeMigrationPromise: Promise<void> | null = null;
 async function ensureLegacyClaudeMigrated(): Promise<void> {
-  if (legacyClaudeMigrated) return;
-  legacyClaudeMigrated = true;
-  try {
-    const migratedId = await providerProfileStore().migrateLegacyClaudeKey();
-    await aiSettingsStore().migrateLegacyClaudeRoles(migratedId ? `api:${migratedId}` : 'unset');
-  } catch {
-    legacyClaudeMigrated = false;
+  if (!legacyClaudeMigrationPromise) {
+    legacyClaudeMigrationPromise = (async () => {
+      const migratedId = await providerProfileStore().migrateLegacyClaudeKey();
+      await aiSettingsStore().migrateLegacyClaudeRoles(migratedId ? `api:${migratedId}` : 'unset');
+    })().catch((err) => {
+      legacyClaudeMigrationPromise = null;
+      throw err;
+    });
   }
+  return legacyClaudeMigrationPromise;
 }
 let budgetGuardSingleton: BudgetGuard | null = null;
 function getBudgetGuard(): BudgetGuard {
@@ -278,7 +280,10 @@ async function getGlobalAiView(): Promise<GlobalAiSettingsView> {
 }
 
 async function buildThinkerForChannel(channelId: AiChannelId, codexPath: string) {
-  if (channelId === 'codex' || channelId === 'unset') {
+  if (channelId === 'unset') {
+    throw new Error('当前角色未设置（原 AI 通道可能已删除或停用），请先在「设置 → AI 与角色」重新指定。');
+  }
+  if (channelId === 'codex') {
     return new CodexThinker({ command: codexPath });
   }
   if (channelId.startsWith('api:')) {
@@ -317,7 +322,7 @@ async function buildThinkerForChannel(channelId: AiChannelId, codexPath: string)
       riskGate: store,
     });
   }
-  return new CodexThinker({ command: codexPath });
+  throw new Error(`未知的 AI 思考者通道标识：${channelId}`);
 }
 
 openProjects.setHealthProbe(async (): Promise<WorkbenchEntry[]> => {
@@ -754,6 +759,7 @@ async function disclosure() {
 }
 
 async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
+  await ensureLegacyClaudeMigrated();
   const bundledBinDir = resolveBundledBinDir();
   const activeEntry = openProjects.find(openProjects.activeId);
   const activeDir = activeEntry?.path ?? null;

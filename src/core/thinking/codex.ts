@@ -14,7 +14,7 @@ import type { ThinkRequest, ThinkResult, Thinker, ThinkerDetect } from './types.
  */
 export class CodexThinker implements Thinker {
   readonly id = 'codex';
-  readonly displayName = 'ChatGPT（Codex）';
+  readonly displayName = 'Codex（本机）';
   readonly service = 'OpenAI（ChatGPT / Codex）';
   private readonly executor: CodexExecutor;
 

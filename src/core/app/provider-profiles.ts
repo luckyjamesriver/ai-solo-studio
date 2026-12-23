@@ -355,7 +355,7 @@ export class ProviderProfileStore {
     const legacy = await this.app.read(LEGACY_CLAUDE_KEY_RECORD_ID);
     if (!legacy) return null;
     if (typeof legacy.migratedToProfileId === 'string' && legacy.migratedToProfileId) {
-      return null;
+      return legacy.migratedToProfileId;
     }
     if (legacy.configured !== true || typeof legacy.cipherB64 !== 'string' || !legacy.cipherB64) {
       return null;

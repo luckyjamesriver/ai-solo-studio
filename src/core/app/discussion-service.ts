@@ -501,6 +501,9 @@ export class DiscussionService {
     const set = snap.started
       ? await this.resolveStartedPlan(snap)
       : await this.resolveUnstartedPlan(snap.presetHint === 'dev-personal' ? 'dev-personal' : undefined);
+    if (!snap.started && set.roleProblem) {
+      throw new Error(set.roleProblem);
+    }
     const thinker = target === 'planner' ? set.planner : set.reviewer;
     if (!thinker) throw new Error('单思考者模式下没有复核思考者，无法发起复核对话。');
 
