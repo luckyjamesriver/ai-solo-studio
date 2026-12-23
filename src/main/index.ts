@@ -32,6 +32,7 @@ import { BudgetGuard } from '../core/app/budget-guard.js';
 import { EntryModeStore } from '../core/novice/entry-mode.js';
 import { listNoviceTemplates } from '../core/novice/template-catalog.js';
 import { stopAllDemoPreviewServers } from '../core/novice/demo-preview-server.js';
+import { CloudflarePagesConfigStore } from '../core/novice/cloudflare-pages.js';
 import { DisclosureStore, buildDisclosure } from '../core/app/disclosure.js';
 import { AppStore } from '../core/app/app-store.js';
 import type { SecretVault } from '../core/app/secret-vault.js';
@@ -53,7 +54,12 @@ import { TaskController } from '../core/app/task-controller.js';
 import { TaskPrefs } from '../core/app/prefs.js';
 import { OpenProjectManager, type WorkbenchEntry } from '../core/app/open-projects.js';
 import { localApfsProbe, RecordStore, VolumeNotSupportedError, WriterLockedError, type OpenOptions } from '../core/persistence/index.js';
-import { createMainWindowState, createWillQuitHandler, showOpenDialogSafely } from './lifecycle.js';
+import {
+  createMainWindowState,
+  createWillQuitHandler,
+  showOpenDialogSafely,
+  showSaveDialogSafely,
+} from './lifecycle.js';
 
 /**
  * 持久化服务的打开选项（ADR 0005）：数据目录必须在本地 APFS；取不到数据目录租约时最多等 12 秒
@@ -74,6 +80,14 @@ function showOpenDialogForMain(options: Electron.OpenDialogOptions, explicitPare
   return showOpenDialogSafely(
     () => (explicitParent ? (windowState.isActiveWindow(explicitParent) ? explicitParent : null) : windowState.getActiveWindow()),
     (parent, opts) => dialog.showOpenDialog(parent, opts),
+    options,
+  );
+}
+
+function showSaveDialogForMain(options: Electron.SaveDialogOptions, explicitParent?: BrowserWindow) {
+  return showSaveDialogSafely(
+    () => (explicitParent ? (windowState.isActiveWindow(explicitParent) ? explicitParent : null) : windowState.getActiveWindow()),
+    (parent, opts) => dialog.showSaveDialog(parent, opts),
     options,
   );
 }
@@ -131,6 +145,13 @@ function getBudgetGuard(): BudgetGuard {
   return budgetGuardSingleton;
 }
 const entryModeStore = () => new EntryModeStore(dataDir(), STORE_OPTS);
+let cloudflareConfigSingleton: CloudflarePagesConfigStore | null = null;
+function getCloudflarePagesConfigStore(): CloudflarePagesConfigStore {
+  if (!cloudflareConfigSingleton) {
+    cloudflareConfigSingleton = new CloudflarePagesConfigStore(dataDir(), safeStorageVault, STORE_OPTS);
+  }
+  return cloudflareConfigSingleton;
+}
 function resolveBundledBinDir(): string | undefined {
   if (app.isPackaged) {
     return typeof process.resourcesPath === 'string' && process.resourcesPath
@@ -508,6 +529,16 @@ async function createController(dir: string): Promise<TaskController> {
       });
       return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
     },
+    pickZipSavePath: async (suggestedArchiveName: string) => {
+      const r = await showSaveDialogForMain({
+        title: '导出纯静态网站 ZIP 包',
+        defaultPath: suggestedArchiveName,
+        filters: [{ name: '静态网站压缩包（.zip）', extensions: ['zip'] }],
+      });
+      return r.canceled || !r.filePath ? null : r.filePath;
+    },
+    requireDisclosureAccepted: () => disclosureStore().requireAccepted(),
+    cloudflareConfigStore: getCloudflarePagesConfigStore(),
     prefs: new TaskPrefs(dataDir(), STORE_OPTS),
     storeOptions: STORE_OPTS,
     openPreview: async ({ kind, targetPath }) => {
@@ -807,8 +838,26 @@ ipcMain.handle('novice:demoBootstrap', (_e, projectId: unknown, input: unknown) 
 ipcMain.handle('novice:demoStartPreview', (_e, projectId: unknown) => controllerFor(projectId).demoStartPreview());
 ipcMain.handle('novice:demoStopPreview', (_e, projectId: unknown) => controllerFor(projectId).demoStopPreview());
 ipcMain.handle('novice:demoSubmitAnnotation', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoSubmitAnnotation(input));
+async function handleSaveCloudflareConfig(raw: unknown) {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  if (obj?.verify === true) {
+    await disclosureStore().requireAccepted();
+  }
+  return getCloudflarePagesConfigStore().saveConfig(raw);
+}
+
 ipcMain.handle('novice:demoRunAcceptance', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoRunAcceptance(input));
 ipcMain.handle('novice:demoRevertSnapshot', (_e, projectId: unknown, id: unknown) => controllerFor(projectId).demoRevertSnapshot(id));
+ipcMain.handle('novice:publishGetCloudflareConfig', () => getCloudflarePagesConfigStore().getView());
+ipcMain.handle('novice:publishSaveCloudflareConfig', (_e, input: unknown) => handleSaveCloudflareConfig(input));
+ipcMain.handle('novice:publishClearCloudflareConfig', () => getCloudflarePagesConfigStore().clearConfig());
+ipcMain.handle('novice:publishGetState', (_e, projectId: unknown) => controllerFor(projectId).publishGetState());
+ipcMain.handle('novice:publishRunPreflight', (_e, projectId: unknown) => controllerFor(projectId).publishRunPreflight());
+ipcMain.handle('novice:publishSaveDomain', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).publishSaveDomain(input));
+ipcMain.handle('novice:publishProbeDns', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).publishProbeDns(input));
+ipcMain.handle('novice:publishExportStaticZip', (_e, projectId: unknown) => controllerFor(projectId).publishExportStaticZip());
+ipcMain.handle('novice:publishDeployCloudflare', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).publishDeployCloudflare(input));
+ipcMain.handle('novice:publishRollback', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).publishRollback(input));
 ipcMain.handle('budget:get', () => getBudgetGuard().getStatus());
 ipcMain.handle('budget:save', (_e, input: unknown) => getBudgetGuard().updateConfig(input));
 ipcMain.handle('projects:listOpen', () => openProjects.listSummaries());

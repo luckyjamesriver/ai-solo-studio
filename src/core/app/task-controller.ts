@@ -68,6 +68,18 @@ import {
   type SubmitDemoAnnotationResult,
 } from '../novice/demo-store.js';
 import type { DemoDiffSnapshot, DemoStage } from '../novice/demo-state.js';
+import type { CloudflarePagesClient, CloudflarePagesConfigStore } from '../novice/cloudflare-pages.js';
+import type { DnsResolverLike } from '../novice/dns-probe.js';
+import {
+  PublishStore,
+  type NovicePublishStateView,
+  type PublishDeployCloudflareResult,
+  type PublishDnsProbeResult,
+  type PublishDomainResult,
+  type PublishExportStaticZipResult,
+  type PublishPreflightResult,
+  type PublishRollbackResult,
+} from '../novice/publish-store.js';
 
 export interface PlanInput {
   goal: string;
@@ -106,6 +118,18 @@ export interface ControllerOptions {
   pickDirectory: () => Promise<string | null>;
   /** 系统文件选择框（导入外部报告，只允许 .md / .txt；只有主进程能弹） */
   pickReportFile?: () => Promise<string | null>;
+  /** 系统文件保存对话框（导出静态发布 ZIP 包，仅主进程弹出；渲染进程拿不到路径） */
+  pickZipSavePath?: (suggestedArchiveName: string) => Promise<string | null>;
+  /** 外发告知强门禁（主进程传入 DisclosureStore.requireAccepted） */
+  requireDisclosureAccepted?: () => Promise<void>;
+  /** 应用级 Cloudflare Pages 加密凭证存储（userData） */
+  cloudflareConfigStore?: CloudflarePagesConfigStore;
+  /** 可注入 Cloudflare Pages API 客户端（供离线单测） */
+  cloudflareClient?: CloudflarePagesClient;
+  /** 可注入 DNS 解析器（供离线单测） */
+  dnsResolver?: DnsResolverLike;
+  /** 可注入 fetch（供离线单测） */
+  publishFetchFn?: typeof fetch;
   prefs: TaskPrefs;
   /** 记录库的打开选项（主进程里传入：数据目录所在卷检查、租约等待） */
   storeOptions?: OpenOptions;
@@ -144,6 +168,7 @@ export class TaskController {
   private discussion: DiscussionService | undefined;
   private requirements: RequirementsStore | undefined;
   private demo: DemoStore | undefined;
+  private publish: PublishStore | undefined;
   private readonly active = new Set<string>();
   private readonly startErrors = new Map<string, string>();
 
@@ -297,6 +322,89 @@ export class TaskController {
     demoStage?: DemoStage;
   }): Promise<DemoDiffSnapshot> {
     return this.demoStore().recordCommitSnapshot(input);
+  }
+
+  private publishStore(): PublishStore {
+    this.publish ??= new PublishStore({
+      projectRoot: this.o.repo,
+      getRecordStore: () => this.openRecordStore(),
+      getDemoState: () => this.demoStore().getState(),
+      reconcileDemoAfterCodeRollback: () => this.demoStore().getState(),
+      checkProjectBlockingReason: async () => {
+        if (await this.hasRunningTasks()) {
+          return MESSAGES.busy;
+        }
+        const tasks = await this.listTasksRaw();
+        if (tasks.some((t) => !!t.manualReview)) {
+          return MESSAGES.abnormal;
+        }
+        return null;
+      },
+      resolveRequirementFreezeState: async () => {
+        const store = await this.openRecordStore();
+        const existing = await store.repo(REQUIREMENTS_COLLECTION).get(DEFAULT_REQUIREMENT_RECORD_ID);
+        if (!existing) {
+          return { reopenedDraft: false, approvedVersion: null };
+        }
+        const s6 = existing.value.step6;
+        if (s6.status !== 'approved') {
+          return {
+            reopenedDraft: s6.frozenHistory.length > 0,
+            approvedVersion: null,
+          };
+        }
+        return {
+          reopenedDraft: false,
+          approvedVersion: s6.frozenVersion ?? 'v1.0',
+        };
+      },
+      ...(this.o.requireDisclosureAccepted
+        ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
+        : {}),
+      ...(this.o.pickZipSavePath ? { pickZipSaveDestination: this.o.pickZipSavePath } : {}),
+      ...(this.o.cloudflareConfigStore
+        ? { cloudflareConfigStore: this.o.cloudflareConfigStore }
+        : {}),
+      ...(this.o.cloudflareClient ? { cloudflareClient: this.o.cloudflareClient } : {}),
+      ...(this.o.dnsResolver ? { dnsResolver: this.o.dnsResolver } : {}),
+      ...(this.o.publishFetchFn ? { fetchFn: this.o.publishFetchFn } : {}),
+    });
+    return this.publish;
+  }
+
+  /** N4A：读取本项目发布流水线状态、Pre-flight 快照、DNS 探测、合规指引与四维回退模型。 */
+  async publishGetState(): Promise<NovicePublishStateView> {
+    return this.publishStore().getState();
+  }
+
+  /** N4A：执行确定性离线 Pre-flight 发布前准备检查。 */
+  async publishRunPreflight(): Promise<PublishPreflightResult> {
+    return this.publishStore().runPreflight();
+  }
+
+  /** N4A：保存本项目绑定的自定义域名与 Cloudflare Pages 项目名并返回解析指引表。 */
+  async publishSaveDomain(input: unknown): Promise<PublishDomainResult> {
+    return this.publishStore().saveDomainTarget(input);
+  }
+
+  /** N4A：执行真实 DNS / 防 SSRF HTTPS 三态探测（零虚假百分比）。 */
+  async publishProbeDns(input?: unknown): Promise<PublishDnsProbeResult> {
+    return this.publishStore().probeDns(input);
+  }
+
+  /** N4A：通过主进程系统保存对话框导出纯 Node 确定性静态站点 ZIP 包并打 release-v* Tag。 */
+  async publishExportStaticZip(): Promise<PublishExportStaticZipResult> {
+    return this.publishStore().exportStaticZip();
+  }
+
+  /** N4A：经外发披露与用户二次确认（confirmDeploy === true）部署至 Cloudflare Pages。 */
+  async publishDeployCloudflare(input: unknown): Promise<PublishDeployCloudflareResult> {
+    return this.publishStore().deployCloudflare(input);
+  }
+
+  /** N4A：执行 code_tag（本地 Git 无损回退）或 edge_deployment（Cloudflare Pages 历史部署回滚）。 */
+  async publishRollback(input: unknown): Promise<PublishRollbackResult> {
+    return this.publishStore().rollbackRelease(input);
   }
 
   /** 项目关闭时释放关联的运行期资源（如受控本地预览端口），防止遗留孤儿监听服务。 */
