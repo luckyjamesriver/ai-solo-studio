@@ -105,7 +105,7 @@ async function inspectTargetReadOnly(
 }
 
 /**
- * 任务副本（worktree）代码文件写入原语（ADR 0006）：
+ * 任务副本（worktree）文本文件写入原语（ADR 0006）：
  * - 复用 `path-guard.ts` 统一路径规则，在 `fs.mkdir` 之前逐级核验父目录物理边界，禁止在越界路径上建目录；
  * - 当传入 `expectedIdentity`（编辑已有文件）时，禁止 `fs.mkdir`，原文件或父目录消失时直接抛 `WorktreeSecurityError('IDENTITY_MISMATCH')` 且零空文件/目录副作用；
  * - 标准文件系统采用三步原子提交流水线：只读 `O_NOFOLLOW` 身份校验 → 同目录短名 `O_CREAT | O_EXCL | O_NOFOLLOW` 独占暂存文件完整写盘 → 原子 `link`（新建）或 `lstat` 复核后 `rename`（覆盖/编辑）；
@@ -114,6 +114,32 @@ async function inspectTargetReadOnly(
 export async function writeWorktreeTextFile(
   targetAbs: string,
   content: string,
+  optsOrRoots?: readonly string[] | WriteWorktreeOptions,
+): Promise<void> {
+  return writeWorktreeBuffer(targetAbs, Buffer.from(content, 'utf8'), optsOrRoots);
+}
+
+/**
+ * 受控二进制文件原子写入原语（ADR 0006，供静态发布 ZIP 导出等受控场景使用）：
+ * 与 `writeWorktreeTextFile` 共用完全一致的 `O_NOFOLLOW`、拒符号链接/硬链接、禁 `.git` 与同目录独占临时文件原子提交流水线。
+ */
+export async function writeWorktreeBinaryFile(
+  targetAbs: string,
+  content: Uint8Array,
+  optsOrRoots?: readonly string[] | WriteWorktreeOptions,
+): Promise<void> {
+  if (!(content instanceof Uint8Array)) {
+    throw new WorktreeSecurityError('INVALID_PATH', '非法的二进制写入内容。');
+  }
+  const buf = Buffer.isBuffer(content)
+    ? content
+    : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+  return writeWorktreeBuffer(targetAbs, buf, optsOrRoots);
+}
+
+async function writeWorktreeBuffer(
+  targetAbs: string,
+  nextBuf: Buffer,
   optsOrRoots?: readonly string[] | WriteWorktreeOptions,
 ): Promise<void> {
   const opts: WriteWorktreeOptions = Array.isArray(optsOrRoots)
@@ -255,7 +281,6 @@ export async function writeWorktreeTextFile(
         throw new WorktreeSecurityError('IDENTITY_MISMATCH', '目标文件在读取与写入之间发生身份变化，已拒绝写入。');
       }
       assertNotAborted(signal);
-      const nextBuf = Buffer.from(content, 'utf8');
       if (typeof fh.write === 'function') {
         let written = 0;
         while (written < nextBuf.length) {
@@ -265,7 +290,7 @@ export async function writeWorktreeTextFile(
           written += bytesWritten;
         }
       } else {
-        await fh.writeFile(content, 'utf8');
+        await fh.writeFile(nextBuf);
       }
       if (st.size > nextBuf.length) {
         await fh.truncate(nextBuf.length);
@@ -317,7 +342,6 @@ export async function writeWorktreeTextFile(
     throw new Error('无法在目标目录创建唯一暂存文件。');
   }
 
-  const nextBuf = Buffer.from(content, 'utf8');
   let hasStageErr = false;
   let stageErr: unknown;
   try {
@@ -333,7 +357,7 @@ export async function writeWorktreeTextFile(
         written += bytesWritten;
       }
     } else {
-      await tmpFh.writeFile(content, 'utf8');
+      await tmpFh.writeFile(nextBuf);
     }
   } catch (err) {
     hasStageErr = true;

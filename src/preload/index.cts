@@ -17,6 +17,16 @@ const api = {
   demoSubmitAnnotation: (projectId: string, input: DemoAnnotationInput) => ipcRenderer.invoke('novice:demoSubmitAnnotation', projectId, input),
   demoRunAcceptance: (projectId: string, input?: DemoAcceptanceInput) => ipcRenderer.invoke('novice:demoRunAcceptance', projectId, input),
   demoRevertSnapshot: (projectId: string, id: string) => ipcRenderer.invoke('novice:demoRevertSnapshot', projectId, id),
+  publishGetCloudflareConfig: () => ipcRenderer.invoke('novice:publishGetCloudflareConfig'),
+  publishSaveCloudflareConfig: (input: PublishCloudflareConfigInput) => ipcRenderer.invoke('novice:publishSaveCloudflareConfig', input),
+  publishClearCloudflareConfig: () => ipcRenderer.invoke('novice:publishClearCloudflareConfig'),
+  publishGetState: (projectId: string) => ipcRenderer.invoke('novice:publishGetState', projectId),
+  publishRunPreflight: (projectId: string) => ipcRenderer.invoke('novice:publishRunPreflight', projectId),
+  publishSaveDomain: (projectId: string, input: PublishDomainInput) => ipcRenderer.invoke('novice:publishSaveDomain', projectId, input),
+  publishProbeDns: (projectId: string, input?: PublishDnsProbeInput) => ipcRenderer.invoke('novice:publishProbeDns', projectId, input),
+  publishExportStaticZip: (projectId: string) => ipcRenderer.invoke('novice:publishExportStaticZip', projectId),
+  publishDeployCloudflare: (projectId: string, input: PublishDeployInput) => ipcRenderer.invoke('novice:publishDeployCloudflare', projectId, input),
+  publishRollback: (projectId: string, input: PublishRollbackInput) => ipcRenderer.invoke('novice:publishRollback', projectId, input),
   getBudgetGuard: () => ipcRenderer.invoke('budget:get'),
   saveBudgetGuard: (input: BudgetGuardPatchInput) => ipcRenderer.invoke('budget:save', input),
   chooseProject: () => ipcRenderer.invoke('project:choose'),
@@ -248,6 +258,36 @@ interface DemoUserConfirmationsInput {
 interface DemoAcceptanceInput {
   userConfirmations?: DemoUserConfirmationsInput;
   rejectedReason?: string | null;
+}
+
+interface PublishCloudflareConfigInput {
+  accountId: string;
+  projectName: string;
+  token?: string;
+  verify?: boolean;
+}
+
+interface PublishDomainInput {
+  customDomain: string | null;
+  projectName?: string | null;
+}
+
+interface PublishDnsProbeInput {
+  customDomain?: string;
+  projectName?: string;
+  checkHttps?: boolean;
+}
+
+interface PublishDeployInput {
+  confirmDeploy: boolean;
+  projectName?: string;
+}
+
+interface PublishRollbackInput {
+  kind: 'code_tag' | 'edge_deployment';
+  releaseTag?: string;
+  deploymentId?: string;
+  confirmRollback: boolean;
 }
 
 interface SaveProgressEvent {

@@ -155,6 +155,11 @@ export interface DialogResultLike {
   filePaths: string[];
 }
 
+export interface SaveDialogResultLike {
+  canceled: boolean;
+  filePath?: string;
+}
+
 /**
  * 安全的系统打开对话框调用器：
  * 主窗口存活时作为父窗口传入；主窗口缺失或已销毁时安全降级为取消结果。
@@ -166,5 +171,19 @@ export async function showOpenDialogSafely<W extends DestroyableWindow, O, R ext
 ): Promise<R | { canceled: true; filePaths: [] }> {
   const parent = getActiveWin();
   if (!parent) return { canceled: true, filePaths: [] };
+  return showWithParent(parent, options);
+}
+
+/**
+ * 安全的系统保存对话框调用器（用于静态发布 ZIP 导出，路径仅在主进程流转）：
+ * 主窗口存活时作为父窗口传入；主窗口缺失或已销毁时安全降级为取消结果。
+ */
+export async function showSaveDialogSafely<W extends DestroyableWindow, O, R extends SaveDialogResultLike>(
+  getActiveWin: () => W | null,
+  showWithParent: (parent: W, options: O) => Promise<R>,
+  options: O,
+): Promise<R | { canceled: true; filePath: undefined }> {
+  const parent = getActiveWin();
+  if (!parent) return { canceled: true, filePath: undefined };
   return showWithParent(parent, options);
 }

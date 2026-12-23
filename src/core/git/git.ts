@@ -259,6 +259,72 @@ export async function deleteRoundRefs(repo: string, taskId: string): Promise<num
   return refs.length;
 }
 
+const RELEASE_TAG_NAME_RE = /^release-v(\d+)\.(\d+)(?:-(\d+))?$/;
+
+function compareReleaseTags(a: string, b: string): number {
+  const ma = a.match(RELEASE_TAG_NAME_RE);
+  const mb = b.match(RELEASE_TAG_NAME_RE);
+  if (!ma || !mb) return a < b ? -1 : a > b ? 1 : 0;
+  const majDiff = Number(ma[1]) - Number(mb[1]);
+  if (majDiff !== 0) return majDiff;
+  const minDiff = Number(ma[2]) - Number(mb[2]);
+  if (minDiff !== 0) return minDiff;
+  const seqA = ma[3] !== undefined ? Number(ma[3]) : -1;
+  const seqB = mb[3] !== undefined ? Number(mb[3]) : -1;
+  return seqA - seqB;
+}
+
+/** 列出当前仓库所有符合 `release-v*` 受控命名规范的发布 Tag（按版本号数值自然递增排序）。 */
+export async function listReleaseTags(repo: string): Promise<string[]> {
+  const out = await git(repo, ['tag', '--list', 'release-v*']).catch(() => '');
+  return out
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => RELEASE_TAG_NAME_RE.test(l))
+    .sort(compareReleaseTags);
+}
+
+/** 解析指定受控发布 Tag 对应的 40 位提交哈希；名称非法或不存在返回 null。 */
+export async function resolveReleaseTagCommit(repo: string, tag: string): Promise<string | null> {
+  const clean = tag.trim();
+  if (!RELEASE_TAG_NAME_RE.test(clean)) return null;
+  try {
+    const out = (await git(repo, ['rev-parse', '--verify', '--quiet', `refs/tags/${clean}^{commit}`])).trim();
+    return /^[0-9a-f]{40}$/.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 在指定 40 位提交上创建轻量、无签名的受控发布 Tag（`release-v*`）：
+ * 经统一 `git()` 入口执行，自动继承 `SAFE_GIT_CONFIG`（禁用 hooks/fsmonitor/gpgsign），
+ * 且拒绝覆盖已存在的同名 Tag。
+ */
+export async function createReleaseTag(
+  repo: string,
+  tag: string,
+  commitSha: string,
+): Promise<{ tag: string; commitSha: string }> {
+  const cleanTag = tag.trim();
+  const cleanSha = commitSha.trim().toLowerCase();
+  if (!RELEASE_TAG_NAME_RE.test(cleanTag)) {
+    throw new Error(`非法的发布 Tag 名称：${tag}`);
+  }
+  if (!/^[0-9a-f]{40}$/.test(cleanSha)) {
+    throw new Error(`非法的提交哈希：${commitSha}`);
+  }
+  const resolved = await resolveCommit(repo, cleanSha);
+  if (!resolved || resolved !== cleanSha) {
+    throw new Error(`无法创建发布 Tag：提交 ${cleanSha} 在当前仓库中不存在。`);
+  }
+  if (await refExists(repo, `refs/tags/${cleanTag}`)) {
+    throw new Error(`发布 Tag ${cleanTag} 已存在，拒绝覆盖历史发布标记。`);
+  }
+  await git(repo, ['tag', '--', cleanTag, cleanSha]);
+  return { tag: cleanTag, commitSha: cleanSha };
+}
+
 /** 为任务创建隔离 worktree，位于 <repo>/.studio/worktrees/<id>。 */
 export async function createWorktree(repo: string, taskId: string): Promise<Worktree> {
   const branch = taskBranch(taskId);

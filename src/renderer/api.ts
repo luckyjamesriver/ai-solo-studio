@@ -177,6 +177,41 @@ export type {
   RevertDemoSnapshotResult,
   SubmitDemoAnnotationResult,
 } from '../core/novice/demo-store.js';
+export type {
+  ComplianceRouteOption,
+  ComplianceRoutingGuide,
+  DnsProbeSnapshot,
+  DnsProbeState,
+  DnsRecordGuide,
+  PreflightCheckCategory,
+  PreflightCheckItem,
+  PreflightCheckStatus,
+  PreflightReport,
+  PreflightStatus,
+  PublishChannel,
+  PublishCloudflareConfigInput,
+  PublishDeployInput,
+  PublishDnsProbeInput,
+  PublishDomainInput,
+  PublishReleaseRecord,
+  PublishRollbackInput,
+  RevertDimensionKind,
+  RevertTaxonomyEntry,
+} from '../core/novice/publish-state.js';
+export type {
+  CloudflareConfigView,
+  SaveCloudflareConfigResult,
+} from '../core/novice/cloudflare-pages.js';
+export type {
+  ExportedZipMetadata,
+  NovicePublishStateView,
+  PublishDeployCloudflareResult,
+  PublishDnsProbeResult,
+  PublishDomainResult,
+  PublishExportStaticZipResult,
+  PublishPreflightResult,
+  PublishRollbackResult,
+} from '../core/novice/publish-store.js';
 export type { SubscriptionCliId } from '../core/executor/cli/subscriptions.js';
 export type {
   SubscriptionCliView,
@@ -235,6 +270,26 @@ import type {
   RevertDemoSnapshotResult,
   SubmitDemoAnnotationResult,
 } from '../core/novice/demo-store.js';
+import type {
+  PublishCloudflareConfigInput,
+  PublishDeployInput,
+  PublishDnsProbeInput,
+  PublishDomainInput,
+  PublishRollbackInput,
+} from '../core/novice/publish-state.js';
+import type {
+  CloudflareConfigView,
+  SaveCloudflareConfigResult,
+} from '../core/novice/cloudflare-pages.js';
+import type {
+  NovicePublishStateView,
+  PublishDeployCloudflareResult,
+  PublishDnsProbeResult,
+  PublishDomainResult,
+  PublishExportStaticZipResult,
+  PublishPreflightResult,
+  PublishRollbackResult,
+} from '../core/novice/publish-store.js';
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
 export interface RequirementEditInput { id?: string; text: string }
@@ -301,6 +356,16 @@ interface StudioApi {
   demoSubmitAnnotation(projectId: string, input: DemoAnnotationInput): Promise<SubmitDemoAnnotationResult>;
   demoRunAcceptance(projectId: string, input?: DemoAcceptanceInput): Promise<NoviceDemoStateView>;
   demoRevertSnapshot(projectId: string, id: string): Promise<RevertDemoSnapshotResult>;
+  publishGetCloudflareConfig(): Promise<CloudflareConfigView>;
+  publishSaveCloudflareConfig(input: PublishCloudflareConfigInput): Promise<SaveCloudflareConfigResult>;
+  publishClearCloudflareConfig(): Promise<CloudflareConfigView>;
+  publishGetState(projectId: string): Promise<NovicePublishStateView>;
+  publishRunPreflight(projectId: string): Promise<PublishPreflightResult>;
+  publishSaveDomain(projectId: string, input: PublishDomainInput): Promise<PublishDomainResult>;
+  publishProbeDns(projectId: string, input?: PublishDnsProbeInput): Promise<PublishDnsProbeResult>;
+  publishExportStaticZip(projectId: string): Promise<PublishExportStaticZipResult>;
+  publishDeployCloudflare(projectId: string, input: PublishDeployInput): Promise<PublishDeployCloudflareResult>;
+  publishRollback(projectId: string, input: PublishRollbackInput): Promise<PublishRollbackResult>;
   getBudgetGuard(): Promise<BudgetGuardStatus>;
   saveBudgetGuard(input: BudgetGuardPatch): Promise<BudgetGuardStatus>;
   chooseProject(): Promise<OpenResult>;
