@@ -29,6 +29,8 @@ import { ClaudeCliThinker, DEV_PERSONAL_ENV } from '../core/thinking/claude-cli.
 import { CodexThinker } from '../core/thinking/codex.js';
 import { RecentProjects } from '../core/app/recent.js';
 import { BudgetGuard } from '../core/app/budget-guard.js';
+import { EntryModeStore } from '../core/novice/entry-mode.js';
+import { listNoviceTemplates } from '../core/novice/template-catalog.js';
 import { DisclosureStore, buildDisclosure } from '../core/app/disclosure.js';
 import { AppStore } from '../core/app/app-store.js';
 import type { SecretVault } from '../core/app/secret-vault.js';
@@ -127,6 +129,7 @@ function getBudgetGuard(): BudgetGuard {
   }
   return budgetGuardSingleton;
 }
+const entryModeStore = () => new EntryModeStore(dataDir(), STORE_OPTS);
 function resolveBundledBinDir(): string | undefined {
   if (app.isPackaged) {
     return typeof process.resourcesPath === 'string' && process.resourcesPath
@@ -792,6 +795,12 @@ async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
 
 ipcMain.handle('env:detect', () => health());
 ipcMain.handle('novice:envSummary', () => noviceEnvSummary());
+ipcMain.handle('novice:getEntryMode', () => entryModeStore().getMode());
+ipcMain.handle('novice:setEntryMode', (_e, mode: unknown) => entryModeStore().setMode(mode));
+ipcMain.handle('novice:listTemplates', () => listNoviceTemplates());
+ipcMain.handle('novice:getRequirementDraft', (_e, projectId: unknown) => controllerFor(projectId).getRequirementDraft());
+ipcMain.handle('novice:saveRequirementDraft', (_e, projectId: unknown, patch: unknown) => controllerFor(projectId).saveRequirementDraft(patch));
+ipcMain.handle('novice:freezeRequirementSpec', (_e, projectId: unknown) => controllerFor(projectId).freezeRequirementSpec());
 ipcMain.handle('budget:get', () => getBudgetGuard().getStatus());
 ipcMain.handle('budget:save', (_e, input: unknown) => getBudgetGuard().updateConfig(input));
 ipcMain.handle('projects:listOpen', () => openProjects.listSummaries());

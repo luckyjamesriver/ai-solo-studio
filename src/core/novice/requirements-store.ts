@@ -1,0 +1,367 @@
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import {
+  RecordStore,
+  StateConflictError,
+  type CollectionDef,
+  type Stored,
+} from '../persistence/index.js';
+import { createOwnedDir, readOwnedFile, verifyOwnedDir } from '../persistence/owned-dir.js';
+import { writeWorktreeTextFile } from '../persistence/worktree-fs.js';
+import { isInsideRoot } from '../executor/path-guard.js';
+import {
+  applyRequirementDraftPatch,
+  buildBusinessPlanCard,
+  createDefaultRequirementDraft,
+  renderFrozenSpec,
+  RequirementDraftSchema,
+  validateRequirementDraftPatch,
+  type BusinessPlanCard,
+  type RequirementDraft,
+} from './requirements-schema.js';
+import { findNoviceTemplate, type NoviceTemplate } from './template-catalog.js';
+
+export const REQUIREMENTS_COLLECTION: CollectionDef<RequirementDraft> = {
+  name: 'requirements',
+  schemaVersion: 1,
+  schema: RequirementDraftSchema,
+};
+
+export const DEFAULT_REQUIREMENT_RECORD_ID = 'site-requirements';
+const REQUIREMENTS_RUN_ID = 'novice-requirements';
+const MAX_FROZEN_SPEC_BYTES = 2 * 1024 * 1024;
+
+export class RequirementFreezeBlockedError extends Error {
+  constructor(readonly blockingIssues: readonly string[]) {
+    super(
+      `无法冻结需求方案，仍有 ${blockingIssues.length} 项阻断问题未解决：\n${blockingIssues.map((i) => `- ${i}`).join('\n')}`,
+    );
+    this.name = 'RequirementFreezeBlockedError';
+  }
+}
+
+export class RequirementFrozenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RequirementFrozenError';
+  }
+}
+
+export class RequirementPathEscapeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RequirementPathEscapeError';
+  }
+}
+
+export interface RequirementsStoreOptions {
+  projectRoot: string;
+  /**
+   * 复用调用方（如 TaskController.openRecordStore）已打开的同一个 RecordStore，
+   * 严禁单独再打开第二个 RecordStore 造成目录租约锁冲突。
+   */
+  getRecordStore: () => Promise<RecordStore>;
+  recordId?: string;
+}
+
+export interface RequirementDraftView {
+  draft: RequirementDraft;
+  revision: number;
+  businessPlanCard: BusinessPlanCard;
+  selectedTemplate: NoviceTemplate | null;
+}
+
+export interface FreezeRequirementResult {
+  ok: true;
+  draft: RequirementDraft;
+  revision: number;
+  businessPlanCard: BusinessPlanCard;
+  frozenVersion: string;
+  frozenAt: string;
+  specJsonRelativePath: string;
+  specMdRelativePath: string;
+  specJsonSha256: string;
+  specMdSha256: string;
+}
+
+function isEnoent(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+function toView(stored: Stored<RequirementDraft>): RequirementDraftView {
+  const selectedTemplate = findNoviceTemplate(stored.value.step4.templateId);
+  return {
+    draft: stored.value,
+    revision: stored.revision,
+    businessPlanCard: buildBusinessPlanCard(stored.value, selectedTemplate),
+    selectedTemplate,
+  };
+}
+
+function computeNextFrozenVersion(draft: RequirementDraft): string {
+  const count = draft.step6.frozenHistory.length;
+  return count === 0 ? 'v1.0' : `v1.${count}`;
+}
+
+async function assertFrozenTargetSafeAndAbsent(leafDir: string, fileName: string): Promise<string> {
+  if (fileName.includes('/') || fileName.includes('\\') || fileName === '.' || fileName === '..') {
+    throw new RequirementPathEscapeError(`非法的冻结规格文件名：${fileName}`);
+  }
+  const target = path.join(leafDir, fileName);
+  try {
+    const st = await fsp.lstat(target);
+    if (st.isSymbolicLink()) {
+      throw new RequirementPathEscapeError(`拒绝写入：目标规格文件是符号链接（docs/requirements/${fileName}），禁止越出授权目录。`);
+    }
+    if (!st.isFile()) {
+      throw new RequirementPathEscapeError(`拒绝写入：目标路径不是普通文件（docs/requirements/${fileName}）。`);
+    }
+    if (st.nlink > 1) {
+      throw new RequirementPathEscapeError(`拒绝写入：目标规格文件存在硬链接（docs/requirements/${fileName}）。`);
+    }
+    throw new RequirementFrozenError(
+      `拒绝静默覆盖已存在的冻结规格文件：docs/requirements/${fileName}。请保留历史冻结证据并通过显式修订生成新版本。`,
+    );
+  } catch (err) {
+    if (isEnoent(err)) return target;
+    throw err;
+  }
+}
+
+/**
+ * 新手建站 6 步需求向导持久化与受控冻结落盘服务（N2A）：
+ * - 草稿读写 100% 经项目 RecordStore（`.studio/records/requirements/`），与 TaskController 共享同一租约锁；
+ * - 冻结落盘 `<projectRoot>/docs/requirements/spec.v1.0.{json,md}` 经由 `owned-dir` 与 `worktree-fs` 原子写入，
+ *   做物理路径与符号链接防逃逸校验并二次读盘校验 SHA-256。
+ */
+export class RequirementsStore {
+  private readonly projectRoot: string;
+  private readonly getRecordStore: () => Promise<RecordStore>;
+  private readonly recordId: string;
+  private gate: Promise<void> = Promise.resolve();
+
+  constructor(opts: RequirementsStoreOptions) {
+    this.projectRoot = opts.projectRoot;
+    this.getRecordStore = opts.getRecordStore;
+    this.recordId = opts.recordId ?? DEFAULT_REQUIREMENT_RECORD_ID;
+  }
+
+  private withGate<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.gate.then(fn, fn);
+    this.gate = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async loadOrCreateLocked(now: Date): Promise<{ store: RecordStore; stored: Stored<RequirementDraft> }> {
+    const store = await this.getRecordStore();
+    const repo = store.repo(REQUIREMENTS_COLLECTION);
+    const existing = await repo.get(this.recordId);
+    if (existing) {
+      return { store, stored: existing };
+    }
+    const initial = createDefaultRequirementDraft(now);
+    const committed = await repo.commit(
+      this.recordId,
+      {
+        runId: REQUIREMENTS_RUN_ID,
+        attemptId: RecordStore.newAttemptId(),
+        expectedRevision: 0,
+        note: 'requirements_init',
+      },
+      initial,
+    );
+    if (committed.ok) {
+      return {
+        store,
+        stored: { id: this.recordId, value: committed.value, revision: committed.revision },
+      };
+    }
+    if (committed.reason === 'conflict') {
+      const raced = await repo.get(this.recordId);
+      if (raced) return { store, stored: raced };
+      throw new StateConflictError(REQUIREMENTS_COLLECTION.name, this.recordId, committed.expected, committed.actual);
+    }
+    throw new Error('初始化需求草稿失败：记录运行身份已过期。');
+  }
+
+  async getOrCreateDraft(now: Date = new Date()): Promise<RequirementDraftView> {
+    return this.withGate(async () => {
+      const { stored } = await this.loadOrCreateLocked(now);
+      return toView(stored);
+    });
+  }
+
+  async saveDraftPatch(rawPatch: unknown, now: Date = new Date()): Promise<RequirementDraftView> {
+    const patch = validateRequirementDraftPatch(rawPatch);
+    return this.withGate(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const wasApproved = stored.value.step6.status === 'approved';
+      const prevVersion = stored.value.step6.frozenVersion;
+      const nextDraft = applyRequirementDraftPatch(stored.value, patch, now);
+      const repo = store.repo(REQUIREMENTS_COLLECTION);
+      const outcome = await repo.commit(
+        this.recordId,
+        {
+          runId: REQUIREMENTS_RUN_ID,
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: stored.revision,
+          note: wasApproved ? 'requirements_reopen' : 'requirements_patch',
+        },
+        nextDraft,
+      );
+      if (!outcome.ok) {
+        if (outcome.reason === 'conflict') {
+          throw new StateConflictError(REQUIREMENTS_COLLECTION.name, this.recordId, outcome.expected, outcome.actual);
+        }
+        throw new Error('保存需求草稿失败：记录运行身份已过期。');
+      }
+      if (wasApproved) {
+        await store.appendEvent('requirements_reopened', {
+          recordId: this.recordId,
+          previousVersion: prevVersion,
+          reopenedAt: now.toISOString(),
+          ...(patch.revisionReason?.trim() ? { revisionReason: patch.revisionReason.trim() } : {}),
+        });
+      }
+      return toView({
+        id: this.recordId,
+        value: outcome.value,
+        revision: outcome.revision,
+      });
+    });
+  }
+
+  async freezeSpec(now: Date = new Date()): Promise<FreezeRequirementResult> {
+    return this.withGate(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const current = stored.value;
+
+      if (current.step6.status === 'approved') {
+        throw new RequirementFrozenError(
+          `当前需求方案已冻结（${current.step6.frozenVersion ?? 'v1.0'}），不可重复覆盖已冻结规格文件；如需修订，请先显式开启修订模式后再冻结新版本。`,
+        );
+      }
+
+      const template = findNoviceTemplate(current.step4.templateId);
+      const planCard = buildBusinessPlanCard(current, template);
+      if (!planCard.canFreeze || !template) {
+        throw new RequirementFreezeBlockedError(planCard.blockingIssues);
+      }
+
+      const nextVersion = computeNextFrozenVersion(current);
+      const frozenAt = now.toISOString();
+      const rendered = renderFrozenSpec(current, template, { version: nextVersion, frozenAt });
+      const jsonFileName = `spec.${nextVersion}.json`;
+      const mdFileName = `spec.${nextVersion}.md`;
+      const specJsonRelativePath = `docs/requirements/${jsonFileName}`;
+      const specMdRelativePath = `docs/requirements/${mdFileName}`;
+
+      // 物理路径与符号链接防逃逸校验：逐级校验 docs 与 docs/requirements，严禁越出 <projectRoot>/docs/requirements
+      let realProjectRoot: string;
+      try {
+        realProjectRoot = await fsp.realpath(this.projectRoot);
+      } catch (err) {
+        throw new RequirementPathEscapeError(`无法解析项目物理根目录：${(err as Error).message}`);
+      }
+      const expectedLeafDir = path.join(realProjectRoot, 'docs', 'requirements');
+
+      let owned;
+      try {
+        owned = await createOwnedDir(realProjectRoot, path.join('docs', 'requirements'));
+      } catch (err) {
+        throw new RequirementPathEscapeError(
+          `拒绝冻结落盘：docs/requirements 路径安全校验失败（${(err as Error).message}）`,
+        );
+      }
+      const leafDir = owned.chain[owned.chain.length - 1]!.path;
+      if (leafDir !== expectedLeafDir || !isInsideRoot(leafDir, realProjectRoot)) {
+        throw new RequirementPathEscapeError('拒绝冻结落盘：目标目录真实路径偏离项目 docs/requirements 边界。');
+      }
+
+      // 写入前双目标预检：任一目标是符号链接、非普通文件或已存在冻结文件时整体拒绝，不留半成品
+      const jsonTarget = await assertFrozenTargetSafeAndAbsent(leafDir, jsonFileName);
+      const mdTarget = await assertFrozenTargetSafeAndAbsent(leafDir, mdFileName);
+
+      try {
+        await writeWorktreeTextFile(jsonTarget, rendered.jsonText, { allowedRoots: [leafDir] });
+        await writeWorktreeTextFile(mdTarget, rendered.mdText, { allowedRoots: [leafDir] });
+      } catch (err) {
+        throw new RequirementPathEscapeError(`冻结规格原子写入失败：${(err as Error).message}`);
+      }
+
+      const postProblem = await verifyOwnedDir(owned);
+      if (postProblem) {
+        throw new RequirementPathEscapeError(`冻结写入后目录安全复核失败：${postProblem.detail}`);
+      }
+
+      // 二次读盘核验真实字节 SHA-256，确保落盘文件与记录指纹完全一致
+      const [diskJson, diskMd] = await Promise.all([
+        readOwnedFile(owned, jsonFileName, { maxBytes: MAX_FROZEN_SPEC_BYTES }),
+        readOwnedFile(owned, mdFileName, { maxBytes: MAX_FROZEN_SPEC_BYTES }),
+      ]);
+      if (diskJson.sha256 !== rendered.specJsonSha256 || diskMd.sha256 !== rendered.specMdSha256) {
+        throw new Error('冻结规格落盘后 SHA-256 校验不一致，已中止状态流转。');
+      }
+
+      const approvedDraft: RequirementDraft = RequirementDraftSchema.parse({
+        ...current,
+        currentStep: 6,
+        step6: {
+          ...current.step6,
+          status: 'approved',
+          frozenVersion: nextVersion,
+          frozenAt,
+          specJsonSha256: rendered.specJsonSha256,
+          specMdSha256: rendered.specMdSha256,
+        },
+        updatedAt: frozenAt,
+      });
+
+      const repo = store.repo(REQUIREMENTS_COLLECTION);
+      const committed = await repo.commit(
+        this.recordId,
+        {
+          runId: REQUIREMENTS_RUN_ID,
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: stored.revision,
+          note: 'requirements_freeze',
+        },
+        approvedDraft,
+      );
+      if (!committed.ok) {
+        if (committed.reason === 'conflict') {
+          throw new StateConflictError(REQUIREMENTS_COLLECTION.name, this.recordId, committed.expected, committed.actual);
+        }
+        throw new Error('更新冻结状态失败：记录运行身份已过期。');
+      }
+
+      await store.appendEvent('requirements_frozen', {
+        recordId: this.recordId,
+        version: nextVersion,
+        frozenAt,
+        specJsonRelativePath,
+        specMdRelativePath,
+        specJsonSha256: rendered.specJsonSha256,
+        specMdSha256: rendered.specMdSha256,
+        templateId: template.id,
+        templateLicense: template.license,
+      });
+
+      return {
+        ok: true,
+        draft: committed.value,
+        revision: committed.revision,
+        businessPlanCard: buildBusinessPlanCard(committed.value, template),
+        frozenVersion: nextVersion,
+        frozenAt,
+        specJsonRelativePath,
+        specMdRelativePath,
+        specJsonSha256: rendered.specJsonSha256,
+        specMdSha256: rendered.specMdSha256,
+      };
+    });
+  }
+}

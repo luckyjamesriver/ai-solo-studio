@@ -4,6 +4,12 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 const api = {
   detectEnvironment: () => ipcRenderer.invoke('env:detect'),
   getNoviceEnvSummary: () => ipcRenderer.invoke('novice:envSummary'),
+  getEntryMode: () => ipcRenderer.invoke('novice:getEntryMode'),
+  setEntryMode: (mode: string) => ipcRenderer.invoke('novice:setEntryMode', mode),
+  listNoviceTemplates: () => ipcRenderer.invoke('novice:listTemplates'),
+  getRequirementDraft: (projectId: string) => ipcRenderer.invoke('novice:getRequirementDraft', projectId),
+  saveRequirementDraft: (projectId: string, patch: RequirementDraftPatchInput) => ipcRenderer.invoke('novice:saveRequirementDraft', projectId, patch),
+  freezeRequirementSpec: (projectId: string) => ipcRenderer.invoke('novice:freezeRequirementSpec', projectId),
   getBudgetGuard: () => ipcRenderer.invoke('budget:get'),
   saveBudgetGuard: (input: BudgetGuardPatchInput) => ipcRenderer.invoke('budget:save', input),
   chooseProject: () => ipcRenderer.invoke('project:choose'),
@@ -138,6 +144,71 @@ interface BudgetGuardPatchInput {
   monthlyLimitCny?: number;
   monthlyRequestLimit?: number | null;
   warnThresholdRatio?: number;
+}
+
+interface RequirementOpenQuestionInput {
+  id: string;
+  question: string;
+  blocking: boolean;
+  answer?: string;
+}
+
+interface RequirementAssumptionInput {
+  id: string;
+  statement: string;
+  confirmed: boolean;
+}
+
+interface RequirementDraftPatchInput {
+  currentStep?: number;
+  reopenForRevision?: boolean;
+  revisionReason?: string;
+  step1?: {
+    siteName?: string;
+    oneLinePositioning?: string;
+    siteType?: 'showcase' | 'portfolio' | 'studio' | 'landing' | 'blog';
+    coreGoals?: string[];
+    targetVisitors?: string;
+    successCriteria?: string;
+  };
+  step2?: {
+    visitorRoles?: string[];
+    primaryDevices?: ('mobile' | 'desktop' | 'tablet')[];
+    coreUserJourney?: string;
+    contactFormEnabled?: boolean;
+    contactFormDelivery?: string;
+    involvesTransactionsOrAdmin?: boolean;
+    transactionOrAdminNote?: string;
+  };
+  step3?: {
+    pages?: string[];
+    mustHaveFeatures?: string[];
+    niceToHaveFeatures?: string[];
+    outOfScope?: string[];
+    acceptanceChecklist?: string[];
+  };
+  step4?: {
+    visualStyle?: string;
+    colorTone?: 'light' | 'dark' | 'auto';
+    templateId?: string | null;
+    copyAssetsStatus?: 'ready' | 'partial' | 'ai_placeholder';
+    imageAssetsStatus?: 'ready' | 'partial' | 'ai_placeholder';
+    brandNotes?: string;
+  };
+  step5?: {
+    deployPlatform?: 'cloudflare_pages';
+    staticZipFallback?: boolean;
+    customDomainPlan?: 'have_domain' | 'buy_later' | 'subdomain_only';
+    customDomainName?: string;
+    mainlandChinaAccessConcern?: boolean;
+    budgetPreference?: string;
+    maintenancePreference?: string;
+    privacyAndDataNote?: string;
+  };
+  step6?: {
+    openQuestions?: RequirementOpenQuestionInput[];
+    assumptions?: RequirementAssumptionInput[];
+  };
 }
 
 interface SaveProgressEvent {
