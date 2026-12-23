@@ -26,8 +26,8 @@ export const SOP_BLUEPRINTS: SopBlueprint[] = [
       '必须包含本地数据容灾备份 (.json/.sqlite)',
     ],
     standardPhases: [
-      { step: 1, title: '用户极简交互蓝图', owner: 'Claude (架构规划)' },
-      { step: 2, title: '系统原生 API 与合规把关', owner: 'ChatGPT (技术评审)' },
+      { step: 1, title: '用户极简交互蓝图', owner: '首席 AI (架构规划)' },
+      { step: 2, title: '系统原生 API 与合规把关', owner: '独立复核 AI (技术评审)' },
       { step: 3, title: '骨架搭建与本地存储持久化', owner: 'CLI 施工队' },
       { step: 4, title: '核心交互逻辑与快捷键监听', owner: 'CLI 施工队' },
       { step: 5, title: '无网离线测试与门禁交付', owner: '客观门禁引擎' },
@@ -46,8 +46,8 @@ export const SOP_BLUEPRINTS: SopBlueprint[] = [
       '清晰的价值主张 (Hero) 与行动号召 (CTA)',
     ],
     standardPhases: [
-      { step: 1, title: '价值主张与文案架构梳理', owner: 'Claude (架构规划)' },
-      { step: 2, title: '响应式排版与性能瓶颈评审', owner: 'ChatGPT (技术评审)' },
+      { step: 1, title: '价值主张与文案架构梳理', owner: '首席 AI (架构规划)' },
+      { step: 2, title: '响应式排版与性能瓶颈评审', owner: '独立复核 AI (技术评审)' },
       { step: 3, title: '响应式框架搭设', owner: 'CLI 施工队' },
       { step: 4, title: '转化组件与表单交互实现', owner: 'CLI 施工队' },
       { step: 5, title: '性能优化与门禁体检', owner: '客观门禁引擎' },
@@ -66,8 +66,8 @@ export const SOP_BLUEPRINTS: SopBlueprint[] = [
       '开箱即用，依赖最少化',
     ],
     standardPhases: [
-      { step: 1, title: '输入输出数据格式契约定义', owner: 'Claude (架构规划)' },
-      { step: 2, title: '异常数据与脏数据容错评审', owner: 'ChatGPT (技术评审)' },
+      { step: 1, title: '输入输出数据格式契约定义', owner: '首席 AI (架构规划)' },
+      { step: 2, title: '异常数据与脏数据容错评审', owner: '独立复核 AI (技术评审)' },
       { step: 3, title: '核心批处理解析脚本编写', owner: 'CLI 施工队' },
       { step: 4, title: '边界异常测试与空值自检', owner: 'CLI 施工队' },
       { step: 5, title: '一键运行 CLI 封装与门禁交付', owner: '客观门禁引擎' },

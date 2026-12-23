@@ -30,9 +30,11 @@ import type { SaveProgressEvent, Task } from '../task/model.js';
 import type { Thinker } from '../thinking/types.js';
 import {
   buildSameAiNotice,
-  type AiProviderId,
+  isConcreteChannelId,
+  type AiChannelId,
   type AiSettingsStore,
   type ProjectRolesView,
+  type VerifiedAiChannel,
   type VerifiedExecutorOption,
 } from './ai-settings.js';
 import { buildTaskView, extraDirKey, type TaskView } from './task-view.js';
@@ -100,12 +102,12 @@ export interface ControllerOptions {
   makeThinkers?: (preset: DiscussionPreset) => ResolvedThinkerSet;
   /** 是否开启开发者预设（STUDIO_DEV_PERSONAL_CLAUDE=1 且未打包） */
   devPersonalEnabled?: boolean;
-  /** 全局/项目 AI 角色配置（阶段 5b） */
+  /** 全局/项目 AI 角色配置 */
   aiSettings?: AiSettingsStore;
-  /** 当前接入 AI 的可用状态 */
-  getAiAvailability?: () => Promise<{ codexAvailable: boolean; claudeAvailable: boolean }>;
-  /** 按思考者标识（codex / claude）构建 Thinker */
-  makeThinkerByProvider?: (provider: AiProviderId, model?: string) => Thinker;
+  /** 获取当前统一 AI 通道池（含可思考与可执行通道） */
+  getVerifiedChannels?: (opts?: { strict?: boolean }) => Promise<VerifiedAiChannel[]>;
+  /** 按统一通道 ID（codex / api:<id> / sub:<cliId>）构建 Thinker */
+  makeThinkerByChannel?: (channelId: AiChannelId) => Thinker | Promise<Thinker>;
   /** 动态按执行者编号构造真实 Executor（含 API Agent 与独立沙箱运行器） */
   resolveExecutor?: (executorId?: string) => Promise<ResolvedExecutor>;
   /** 当选定非 Codex 执行体或外部交接时使用的独立受限检查沙箱兜底（阶段 8C） */
@@ -157,10 +159,12 @@ export class TaskController {
       ...(this.o.devPersonalEnabled ? { devPersonalEnabled: true } : {}),
       ...(this.o.makeThinkers ? { makeThinkers: this.o.makeThinkers } : {}),
       ...(this.o.aiSettings ? { aiSettings: this.o.aiSettings } : {}),
-      ...(this.o.getAiAvailability
-        ? { getClaudeAvailability: async () => (await this.o.getAiAvailability!()).claudeAvailable }
-        : {}),
-      ...(this.o.makeThinkerByProvider ? { makeThinkerByProvider: this.o.makeThinkerByProvider } : {}),
+      ...(this.o.getVerifiedChannels
+        ? { getVerifiedChannels: () => this.o.getVerifiedChannels!() }
+        : this.o.getVerifiedExecutors
+          ? { getVerifiedChannels: () => this.o.getVerifiedExecutors!() }
+          : {}),
+      ...(this.o.makeThinkerByChannel ? { makeThinkerByChannel: this.o.makeThinkerByChannel } : {}),
     });
     return this.discussion;
   }
@@ -313,17 +317,16 @@ export class TaskController {
   async setTaskExecutor(id: unknown, executorId: unknown): Promise<TaskView> {
     const tid = this.checkArg(TASK_ID, id);
     if (this.active.has(tid)) throw new Error('只有未开工的任务才能切换执行者。');
-    if (
-      typeof executorId !== 'string' ||
-      (executorId !== 'codex' &&
-        !/^api:[a-z0-9_-]{1,48}$/.test(executorId) &&
-        !/^sub:(?:claude_cli|agy|cursor)$/.test(executorId))
-    ) {
+    if (!isConcreteChannelId(executorId)) {
       throw new Error('无效的执行者编号。');
     }
     const updated = await this.withTaskOp(tid, async () => {
-      const verified = this.o.getVerifiedExecutors ? await this.o.getVerifiedExecutors() : [];
-      const hit = verified.find((v) => v.id === executorId);
+      const verified = this.o.getVerifiedExecutors
+        ? await this.o.getVerifiedExecutors()
+        : this.o.getVerifiedChannels
+          ? (await this.o.getVerifiedChannels()).filter((c) => c.canExecute)
+          : [];
+      const hit = verified.find((v) => v.id === executorId && v.canExecute);
       if (!hit) {
         throw new Error('所选执行者尚未通过连接测试或已不可用，请先在「设置 → AI 与角色」完成连接测试。');
       }
@@ -1124,54 +1127,49 @@ export class TaskController {
     return readProjectBriefView(this.o.repo);
   }
 
-  private async verifiedExecutorList(codexAvailable = true): Promise<VerifiedExecutorOption[]> {
+  private async verifiedChannelList(): Promise<VerifiedAiChannel[]> {
+    if (this.o.getVerifiedChannels) return this.o.getVerifiedChannels();
     if (this.o.getVerifiedExecutors) return this.o.getVerifiedExecutors();
-    return codexAvailable ? [{ id: 'codex', label: 'Codex（本机）', kind: 'codex', officialEndpoint: true }] : [];
+    return [{ id: 'codex', label: 'Codex（本机）', kind: 'codex', canThink: true, canExecute: true, officialEndpoint: true }];
   }
 
   async getProjectRoles(): Promise<ProjectRolesView> {
     if (!this.o.aiSettings) throw new Error('当前环境未启用 AI 角色设置。');
-    const avail = this.o.getAiAvailability
-      ? await this.o.getAiAvailability()
-      : { codexAvailable: true, claudeAvailable: true };
-    const verifiedExecutors = await this.verifiedExecutorList(avail.codexAvailable);
+    const verifiedChannels = await this.verifiedChannelList();
+    const verifiedExecutors = verifiedChannels.filter((c) => c.canExecute);
+    const codexAvailable = verifiedChannels.some((c) => c.id === 'codex');
     const [cfg, globalRoles, effective, projExec, effectiveExecutor] = await Promise.all([
       this.o.aiSettings.getProjectRoles(this.o.repo),
       this.o.aiSettings.getGlobalRoles(),
-      this.o.aiSettings.resolveEffectiveRoles(this.o.repo, avail),
+      this.o.aiSettings.resolveEffectiveRoles(this.o.repo, verifiedChannels),
       this.o.aiSettings.getProjectExecutor(this.o.repo),
-      this.o.aiSettings.resolveEffectiveExecutor(this.o.repo, verifiedExecutors),
+      this.o.aiSettings.resolveEffectiveExecutor(this.o.repo, verifiedChannels),
     ]);
     return {
       ...cfg,
       globalRoles,
       effective,
-      codexAvailable: avail.codexAvailable,
-      claudeAvailable: avail.claudeAvailable,
-      sameAiNotice: buildSameAiNotice(cfg.chief, cfg.reviewer),
+      codexAvailable,
+      sameAiNotice: buildSameAiNotice(cfg.chief, cfg.reviewer, verifiedChannels),
       executorMode: projExec.mode,
       projectExecutor: projExec.executor,
       effectiveExecutor,
+      verifiedChannels,
       verifiedExecutors,
     };
   }
 
   async saveProjectRoles(mode: unknown, chief: unknown, reviewer: unknown): Promise<ProjectRolesView> {
     if (!this.o.aiSettings) throw new Error('当前环境未启用 AI 角色设置。');
-    const avail = this.o.getAiAvailability
-      ? await this.o.getAiAvailability()
-      : { codexAvailable: true, claudeAvailable: true };
-    await this.o.aiSettings.saveProjectRoles(this.o.repo, { mode, chief, reviewer }, avail);
+    const verifiedChannels = await this.verifiedChannelList();
+    await this.o.aiSettings.saveProjectRoles(this.o.repo, { mode, chief, reviewer }, verifiedChannels);
     return this.getProjectRoles();
   }
 
   async saveProjectExecutor(mode: unknown, executorId: unknown): Promise<ProjectRolesView> {
     if (!this.o.aiSettings) throw new Error('当前环境未启用 AI 角色设置。');
-    const avail = this.o.getAiAvailability
-      ? await this.o.getAiAvailability()
-      : { codexAvailable: true, claudeAvailable: true };
-    const verifiedExecutors = await this.verifiedExecutorList(avail.codexAvailable);
-    await this.o.aiSettings.saveProjectExecutor(this.o.repo, mode, executorId, verifiedExecutors);
+    const verifiedChannels = await this.verifiedChannelList();
+    await this.o.aiSettings.saveProjectExecutor(this.o.repo, mode, executorId, verifiedChannels);
     return this.getProjectRoles();
   }
 

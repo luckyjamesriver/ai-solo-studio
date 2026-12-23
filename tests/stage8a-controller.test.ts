@@ -11,7 +11,7 @@ import {
   AiSettingsStore,
   buildVerifiedExecutorOptions,
 } from '../src/core/app/ai-settings.js';
-import type { SecretVault } from '../src/core/app/claude-key.js';
+import type { SecretVault } from '../src/core/app/secret-vault.js';
 import { buildDisclosure } from '../src/core/app/disclosure.js';
 import { TaskPrefs } from '../src/core/app/prefs.js';
 import { ProviderProfileStore } from '../src/core/app/provider-profiles.js';
@@ -229,7 +229,6 @@ describe('阶段 8A 提交③ · 执行者设置持久化、控制器解析、�
       pickDirectory: async () => null,
       prefs: new TaskPrefs(dataDir),
       aiSettings,
-      getAiAvailability: async () => ({ codexAvailable: true, claudeAvailable: false }),
       getVerifiedExecutors: async () =>
         buildVerifiedExecutorOptions(true, await providers.listProfiles()),
       resolveExecutor: async (executorId) => {
@@ -287,7 +286,6 @@ describe('阶段 8A 提交③ · 执行者设置持久化、控制器解析、�
     // buildDisclosure 动态列出接入并测通的 API 服务
     const disc = buildDisclosure({
       codexInstalled: false,
-      claudeApiConfigured: false,
       devPersonalClaude: false,
       apiServices: [
         { name: 'DeepSeek（deepseek-chat）', role: '在施工阶段作为执行者修改任务副本中的代码' },
@@ -339,14 +337,17 @@ describe('阶段 8A 提交③ · 执行者设置持久化、控制器解析、�
         env: null,
         aiSettings: {
           codex: { available: true, statusLabel: '可用', detail: 'ok' },
-          claudeKey: { configured: false, available: false, last4: null, verifiedAt: null, unavailableReason: null },
-          roles: { chief: 'codex', reviewer: 'none', claudeModel: 'claude-opus-5-5' },
+          roles: { chief: 'codex', reviewer: 'none' },
           sameAiNotice: null,
-          availableClaudeModels: ['claude-opus-5-5'],
           defaultExecutor: 'api:deepseek_11111111',
+          verifiedChannels: [
+            { id: 'codex', label: 'Codex（本机）', kind: 'codex', canThink: true, canExecute: true, officialEndpoint: true },
+            { id: 'api:deepseek_11111111', label: 'DeepSeek · deepseek-chat（API）', kind: 'api', canThink: true, canExecute: true, officialEndpoint: true },
+            { id: 'api:qwen_22222222', label: '通义千问 Qwen · chat-only（API）', kind: 'api', canThink: true, canExecute: false, officialEndpoint: true },
+          ],
           verifiedExecutors: [
-            { id: 'codex', label: 'Codex（本机）', kind: 'codex', officialEndpoint: true },
-            { id: 'api:deepseek_11111111', label: 'DeepSeek · deepseek-chat（API）', kind: 'api', officialEndpoint: true },
+            { id: 'codex', label: 'Codex（本机）', kind: 'codex', canThink: true, canExecute: true, officialEndpoint: true },
+            { id: 'api:deepseek_11111111', label: 'DeepSeek · deepseek-chat（API）', kind: 'api', canThink: true, canExecute: true, officialEndpoint: true },
           ],
           providerProfiles: [readyProfile, chatOnlyProfile],
         },
@@ -361,8 +362,8 @@ describe('阶段 8A 提交③ · 执行者设置持久化、控制器解析、�
     expect(globalSelect).toContain('value="codex"');
     expect(globalSelect).toContain('value="api:deepseek_11111111"');
     expect(globalSelect).not.toContain('qwen_22222222');
-    expect(settingsHtml).toContain('仅支持对话');
-    expect(settingsHtml).toContain('可执行者');
+    expect(settingsHtml).toContain('仅可思考');
+    expect(settingsHtml).toContain('可执行');
     expect(settingsHtml).toContain('尾号 4321');
 
     const baseTaskView = {

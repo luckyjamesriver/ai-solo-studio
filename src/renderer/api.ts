@@ -86,10 +86,10 @@ export type {
   SaveHistoryView,
   UndoConfirmView,
 } from '../core/acceptance/history.js';
-export type { ClaudeKeySaveResult, ClaudeKeyStatus, ClaudeKeyValidationCategory } from '../core/app/claude-key.js';
 export type {
-  AiProviderId,
+  AiChannelId,
   ChiefRoleChoice,
+  ConcreteAiChannelId,
   EffectiveExecutorResult,
   EffectiveRolesResult,
   GlobalAiRoles,
@@ -98,6 +98,7 @@ export type {
   ProjectRoleMode,
   ProjectRolesView,
   ReviewerRoleChoice,
+  VerifiedAiChannel,
   VerifiedExecutorOption,
 } from '../core/app/ai-settings.js';
 export type { ApiProtocol, ApiProviderPreset, BuiltinApiProviderId } from '../core/executor/api/catalog.js';
@@ -142,7 +143,6 @@ export type {
   ReviewRecordSnapshot,
   StepName,
 } from '../core/thinking/flow/index.js';
-import type { ClaudeKeySaveResult, ClaudeKeyStatus } from '../core/app/claude-key.js';
 import type { GlobalAiSettingsView, ProjectRolesView } from '../core/app/ai-settings.js';
 import type { ApiProviderPreset } from '../core/executor/api/catalog.js';
 import type { ProviderProfileView, SaveProviderProfileResult } from '../core/app/provider-profiles.js';
@@ -211,10 +211,6 @@ interface StudioApi {
   getSaveHistory(projectId: string): Promise<SaveHistoryView>;
   undoFromHistory(projectId: string, id: string): Promise<UndoHistoryResult>;
   revealProject(): Promise<void>;
-  openChatGPTCompanion(): Promise<{ ok: boolean; status: { isOpen: boolean; url: string; authStatus: 'LIVE_LOGIN_NOT_VERIFIED'; lastLoadError?: string | null; lastBlockedUrl?: string | null } }>;
-  closeChatGPTCompanion(): Promise<{ ok: boolean }>;
-  getChatGPTCompanionStatus(): Promise<{ isOpen: boolean; url: string; authStatus: 'LIVE_LOGIN_NOT_VERIFIED'; lastLoadError?: string | null; lastBlockedUrl?: string | null }>;
-  openChatGPTInSystemBrowser(): Promise<{ ok: boolean }>;
   onSaveProgress(listener: (ev: SaveProgressEvent) => void): () => void;
   detectEnvironment(): Promise<HealthReport>;
   getNoviceEnvSummary(): Promise<NoviceEnvSummary>;
@@ -235,11 +231,8 @@ interface StudioApi {
   initProject(consent: boolean): Promise<OpenResult>;
   getDisclosure(): Promise<DisclosureState>;
   acceptDisclosure(): Promise<DisclosureState>;
-  getClaudeKeyStatus(): Promise<ClaudeKeyStatus>;
-  saveClaudeKey(secret: string): Promise<ClaudeKeySaveResult>;
-  deleteClaudeKey(): Promise<ClaudeKeyStatus>;
   getAiSettings(): Promise<GlobalAiSettingsView>;
-  saveAiRoles(chief: string, reviewer: string, model: string): Promise<GlobalAiSettingsView>;
+  saveAiRoles(chief: string, reviewer: string): Promise<GlobalAiSettingsView>;
   listProviderCatalog(): Promise<readonly ApiProviderPreset[]>;
   listProviderProfiles(): Promise<ProviderProfileView[]>;
   fetchProviderModels(input: { presetId: string; endpoint: string; secret?: string; savedId?: string }): Promise<{ ok: boolean; models?: string[]; message?: string }>;

@@ -15,18 +15,6 @@ export interface ExternalServiceConfig {
 }
 
 export const APPROVED_EXTERNAL_SERVICES = {
-  chatgpt: {
-    id: 'chatgpt',
-    name: 'ChatGPT Official Web',
-    url: 'https://chatgpt.com',
-    allowedOrigins: [
-      'https://chatgpt.com',
-      'https://auth0.openai.com',
-      'https://login.live.com',
-      'https://appleid.apple.com',
-      'https://accounts.google.com',
-    ],
-  },
   deepseek: {
     id: 'deepseek',
     name: 'DeepSeek Open Platform',
@@ -38,7 +26,6 @@ export const APPROVED_EXTERNAL_SERVICES = {
   },
 } as const;
 
-export const CHATGPT_WEB_URL = APPROVED_EXTERNAL_SERVICES.chatgpt.url;
 export const DEEPSEEK_PLATFORM_URL = APPROVED_EXTERNAL_SERVICES.deepseek.url;
 export const DEEPSEEK_API_ENDPOINT = 'https://api.deepseek.com';
 

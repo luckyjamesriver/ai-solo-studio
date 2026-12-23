@@ -52,8 +52,22 @@ export interface ModelTurnRequest {
   estimatedCostCny?: number;
 }
 
+export interface ModelTurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+}
+
 export type ModelTurnResponse =
-  | { ok: true; text: string; toolCalls: AgentToolCall[]; reasoningContent?: string; stopReason?: string }
+  | {
+      ok: true;
+      text: string;
+      toolCalls: AgentToolCall[];
+      reasoningContent?: string;
+      stopReason?: string;
+      model?: string;
+      usage?: ModelTurnUsage;
+    }
   | { ok: false; category: ApiErrorCategory; status?: number; message: string };
 
 export type ProviderConnectionTestResult =
@@ -217,12 +231,21 @@ function decodeOpenAiResponse(json: Record<string, unknown>, secret?: string | n
       };
     })
     .filter((x): x is AgentToolCall => x !== null);
+  const rawUsage = json.usage as Record<string, unknown> | undefined;
+  const inputTokens = typeof rawUsage?.prompt_tokens === 'number' && Number.isFinite(rawUsage.prompt_tokens) ? rawUsage.prompt_tokens : undefined;
+  const outputTokens = typeof rawUsage?.completion_tokens === 'number' && Number.isFinite(rawUsage.completion_tokens) ? rawUsage.completion_tokens : undefined;
+  const usage: ModelTurnUsage | undefined =
+    inputTokens !== undefined || outputTokens !== undefined
+      ? { ...(inputTokens !== undefined ? { inputTokens } : {}), ...(outputTokens !== undefined ? { outputTokens } : {}) }
+      : undefined;
   return {
     ok: true,
     text,
     toolCalls,
     ...(reasoningContent !== undefined ? { reasoningContent } : {}),
     ...(typeof first?.finish_reason === 'string' ? { stopReason: first.finish_reason } : {}),
+    ...(typeof json.model === 'string' && json.model ? { model: json.model } : {}),
+    ...(usage ? { usage } : {}),
   };
 }
 
@@ -278,11 +301,25 @@ function decodeAnthropicResponse(json: Record<string, unknown>, secret?: string 
       });
     }
   }
+  const rawUsage = json.usage as Record<string, unknown> | undefined;
+  const inputTokens = typeof rawUsage?.input_tokens === 'number' && Number.isFinite(rawUsage.input_tokens) ? rawUsage.input_tokens : undefined;
+  const outputTokens = typeof rawUsage?.output_tokens === 'number' && Number.isFinite(rawUsage.output_tokens) ? rawUsage.output_tokens : undefined;
+  const costUsd = typeof rawUsage?.cost_usd === 'number' && Number.isFinite(rawUsage.cost_usd) ? rawUsage.cost_usd : undefined;
+  const usage: ModelTurnUsage | undefined =
+    inputTokens !== undefined || outputTokens !== undefined || costUsd !== undefined
+      ? {
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
+        }
+      : undefined;
   return {
     ok: true,
     text: textParts.join(''),
     toolCalls,
     ...(typeof json.stop_reason === 'string' ? { stopReason: json.stop_reason } : {}),
+    ...(typeof json.model === 'string' && json.model ? { model: json.model } : {}),
+    ...(usage ? { usage } : {}),
   };
 }
 
@@ -346,11 +383,20 @@ function decodeGeminiResponse(json: Record<string, unknown>, secret?: string | n
       });
     }
   }
+  const usageMeta = json.usageMetadata as Record<string, unknown> | undefined;
+  const inputTokens = typeof usageMeta?.promptTokenCount === 'number' && Number.isFinite(usageMeta.promptTokenCount) ? usageMeta.promptTokenCount : undefined;
+  const outputTokens = typeof usageMeta?.candidatesTokenCount === 'number' && Number.isFinite(usageMeta.candidatesTokenCount) ? usageMeta.candidatesTokenCount : undefined;
+  const usage: ModelTurnUsage | undefined =
+    inputTokens !== undefined || outputTokens !== undefined
+      ? { ...(inputTokens !== undefined ? { inputTokens } : {}), ...(outputTokens !== undefined ? { outputTokens } : {}) }
+      : undefined;
   return {
     ok: true,
     text: textParts.join(''),
     toolCalls,
     ...(typeof first?.finishReason === 'string' ? { stopReason: first.finishReason } : {}),
+    ...(typeof json.modelVersion === 'string' && json.modelVersion ? { model: json.modelVersion } : {}),
+    ...(usage ? { usage } : {}),
   };
 }
 

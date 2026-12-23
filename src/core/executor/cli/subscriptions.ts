@@ -6,12 +6,12 @@
  * `requireRiskAcknowledged(cliId, riskGate)` 核验用户已阅读并显式勾选同意对应工具的风险条款。
  */
 
-export type SubscriptionCliId = 'claude_cli' | 'agy' | 'cursor';
+export type SubscriptionCliId = 'claude_cli' | 'agy' | 'cursor' | 'gemini_cli';
 
 export interface SubscriptionCliSpec {
   readonly id: SubscriptionCliId;
   readonly name: string;
-  readonly binaryName: 'claude' | 'agy' | 'agent';
+  readonly binaryName: 'claude' | 'agy' | 'agent' | 'gemini';
   readonly displayName: string;
   readonly riskVersion: number;
   readonly riskTitle: string;
@@ -68,10 +68,27 @@ export const SUBSCRIPTION_CLI_CATALOG: readonly SubscriptionCliSpec[] = [
       '本应用只按受限参数连接本机 `agent` 服务，在启动子进程前会剔除其他服务商密钥环境变量，也不会读取或保存您的 Cursor 登录凭据。',
       '工作树外写操作或未授权命令会在权限回调阶段直接拦截并记入验收卡，但读取与网络能力受您本机 CLI 配置制约。',
     ],
-    officialAlternative: '官方合规替代：在「常用 AI API 执行者接入」中配置 OpenAI / Anthropic / DeepSeek API Key。',
+    officialAlternative: '官方合规替代：在上方「我的 AI 通道池 → 云端与本地 API」中配置 OpenAI / Anthropic / DeepSeek API Key。',
     isolationHonesty:
       '依赖受限参数与工作树权限边界拦截写操作，受您本机已有工具配置与网络状态影响，不能保证完全禁止网络或敏感目录读取。',
     suggestedModels: [],
+  },
+  {
+    id: 'gemini_cli',
+    name: 'Gemini CLI',
+    binaryName: 'gemini',
+    displayName: 'Gemini CLI（本机订阅）',
+    riskVersion: 1,
+    riskTitle: '启用 Gemini CLI 本机订阅工具的条款与隔离说明',
+    riskBullets: [
+      'Google Gemini CLI 绑定您本机 Google 账号或个人订阅配额；将其用于第三方桌面工作台调度可能受限于对应服务条款与额度策略，一切账号与配额后果由您自行承担。',
+      '本应用仅在您手动确认本说明后，以受限参数启动本机官方 `gemini` 可执行文件，启动前会剥离其他服务商 API Key 环境变量，绝不读取、复制或保存您的 Google 登录凭据。',
+      '标准模式下会开启内置沙箱参数并在当前任务副本目录运行，但无法像 Codex 那样提供操作系统级逐目录读取白名单控制。',
+    ],
+    officialAlternative: '官方合规替代：在上方「我的 AI 通道池 → 云端与本地 API」中选择 Google Gemini API 并填写 API Key。',
+    isolationHonesty:
+      '通过官方 `--sandbox` 参数与任务副本工作目录限制操作，但受本机 Gemini CLI 既有配置与网络状态影响，无法按条目阻断所有本机读取；若当前系统未配备独立受限检查环境，保存前仍须经您手动确认未检查。',
+    suggestedModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
   },
 ];
 
@@ -80,7 +97,7 @@ export function findSubscriptionCliSpec(id: string): SubscriptionCliSpec | undef
 }
 
 export function isSubscriptionCliId(id: string): id is SubscriptionCliId {
-  return id === 'claude_cli' || id === 'agy' || id === 'cursor';
+  return id === 'claude_cli' || id === 'agy' || id === 'cursor' || id === 'gemini_cli';
 }
 
 export interface RiskGateRecord {

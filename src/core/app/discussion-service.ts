@@ -32,7 +32,13 @@ import {
   type StepName,
 } from '../thinking/flow/index.js';
 import type { Task } from '../task/model.js';
-import { providerDisplayName, type AiProviderId, type AiSettingsStore } from './ai-settings.js';
+import {
+  channelDisplayName,
+  isConcreteChannelId,
+  type AiChannelId,
+  type AiSettingsStore,
+  type VerifiedAiChannel,
+} from './ai-settings.js';
 import type { DiscussionClassifyHint } from './task-state-view.js';
 
 export type DiscussionPreset = 'roles' | 'codex-single' | 'dev-personal';
@@ -57,8 +63,8 @@ export interface DiscussionServiceOptions {
   devPersonalEnabled?: boolean;
   makeThinkers?: (preset: DiscussionPreset) => ResolvedThinkerSet;
   aiSettings?: AiSettingsStore;
-  getClaudeAvailability?: () => Promise<boolean>;
-  makeThinkerByProvider?: (provider: AiProviderId, model?: string) => Thinker;
+  getVerifiedChannels?: () => Promise<VerifiedAiChannel[]>;
+  makeThinkerByChannel?: (channelId: AiChannelId) => Thinker | Promise<Thinker>;
 }
 
 export interface DiscussionView {
@@ -245,12 +251,9 @@ export class DiscussionService {
     return { preset: 'codex-single', planner: new CodexThinker(), single: true };
   }
 
-  private thinkerForId(thinkerId: string, modelHint?: string): Thinker {
-    if (thinkerId === 'claude-api' && this.opts.makeThinkerByProvider) {
-      return this.opts.makeThinkerByProvider('claude', modelHint);
-    }
-    if (thinkerId === 'codex' && this.opts.makeThinkerByProvider) {
-      return this.opts.makeThinkerByProvider('codex');
+  private async thinkerForId(thinkerId: string): Promise<Thinker> {
+    if (this.opts.makeThinkerByChannel && isConcreteChannelId(thinkerId)) {
+      return await this.opts.makeThinkerByChannel(thinkerId);
     }
     if (this.opts.makeThinkers) {
       const dev = this.opts.devPersonalEnabled ? this.resolveLegacySet('dev-personal') : null;
@@ -277,23 +280,15 @@ export class DiscussionService {
     }
 
     if (this.opts.aiSettings) {
-      const claudeAvail = this.opts.getClaudeAvailability ? await this.opts.getClaudeAvailability() : undefined;
-      const eff = await this.opts.aiSettings.resolveEffectiveRoles(
-        this.opts.repo,
-        claudeAvail === undefined ? undefined : { claudeAvailable: claudeAvail },
-      );
+      const channels = this.opts.getVerifiedChannels ? await this.opts.getVerifiedChannels() : undefined;
+      const eff = await this.opts.aiSettings.resolveEffectiveRoles(this.opts.repo, channels);
 
-      if (eff.chief === 'unset' || eff.reviewer === 'unset') {
-        const placeholder = this.opts.makeThinkerByProvider
-          ? this.opts.makeThinkerByProvider('codex')
+      if (eff.chief === 'unset' || eff.reviewer === 'unset' || eff.problem) {
+        const placeholder = this.opts.makeThinkerByChannel
+          ? await this.opts.makeThinkerByChannel('codex')
           : this.resolveLegacySet('codex-single').planner;
-        const pLabel = eff.chief === 'unset' ? '未设置' : providerDisplayName(eff.chief);
-        const rDisplay =
-          eff.reviewer === 'unset'
-            ? '未设置'
-            : eff.reviewer === 'none'
-              ? '不复核'
-              : providerDisplayName(eff.reviewer);
+        const pLabel = channelDisplayName(eff.chief, channels);
+        const rDisplay = channelDisplayName(eff.reviewer, channels);
         return {
           preset: 'roles',
           planner: placeholder,
@@ -304,20 +299,12 @@ export class DiscussionService {
           reviewerLabel: null,
           reviewerRoleDisplay: rDisplay,
           roleSourceLabel: eff.sourceLabel,
-          modelHint: eff.claudeModel,
           roleProblem: eff.problem,
         };
       }
 
-      const planner = this.opts.makeThinkerByProvider
-        ? this.opts.makeThinkerByProvider(eff.chief, eff.claudeModel)
-        : this.thinkerForId(eff.chief === 'claude' ? 'claude-api' : 'codex', eff.claudeModel);
-      const reviewer =
-        eff.single || eff.reviewer === 'none'
-          ? undefined
-          : this.opts.makeThinkerByProvider
-            ? this.opts.makeThinkerByProvider(eff.reviewer, eff.claudeModel)
-            : this.thinkerForId(eff.reviewer === 'claude' ? 'claude-api' : 'codex', eff.claudeModel);
+      const planner = await this.thinkerForId(eff.chief);
+      const reviewer = eff.single || eff.reviewer === 'none' ? undefined : await this.thinkerForId(eff.reviewer);
       const preset: DiscussionPreset = eff.chief === 'codex' && eff.reviewer === 'none' ? 'codex-single' : 'roles';
       const pLabel = planner.displayName;
       const rLabel = reviewer?.displayName ?? null;
@@ -337,7 +324,6 @@ export class DiscussionService {
         reviewerLabel: rLabel,
         reviewerRoleDisplay: rDisplay,
         roleSourceLabel: eff.sourceLabel,
-        modelHint: eff.claudeModel,
         roleProblem: eff.problem,
       };
     }
@@ -354,7 +340,7 @@ export class DiscussionService {
     };
   }
 
-  private resolveStartedPlan(snap: DiscussionSnapshot): ResolvedThinkerSet {
+  private async resolveStartedPlan(snap: DiscussionSnapshot): Promise<ResolvedThinkerSet> {
     if (snap.presetHint === 'dev-personal' || snap.plannerId === 'claude-cli') {
       const set = this.resolveLegacySet('dev-personal');
       return {
@@ -368,7 +354,7 @@ export class DiscussionService {
       };
     }
 
-    if (!snap.presetHint && !snap.single && !this.opts.makeThinkerByProvider && this.opts.devPersonalEnabled) {
+    if (!snap.presetHint && !snap.single && !this.opts.makeThinkerByChannel && this.opts.devPersonalEnabled) {
       const set = this.resolveLegacySet('dev-personal');
       return {
         ...set,
@@ -381,8 +367,8 @@ export class DiscussionService {
       };
     }
 
-    const planner = this.thinkerForId(snap.plannerId, snap.modelHint);
-    const reviewer = !snap.single && snap.reviewerId ? this.thinkerForId(snap.reviewerId, snap.modelHint) : undefined;
+    const planner = await this.thinkerForId(snap.plannerId);
+    const reviewer = !snap.single && snap.reviewerId ? await this.thinkerForId(snap.reviewerId) : undefined;
     const pLabel = snap.plannerLabel ?? planner.displayName;
     const rLabel = snap.single ? null : (snap.reviewerLabel ?? reviewer?.displayName ?? null);
     const sameAi = !!snap.sameAiSingle;
@@ -394,7 +380,7 @@ export class DiscussionService {
     const preset: DiscussionPreset =
       snap.presetHint === 'dev-personal' || snap.presetHint === 'codex-single' || snap.presetHint === 'roles'
         ? snap.presetHint
-        : snap.single && snap.plannerId !== 'claude-api'
+        : snap.single && snap.plannerId === 'codex'
           ? 'codex-single'
           : 'roles';
 
@@ -437,7 +423,7 @@ export class DiscussionService {
     if (snap.pauseAt !== 'send_consent') this.consentPending.delete(task.id);
 
     const set = snap.started
-      ? this.resolveStartedPlan(snap)
+      ? await this.resolveStartedPlan(snap)
       : await this.resolveUnstartedPlan(snap.presetHint === 'dev-personal' ? 'dev-personal' : undefined);
     const single = snap.started ? snap.single : set.single;
     const independentReview = !single;
@@ -513,8 +499,11 @@ export class DiscussionService {
     const threadId = task.threadId ?? (await this.ensureBoundThread(task));
     const snap = await inspectDiscussion(this.opts.repo, threadId, { consentStore: this.consent });
     const set = snap.started
-      ? this.resolveStartedPlan(snap)
+      ? await this.resolveStartedPlan(snap)
       : await this.resolveUnstartedPlan(snap.presetHint === 'dev-personal' ? 'dev-personal' : undefined);
+    if (!snap.started && set.roleProblem) {
+      throw new Error(set.roleProblem);
+    }
     const thinker = target === 'planner' ? set.planner : set.reviewer;
     if (!thinker) throw new Error('单思考者模式下没有复核思考者，无法发起复核对话。');
 
@@ -554,7 +543,7 @@ export class DiscussionService {
   async prepareStart(task: Task, threadId: string, preset: DiscussionPreset): Promise<ResolvedThinkerSet> {
     const snap = await inspectDiscussion(this.opts.repo, threadId, { consentStore: this.consent });
     if (snap.started) {
-      return this.resolveStartedPlan(snap);
+      return await this.resolveStartedPlan(snap);
     }
     const set = await this.resolveUnstartedPlan(preset);
     if (set.roleProblem) {
@@ -584,7 +573,7 @@ export class DiscussionService {
       await Promise.resolve();
       try {
         const snap = await inspectDiscussion(this.opts.repo, threadId, { consentStore: this.consent });
-        const set = snap.started ? this.resolveStartedPlan(snap) : await this.resolveUnstartedPlan(preset);
+        const set = snap.started ? await this.resolveStartedPlan(snap) : await this.resolveUnstartedPlan(preset);
         if (!snap.started && set.roleProblem) {
           throw new Error(set.roleProblem);
         }

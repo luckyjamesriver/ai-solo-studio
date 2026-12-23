@@ -347,24 +347,49 @@ export function ProjectBoard({
             {!rolesView ? (
               <p className="muted" style={{ marginTop: '6px' }}>正在加载角色与执行者设置…</p>
             ) : (() => {
-              const roleName = (c: ChiefRoleChoice | ReviewerRoleChoice) =>
-                c === 'claude' ? 'Claude' : c === 'codex' ? 'Codex' : c === 'none' ? '不复核' : '未设置';
+              const allChannels = rolesView?.verifiedChannels ?? rolesView?.verifiedExecutors ?? [];
+              const thinkChannels = allChannels.filter((c) => c.canThink !== false);
+              const execOptions = (rolesView?.verifiedExecutors ?? allChannels).filter((c) => c.canExecute !== false);
+              const apiThinkChannels = thinkChannels.filter((c) => c.kind === 'api');
+              const cliThinkChannels = thinkChannels.filter((c) => c.kind !== 'api');
+              const apiExecChannels = execOptions.filter((c) => c.kind === 'api');
+              const cliExecChannels = execOptions.filter((c) => c.kind !== 'api');
+              const roleName = (c: string) => {
+                if (c === 'none') return '不复核';
+                if (c === 'unset') return '未设置';
+                const hit = allChannels.find((ch) => ch.id === c);
+                if (hit) return hit.label;
+                if (c === 'codex') return 'Codex（本机）';
+                return c;
+              };
               const needUnset = roleMode === 'custom' && (roleChief === 'unset' || roleReviewer === 'unset' || roleExecutor === 'unset');
-              const needClaude = roleMode === 'custom' && (roleChief === 'claude' || roleReviewer === 'claude') && !rolesView?.claudeAvailable;
-              const needCodex = roleMode === 'custom' && (roleChief === 'codex' || roleReviewer === 'codex') && !rolesView?.codexAvailable;
-              const execOptions = rolesView?.verifiedExecutors ?? [];
-              const execUnready = roleMode === 'custom' && execOptions.length > 0 && roleExecutor !== 'unset' && !execOptions.some((o) => o.id === roleExecutor);
+              const chiefUnready =
+                roleMode === 'custom' && roleChief !== 'unset' && !thinkChannels.some((c) => c.id === roleChief);
+              const reviewerUnready =
+                roleMode === 'custom' &&
+                roleReviewer !== 'none' &&
+                roleReviewer !== 'unset' &&
+                !thinkChannels.some((c) => c.id === roleReviewer);
+              const execUnready =
+                roleMode === 'custom' &&
+                execOptions.length > 0 &&
+                roleExecutor !== 'unset' &&
+                !execOptions.some((o) => o.id === roleExecutor);
               const unconnectedWarn = needUnset
-                ? '存在「未设置」的角色（可能已删除密钥），请重新选择后再保存。'
-                : execUnready
-                  ? '所选执行者尚未就绪或未通过连接测试，请前往全局「设置 → AI 与角色」检查后再保存。'
-                  : needClaude
-                    ? 'Claude 尚未接入（未配置可用 API 密钥），请先在全局「设置 → AI 与角色」接入后再保存。'
-                    : needCodex
-                      ? 'Codex 尚未接入或未登录，请先在终端登录 Codex 后再保存。'
+                ? '存在「未设置」的角色（可能原 AI 通道已删除或停用），请重新选择后再保存。'
+                : chiefUnready
+                  ? `所选「首席」（${roleName(roleChief)}）尚未就绪，请先在全局「设置 → AI 与角色」接入后再保存。`
+                  : reviewerUnready
+                    ? `所选「复核」（${roleName(roleReviewer)}）尚未就绪，请先在全局「设置 → AI 与角色」接入或改为「不复核」。`
+                    : execUnready
+                      ? '所选执行者尚未就绪或未通过工具调用连接测试，请前往全局「设置 → AI 与角色」检查后再保存。'
                       : null;
               const sameAiNotice =
-                roleMode === 'custom' && (roleChief === 'codex' || roleChief === 'claude') && roleChief === roleReviewer
+                roleMode === 'custom' &&
+                roleChief !== 'unset' &&
+                roleReviewer !== 'none' &&
+                roleReviewer !== 'unset' &&
+                roleChief === roleReviewer
                   ? `「首席」与「复核」均选择了 ${roleName(roleChief)}：将按单思考者模式运行，并标记「未经独立评审」。`
                   : null;
               const handleSaveRoles = async (e: FormEvent) => {
@@ -390,6 +415,31 @@ export function ProjectBoard({
                   setRolesBusy(false);
                 }
               };
+              const renderGroupedOptions = (
+                apiItems: typeof allChannels,
+                cliItems: typeof allChannels,
+              ) => (
+                <>
+                  {apiItems.length > 0 && (
+                    <optgroup label="云端与本地 API">
+                      {apiItems.map((ch) => (
+                        <option key={ch.id} value={ch.id}>
+                          {ch.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {cliItems.length > 0 && (
+                    <optgroup label="本机 CLI 工具">
+                      {cliItems.map((ch) => (
+                        <option key={ch.id} value={ch.id}>
+                          {ch.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </>
+              );
               return (
                 <form onSubmit={handleSaveRoles} noValidate style={{ marginTop: '6px' }}>
                   <div className="item">
@@ -397,7 +447,7 @@ export function ProjectBoard({
                       <label htmlFor={`proj-role-mode-${project.id}`}>
                         <strong>首席 / 复核 / 执行</strong>
                       </label>
-                      <div className="muted">选择跟随全局设置，或仅在本项目单独指定思考者角色。</div>
+                      <div className="muted">选择跟随全局设置，或仅在本项目单独指定各角色 AI 通道。</div>
                     </div>
                     <select
                       id={`proj-role-mode-${project.id}`}
@@ -447,8 +497,12 @@ export function ProjectBoard({
                               未设置（请重新选择）
                             </option>
                           )}
-                          <option value="codex">Codex</option>
-                          <option value="claude">Claude</option>
+                          {roleChief !== 'unset' && !thinkChannels.some((c) => c.id === roleChief) && (
+                            <option value={roleChief} disabled>
+                              {roleName(roleChief)}（当前不可用）
+                            </option>
+                          )}
+                          {renderGroupedOptions(apiThinkChannels, cliThinkChannels)}
                         </select>
                       </div>
 
@@ -475,8 +529,14 @@ export function ProjectBoard({
                             </option>
                           )}
                           <option value="none">不复核</option>
-                          <option value="codex">Codex</option>
-                          <option value="claude">Claude</option>
+                          {roleReviewer !== 'none' &&
+                            roleReviewer !== 'unset' &&
+                            !thinkChannels.some((c) => c.id === roleReviewer) && (
+                              <option value={roleReviewer} disabled>
+                                {roleName(roleReviewer)}（当前不可用）
+                              </option>
+                            )}
+                          {renderGroupedOptions(apiThinkChannels, cliThinkChannels)}
                         </select>
                       </div>
 
@@ -512,11 +572,7 @@ export function ProjectBoard({
                             {execOptions.length === 0 && (
                               <option value="codex">Codex（本机）</option>
                             )}
-                            {execOptions.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.label}
-                              </option>
-                            ))}
+                            {renderGroupedOptions(apiExecChannels, cliExecChannels)}
                           </select>
                           {execOptions.some((o) => o.id === roleExecutor) && (
                             <button

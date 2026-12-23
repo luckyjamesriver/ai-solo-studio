@@ -696,7 +696,7 @@ describe('施工模式界面', () => {
     expect(r.fullTrustNoAck).toContain('我已了解风险');
     expect(r.badId).toContain('找不到');
     expect(r.forgedProject).toContain('找不到');
-    expect(r.apis).toEqual(['acceptDisclosure', 'ackDenied', 'addExtraDir', 'adjudicateDiscussion', 'chooseProject', 'closeChatGPTCompanion', 'closeProject', 'confirmCriterion', 'confirmDiscussionRequirements', 'confirmDiscussionSend', 'confirmOverall', 'confirmScopeChange', 'continueTask', 'createTask', 'decideDiscussionApproval', 'deleteClaudeKey', 'deleteProviderProfile', 'detectEnvironment', 'disableSubscriptionCli', 'discardTask', 'editReworkPermissions', 'enableSubscriptionCli', 'exportExternalTask', 'fetchProviderModels', 'getAcceptanceView', 'getAiSettings', 'getBudgetGuard', 'getChatGPTCompanionStatus', 'getClaudeKeyStatus', 'getDisclosure', 'getDiscussionView', 'getNoviceEnvSummary', 'getProjectBrief', 'getProjectRoles', 'getSaveHistory', 'getTask', 'getWorkbench', 'importExternalReport', 'initProject', 'listOpenProjects', 'listProviderCatalog', 'listProviderProfiles', 'listSubscriptionClis', 'listTasks', 'modifyDiscussionRequirements', 'onSaveProgress', 'openChatGPTCompanion', 'openChatGPTInSystemBrowser', 'openPreview', 'openRecent', 'projectStatus', 'recentProjects', 'recheck', 'rejectCriterion', 'removeExtraDir', 'resolveDiscussionFailure', 'retryCleanup', 'revealHandoff', 'revealProject', 'reworkConflictTask', 'reworkExternalTask', 'reworkTask', 'saveAiRoles', 'saveAndTestProvider', 'saveBudgetGuard', 'saveClaudeKey', 'saveDefaultExecutor', 'savePlan', 'saveProjectBrief', 'saveProjectExecutor', 'saveProjectRoles', 'saveTask', 'saveUncheckedTask', 'sendDiscussionChat', 'setTaskExecutor', 'skipDiscussion', 'skipPreview', 'startDiscussion', 'startTask', 'stopTask', 'undoFromHistory', 'undoSave']);
+    expect(r.apis).toEqual(['acceptDisclosure', 'ackDenied', 'addExtraDir', 'adjudicateDiscussion', 'chooseProject', 'closeProject', 'confirmCriterion', 'confirmDiscussionRequirements', 'confirmDiscussionSend', 'confirmOverall', 'confirmScopeChange', 'continueTask', 'createTask', 'decideDiscussionApproval', 'deleteProviderProfile', 'detectEnvironment', 'disableSubscriptionCli', 'discardTask', 'editReworkPermissions', 'enableSubscriptionCli', 'exportExternalTask', 'fetchProviderModels', 'getAcceptanceView', 'getAiSettings', 'getBudgetGuard', 'getDisclosure', 'getDiscussionView', 'getNoviceEnvSummary', 'getProjectBrief', 'getProjectRoles', 'getSaveHistory', 'getTask', 'getWorkbench', 'importExternalReport', 'initProject', 'listOpenProjects', 'listProviderCatalog', 'listProviderProfiles', 'listSubscriptionClis', 'listTasks', 'modifyDiscussionRequirements', 'onSaveProgress', 'openPreview', 'openRecent', 'projectStatus', 'recentProjects', 'recheck', 'rejectCriterion', 'removeExtraDir', 'resolveDiscussionFailure', 'retryCleanup', 'revealHandoff', 'revealProject', 'reworkConflictTask', 'reworkExternalTask', 'reworkTask', 'saveAiRoles', 'saveAndTestProvider', 'saveBudgetGuard', 'saveDefaultExecutor', 'savePlan', 'saveProjectBrief', 'saveProjectExecutor', 'saveProjectRoles', 'saveTask', 'saveUncheckedTask', 'sendDiscussionChat', 'setTaskExecutor', 'skipDiscussion', 'skipPreview', 'startDiscussion', 'startTask', 'stopTask', 'undoFromHistory', 'undoSave']);
   });
 
   it('确定性并发控制：模拟 listTasks 延迟返回旧空列表期间创建任务不消失；模拟任务放弃后刷新正常移除', async () => {
@@ -2033,29 +2033,73 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
     await stage5bShot(a.page, '02-project-settings-brief');
   });
 
-  it('假 Anthropic 服务：Key 验证失败 → 保存加密 Key 显示后 4 位 → 同 AI 提示 → 首席 Claude + 复核 Codex 双思考者讨论 → 删 Key 回退未设置', async () => {
-    const VALID_KEY = 'sk-ant-fake-demo-4321';
-    const INVALID_KEY = 'sk-ant-invalid-fake-0000';
+  it('统一 AI 通道池：接入 Anthropic + DeepSeek → 自由分配首席/复核/执行 → 双思考者讨论闭环 → 删除通道自动回退未设置', async () => {
+    const VALID_ANT_KEY = 'sk-ant-fake-demo-4321';
+    const INVALID_ANT_KEY = 'sk-ant-invalid-fake-0000';
+    const VALID_DS_KEY = 'sk-ds-fake-demo-8765';
     const srv = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c as Buffer));
       req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          max_tokens?: number;
+          messages?: { role?: string; content?: string }[];
+        };
+        const url = req.url ?? '';
+        // OpenAI 兼容（DeepSeek）分支
+        if (url.includes('/chat/completions')) {
+          const auth = String(req.headers['authorization'] ?? '');
+          if (!auth.includes(VALID_DS_KEY)) {
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
+            return;
+          }
+          const userMsg = (body.messages ?? []).filter((m) => m.role === 'user').pop()?.content ?? '';
+          let content = 'OK';
+          if ((body.max_tokens ?? 0) > 64 && userMsg.includes('"requirement_checks"')) {
+            content = JSON.stringify({
+              requirement_checks: [
+                { id: 'R1', covered: true, note: '已覆盖切换开关' },
+                { id: 'R2', covered: true, note: '已覆盖偏好持久化' },
+              ],
+              findings: [
+                {
+                  problem: '装饰图片在暗色主题下缺少适配说明',
+                  severity: '阻断',
+                  basis: 'docs/ref.md#视觉规范',
+                  impact: '暗色模式下视觉对比可能偏暗',
+                  suggestion: '在验收记录标注或在后续迭代优化',
+                  resolution: '',
+                },
+              ],
+              missing_evidence: [],
+            });
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'chatcmpl_e2e_ok',
+              model: 'deepseek-chat',
+              choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+              usage: (body.max_tokens ?? 0) > 64 ? { prompt_tokens: 310, completion_tokens: 95 } : { prompt_tokens: 6, completion_tokens: 2 },
+            }),
+          );
+          return;
+        }
+
+        // Anthropic Messages 分支
         const keyHeader = String(req.headers['x-api-key'] ?? '');
-        if (!keyHeader || keyHeader === INVALID_KEY || keyHeader.includes('invalid')) {
+        if (!keyHeader || keyHeader === INVALID_ANT_KEY || keyHeader.includes('invalid')) {
           res.writeHead(401, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: `invalid api key ${keyHeader}` } }));
           return;
         }
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
-          max_tokens?: number;
-          messages?: { content?: string }[];
-        };
         const userText = body.messages?.[0]?.content ?? '';
         let out: unknown = 'ok';
-        if ((body.max_tokens ?? 0) > 32) {
+        if ((body.max_tokens ?? 0) > 64) {
           if (userText.includes('"resolutions"')) {
             out = {
-              plan: '## 方案（Claude API 修订版）\n使用 CSS 变量实现主题切换，保留现有装饰图片并在验收记录标注已知风险。',
+              plan: '## 方案（Anthropic 首席修订版）\n使用 CSS 变量实现主题切换，保留现有装饰图片并在验收记录标注已知风险。',
               resolutions: [{ index: 1, result: '交用户裁决', reason: '装饰图片暗色调节首版交由用户确认' }],
               item_marks: [
                 { id: 'R1', mark: '保留' },
@@ -2065,7 +2109,7 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
             };
           } else if (userText.includes('"coverage"')) {
             out = {
-              plan: '## 方案（Claude API 起草）\n用 CSS 变量切换主题并通过本地偏好持久保存。',
+              plan: '## 方案（Anthropic 首席起草）\n用 CSS 变量切换主题并通过本地偏好持久保存。',
               coverage: [
                 { id: 'R1', how: '顶部增加主题开关' },
                 { id: 'R2', how: '写入本地存储恢复' },
@@ -2087,17 +2131,17 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
               typeof out === 'string'
                 ? [{ type: 'text', text: out }]
                 : [{ type: 'thinking', thinking: 'reasoning' }, { type: 'text', text: JSON.stringify(out) }],
-            usage: (body.max_tokens ?? 0) > 32 ? { input_tokens: 420, output_tokens: 135 } : { input_tokens: 8, output_tokens: 2 },
+            usage: (body.max_tokens ?? 0) > 64 ? { input_tokens: 420, output_tokens: 135 } : { input_tokens: 8, output_tokens: 2 },
           }),
         );
       });
     });
     await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
     servers.push(srv);
-    const localMessagesUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/v1/messages`;
+    const baseLocalUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
 
     const data = mk('s5b-roles-data');
-    const proj = gitProject('s5b-claude-dual-site', {
+    const proj = gitProject('s5b-unify-dual-site', {
       'index.html': '<h1>v0</h1>\n',
       'docs/PROJECT_CONTEXT.md': STAGE5_CONTEXT_MD,
       'docs/ref.md': STAGE5_REF_MD,
@@ -2109,72 +2153,79 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
     await a.page.getByTestId('onboarding-continue').click();
     await a.page.getByTestId('workbench').waitFor();
 
-    // 在主进程内把发往 Anthropic Messages API 的请求转发到本地假 HTTP 服务，生产代码零测试开关
-    await a.app.evaluate((_el, targetUrl) => {
+    // 将 Anthropic 与 DeepSeek 请求转发至本地假 HTTP 服务
+    await a.app.evaluate((_el, targetBase) => {
       const origFetch = globalThis.fetch.bind(globalThis);
       globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        if (url.startsWith('https://api.anthropic.com/')) {
-          return origFetch(targetUrl, init);
+        if (url.startsWith('https://api.anthropic.com')) {
+          return origFetch(`${targetBase}/v1/messages`, init);
+        }
+        if (url.startsWith('https://api.deepseek.com')) {
+          return origFetch(`${targetBase}${url.slice('https://api.deepseek.com'.length)}`, init);
         }
         return origFetch(input, init);
       }) as typeof fetch;
-    }, localMessagesUrl);
+    }, baseLocalUrl);
 
-    // 1. 打开全局设置（默认进入「AI 与角色」页签）→ 验证未设置 Key 与未接入 AI 禁止保存
+    // 1. 打开全局设置：确认已彻底移除旧独立 Claude Key 与 Claude 模型框，呈现统一通道池
     await a.page.getByTestId('nav-settings').click();
-    await a.page.getByTestId('settings-ai-connections').waitFor();
-    expect(await a.page.getByTestId('claude-key-tag').innerText()).toBe('未设置');
-    const execOptions = await a.page.locator('[data-testid="global-role-executor"] option').allInnerTexts();
-    expect(execOptions.join('\n')).toContain('Codex');
-    expect(execOptions).toHaveLength(1);
-    expect(await a.page.getByTestId('global-role-executor').inputValue()).toBe('codex');
-    await stage5bShot(a.page, '03-settings-unset');
+    await a.page.getByTestId('settings-default-roles').waitFor();
+    await a.page.getByTestId('settings-channel-pool').waitFor();
+    expect(await a.page.locator('[data-testid="claude-key-input"]').count()).toBe(0);
+    expect(await a.page.locator('[data-testid="global-claude-model"]').count()).toBe(0);
+    expect(await a.page.locator('[data-testid="nav-chatgpt-web"]').count()).toBe(0);
 
-    // 选择未接入的 Claude 作为首席 → 出现未接入提示且禁止保存
-    await a.page.getByTestId('global-role-chief').selectOption('claude');
-    await a.page.getByTestId('global-role-unconnected-warn').waitFor();
-    expect(await enabled(a.page, 'global-roles-save')).toBe(false);
-    await a.page.getByTestId('global-role-chief').selectOption('codex');
-
-    // 2. 验证无效 Key → 报错「Key 无效」且不显示 Key 明文、不保存
-    await a.page.getByTestId('claude-key-input').fill(INVALID_KEY);
-    await a.page.getByTestId('claude-key-save').click();
-    await a.page.getByTestId('claude-key-error').waitFor();
-    const errText = await a.page.getByTestId('claude-key-error').innerText();
+    // 2. 通过统一 API 通道表单测试无效 Anthropic Key -> 报错且不泄露明文
+    await a.page.getByTestId('provider-preset-select').selectOption('anthropic');
+    await a.page.getByTestId('provider-secret-input').fill(INVALID_ANT_KEY);
+    await a.page.getByTestId('provider-save-test').click();
+    await a.page.getByTestId('provider-form-error').waitFor();
+    const errText = await a.page.getByTestId('provider-form-error').innerText();
     expect(errText).toContain('Key 无效');
-    expect(errText).not.toContain(INVALID_KEY);
-    await stage5bShot(a.page, '04-settings-key-invalid');
+    expect(errText).not.toContain(INVALID_ANT_KEY);
 
-    // 3. 输入合法假 Key → 假服务验证通过 + Electron safeStorage 加密保存 → 显示后 4 位
-    await a.page.getByTestId('claude-key-input').fill(VALID_KEY);
-    await a.page.getByTestId('claude-key-save').click();
-    await a.page.waitForFunction(() => document.querySelector('[data-testid="claude-key-tag"]')?.textContent?.trim() === '可用');
-    expect(await a.page.getByTestId('claude-key-summary').innerText()).toContain('尾号 4321');
-    await stage5bShot(a.page, '05-settings-key-valid');
+    // 3. 接入 Anthropic 与 DeepSeek 两条通道，验证磁盘无明文密钥
+    await a.page.getByTestId('provider-secret-input').fill(VALID_ANT_KEY);
+    await a.page.getByTestId('provider-save-test').click();
+    await a.page.waitForFunction(() => document.querySelector('[data-testid="provider-profiles-list"]')?.textContent?.includes('4321'));
 
-    // 校验真实 userData 磁盘文件不含 Key 明文
+    await a.page.getByTestId('provider-preset-select').selectOption('deepseek');
+    await a.page.getByTestId('provider-secret-input').fill(VALID_DS_KEY);
+    await a.page.getByTestId('provider-save-test').click();
+    await a.page.waitForFunction(() => document.querySelector('[data-testid="provider-profiles-list"]')?.textContent?.includes('8765'));
+
     const walkDisk = (dir: string): string[] =>
       fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
         e.isDirectory() ? walkDisk(path.join(dir, e.name)) : [path.join(dir, e.name)],
       );
     for (const f of walkDisk(path.join(data, 'records'))) {
-      expect(fs.readFileSync(f, 'utf8'), f).not.toContain('fake-demo-4321');
+      const content = fs.readFileSync(f, 'utf8');
+      expect(content, f).not.toContain('fake-demo-4321');
+      expect(content, f).not.toContain('fake-demo-8765');
     }
 
-    // 4. 首席和复核都选 Claude → 出现「未经独立评审」说明
-    await a.page.getByTestId('global-role-chief').selectOption('claude');
-    await a.page.getByTestId('global-role-reviewer').selectOption('claude');
+    // 取得两条通道 ID
+    const channelIds = await a.page.evaluate(() => {
+      const opts = Array.from(document.querySelectorAll('[data-testid="global-role-chief"] option')) as HTMLOptionElement[];
+      return {
+        anthropic: opts.find((o) => o.textContent?.includes('Anthropic'))?.value ?? '',
+        deepseek: opts.find((o) => o.textContent?.includes('DeepSeek'))?.value ?? '',
+      };
+    });
+    expect(channelIds.anthropic).toMatch(/^api:anthropic_/);
+    expect(channelIds.deepseek).toMatch(/^api:deepseek_/);
+
+    // 4. 首席和复核都选同一通道 → 出现「未经独立评审」提示
+    await a.page.getByTestId('global-role-chief').selectOption(channelIds.anthropic);
+    await a.page.getByTestId('global-role-reviewer').selectOption(channelIds.anthropic);
     await a.page.getByTestId('global-same-ai-notice').waitFor();
     expect(await a.page.getByTestId('global-same-ai-notice').innerText()).toContain('未经独立评审');
-    await stage5bShot(a.page, '06-settings-same-ai');
 
-    // 5. 启用假 Codex 复核并刷新「AI 与角色」状态后保存 首席=Claude / 复核=Codex
-    await useFakeThinkers(a.app, { withFindings: true });
-    await a.page.getByTestId('tab-settings-health').click();
-    await a.page.getByTestId('tab-settings-ai').click();
-    await a.page.getByTestId('global-role-chief').selectOption('claude');
-    await a.page.getByTestId('global-role-reviewer').selectOption('codex');
+    // 5. 自由分配不同 AI：首席=Anthropic、复核=DeepSeek、执行=DeepSeek 并保存
+    await a.page.getByTestId('global-role-chief').selectOption(channelIds.anthropic);
+    await a.page.getByTestId('global-role-reviewer').selectOption(channelIds.deepseek);
+    await a.page.getByTestId('global-role-executor').selectOption(channelIds.deepseek);
     await a.page.waitForFunction(() => {
       const btn = document.querySelector('[data-testid="global-roles-save"]') as HTMLButtonElement | null;
       return !!btn && !btn.disabled;
@@ -2182,15 +2233,19 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
     await a.page.getByTestId('global-roles-save').click();
     await a.page.getByTestId('global-roles-notice').waitFor();
 
-    // 6. 打开项目、创建任务并走双思考者讨论（Claude API 首席 + Codex 复核）
+    // 6. 打开项目、验证 SOP 蓝图可选、创建任务并走双思考者讨论（Anthropic 首席 + DeepSeek 复核）
     await stubDialog(a.app, proj);
     await a.page.getByTestId('nav-open-project').click();
     await a.page.getByTestId('project').waitFor();
+    await a.page.getByTestId('select-sop-blueprint').selectOption('sop-desktop-offline');
+    expect(await a.page.getByTestId('request').inputValue()).toContain('极简桌面离线工具 SOP');
+
     await a.page.getByTestId('request').fill('网站增加主题外观切换并记住偏好');
     await a.page.getByTestId('create-task').click();
     await a.page.getByTestId('discussion-page').waitFor();
-    expect(await a.page.getByTestId('discussion-roles').innerText()).toContain('首席：Claude（API）');
-    expect(await a.page.getByTestId('discussion-roles').innerText()).toContain('复核：ChatGPT（Codex）');
+    const rolesText = await a.page.getByTestId('discussion-roles').innerText();
+    expect(rolesText).toContain('Anthropic');
+    expect(rolesText).toContain('DeepSeek');
 
     await a.page.getByTestId('start-discussion-button').click();
     await a.page.getByTestId('discussion-consent-allow').waitFor();
@@ -2200,29 +2255,29 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
     await a.page.getByTestId('discussion-reqs-confirm-card').waitFor();
     await a.page.getByTestId('discussion-confirm-reqs').click();
 
-    // 复核 Codex 首次外发确认
+    // 复核 DeepSeek 首次外发确认
     await a.page.getByTestId('discussion-consent-allow').waitFor();
+    expect(await a.page.getByTestId('discussion-consent-card').innerText()).toContain('DeepSeek');
     await a.page.getByTestId('discussion-consent-allow').click();
 
-    // 停在裁决意见阶段：双思考者标签页（含与复核对话）、token 用量（无虚构 $）与角色全部可见
+    // 停在裁决意见阶段：双思考者标签页（含与复核对话）与 token 用量全部可见
     await a.page.getByTestId('discussion-adjudication-list').waitFor();
     expect(await a.page.getByTestId('discussion-tab-reviewer-chat').count()).toBe(1);
     expect(await a.page.getByTestId('budget-tokens').innerText()).toContain('输入');
     expect(await a.page.getByTestId('budget-cost').innerText()).toContain('不估算金额');
-    await stage5bShot(a.page, '07-discussion-dual-claude');
+    await stage5bShot(a.page, '07-discussion-dual-unified');
 
-    // 7. 删除 Claude Key → 角色回退「未设置」，新建任务的讨论页在下一次开始前给出提示并拒绝启动
+    // 7. 删除 Anthropic 通道 → 首席自动回退「未设置」，新建任务的讨论页给出提示
     await a.page.getByTestId('nav-settings').click();
-    await a.page.getByTestId('claude-key-delete').click();
-    await a.page.waitForFunction(() => document.querySelector('[data-testid="claude-key-tag"]')?.textContent?.trim() === '未设置');
-    expect(await a.page.getByTestId('global-role-chief').inputValue()).toBe('unset');
+    const antProfileId = channelIds.anthropic.slice(4);
+    await a.page.getByTestId(`provider-delete-${antProfileId}`).click();
+    await a.page.waitForFunction(() => (document.querySelector('[data-testid="global-role-chief"]') as HTMLSelectElement | null)?.value === 'unset');
 
     await a.page.getByTestId('nav-workbench').click();
     await a.page.getByTestId('workbench').waitFor();
-    // 回到项目新建第二个未开始的任务
-    await a.page.getByRole('button', { name: 's5b-claude-dual-site' }).first().click();
+    await a.page.getByRole('button', { name: 's5b-unify-dual-site' }).first().click();
     await a.page.getByTestId('project').waitFor();
-    await a.page.getByTestId('request').fill('新增第二项需求检验删 Key 后提示');
+    await a.page.getByTestId('request').fill('新增第二项需求检验删通道后回退未设置');
     await a.page.getByTestId('create-task').click();
     await a.page.getByTestId('discussion-page').waitFor({ timeout: 10_000 });
     await a.page.getByTestId('discussion-role-problem').waitFor({ timeout: 10_000 });
@@ -2994,9 +3049,9 @@ describe('阶段 8A · 多 AI API 执行者接入、连接测试、工具执行�
 
     await a.page.getByTestId('provider-model-input').fill('chat-only-no-tools');
     await a.page.getByTestId('provider-save-test').click();
-    await a.page.waitForFunction(() => document.body.innerText.includes('仅支持对话'));
+    await a.page.waitForFunction(() => document.body.innerText.includes('仅可思考'));
     const chatOnlyCard = a.page.locator('[data-testid^="provider-profile-"]').filter({ hasText: 'chat-only-no-tools' }).first();
-    expect(await chatOnlyCard.innerText()).toContain('仅支持对话');
+    expect(await chatOnlyCard.innerText()).toContain('仅可思考');
     expect(await chatOnlyCard.locator('[data-testid^="provider-use-exec-"]').count()).toBe(0);
     await chatOnlyCard.scrollIntoViewIfNeeded();
     await stage8aShot(a.page, '02-provider-chat-only');
@@ -3007,7 +3062,7 @@ describe('阶段 8A · 多 AI API 执行者接入、连接测试、工具执行�
     await a.page.getByTestId('provider-save-test').click();
     await a.page.waitForFunction(() => document.body.innerText.includes('DeepSeek · deepseek-chat'));
     const dsCard = a.page.locator('[data-testid^="provider-profile-"]').filter({ hasText: 'deepseek-chat' }).first();
-    expect(await dsCard.innerText()).toContain('可执行者');
+    expect(await dsCard.innerText()).toContain('可执行');
     expect(await dsCard.innerText()).toContain('尾号 8899');
     const dsProfileId = (await dsCard.getAttribute('data-testid'))!.replace('provider-profile-', '');
 
@@ -3024,7 +3079,7 @@ describe('阶段 8A · 多 AI API 执行者接入、连接测试、工具执行�
     await a.page.getByTestId('provider-save-test').click();
     await a.page.waitForFunction(() => document.body.innerText.includes('尾号 4567'));
     const antCard = a.page.locator('[data-testid^="provider-profile-"]').filter({ hasText: '尾号 4567' }).first();
-    expect(await antCard.innerText()).toContain('可执行者');
+    expect(await antCard.innerText()).toContain('可执行');
     const antProfileId = (await antCard.getAttribute('data-testid'))!.replace('provider-profile-', '');
     await antCard.scrollIntoViewIfNeeded();
     await stage8aShot(a.page, '03-settings-providers-ready');
@@ -3560,38 +3615,23 @@ describe('阶段 8C：脱离 Codex 的独立检查沙箱 E2E（macOS Seatbelt）
     expect(await a.page.getByTestId('check-runner-tag').innerText()).toContain('可用');
     expect(await a.page.getByTestId('ai-status-check-runner').innerText()).toContain('不依赖 Codex');
 
-    // 布局自检（普通桌面与宽屏）：两列卡片撑满主内容区、与下方通栏右端对齐、密码框同款样式且绝不溢出卡片
+    // 布局自检（普通桌面与宽屏）：角色分配卡与下方通道池卡片右端对齐、输入框绝不溢出卡片
     const assertSettingsLayout = async () => {
       const boxCheck = await a.page.evaluate(() => {
-        const conn = document.querySelector('[data-testid="settings-ai-connections"]')?.getBoundingClientRect();
         const roles = document.querySelector('[data-testid="settings-default-roles"]')?.getBoundingClientRect();
         const api = document.querySelector('[data-testid="settings-api-providers"]')?.getBoundingClientRect();
-        const keyInput = document.querySelector('[data-testid="claude-key-input"]') as HTMLElement | null;
-        const modelInput = document.querySelector('[data-testid="global-claude-model"]') as HTMLElement | null;
+        const cli = document.querySelector('[data-testid="settings-subscription-clis"]')?.getBoundingClientRect();
         const secretInput = document.querySelector('[data-testid="provider-secret-input"]') as HTMLElement | null;
-        if (!conn || !roles || !api || !keyInput || !modelInput || !secretInput) return null;
-        const kr = keyInput.getBoundingClientRect();
+        if (!roles || !api || !cli || !secretInput) return null;
         const sr = secretInput.getBoundingClientRect();
-        return {
-          conn,
-          roles,
-          api,
-          kr,
-          sr,
-          keyRadius: getComputedStyle(keyInput).borderRadius,
-          modelRadius: getComputedStyle(modelInput).borderRadius,
-        };
+        return { roles, api, cli, sr };
       });
       expect(boxCheck).not.toBeNull();
       const b = boxCheck!;
-      expect(Math.abs(b.conn.top - b.roles.top)).toBeLessThanOrEqual(2);
-      expect(Math.abs(b.conn.width - b.roles.width)).toBeLessThanOrEqual(2);
-      expect(b.roles.left).toBeGreaterThanOrEqual(b.conn.right);
       expect(Math.abs(b.roles.right - b.api.right)).toBeLessThanOrEqual(2);
-      expect(b.kr.right).toBeLessThanOrEqual(b.conn.right - 8);
+      expect(Math.abs(b.api.right - b.cli.right)).toBeLessThanOrEqual(2);
       expect(b.sr.right).toBeLessThanOrEqual(b.api.right - 8);
-      expect(b.kr.height).toBeGreaterThanOrEqual(32);
-      expect(b.keyRadius).toBe(b.modelRadius);
+      expect(b.sr.height).toBeGreaterThanOrEqual(32);
     };
     await assertSettingsLayout();
     const prevWinSize = await a.app.evaluate(({ BrowserWindow }) => {
@@ -3616,7 +3656,7 @@ describe('阶段 8C：脱离 Codex 的独立检查沙箱 E2E（macOS Seatbelt）
     await a.page.getByTestId('provider-secret-input').fill(DS_KEY);
     await a.page.getByTestId('provider-save-test').click();
     await a.page.getByTestId('provider-form-notice').waitFor();
-    const setDefaultBtn = a.page.getByRole('button', { name: '设为默认执行者' }).first();
+    const setDefaultBtn = a.page.getByRole('button', { name: '设为执行' }).first();
     await setDefaultBtn.waitFor();
     await setDefaultBtn.click();
     await a.page.waitForFunction(() => {
@@ -3658,514 +3698,6 @@ describe('阶段 8C：脱离 Codex 的独立检查沙箱 E2E（macOS Seatbelt）
     await stage8cShot(a.page, '04-save-result-checked-direct');
 
     expect(fs.readFileSync(path.join(proj, 'app.mjs'), 'utf8')).toBe('export const add = (a, b) => a + b;\n');
-  });
-
-  describe('阶段 9 · WebCodex 官方网页提炼、SOP 蓝图与 DeepSeek 执行验收全流程闭环（E2E）', () => {
-    it('配置 DeepSeek 执行者 → 选用 SOP 蓝图模板 → 体验 ChatGPT 官方网页视界并提炼方案 → DeepSeek 施工落地与验收保存', async () => {
-      const DS_KEY = 'sk-deepseek-e2e-stage9';
-      let toolCalled = false;
-
-      // 启动 DeepSeek 模拟服务（本地 HTTP）
-      const dsSrv = http.createServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on('data', (c) => chunks.push(c as Buffer));
-        req.on('end', () => {
-          const bodyStr = Buffer.concat(chunks).toString('utf8');
-          res.setHeader('content-type', 'application/json');
-
-          if (req.url === '/models') {
-            return res.end(JSON.stringify({
-              data: [
-                { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-                { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
-              ],
-            }));
-          }
-
-          if (req.url === '/chat/completions') {
-            const body = JSON.parse(bodyStr || '{}');
-            const tools = body.tools || [];
-            const toolNames = tools.map((t: any) => t.function?.name ?? '');
-
-            if (toolNames.includes('write_file')) {
-              const hasToolResult = (body.messages ?? []).some((m: any) => m.role === 'tool');
-              if (!hasToolResult) {
-                return res.end(JSON.stringify({
-                  model: body.model,
-                  choices: [{
-                    message: {
-                      role: 'assistant',
-                      content: '我正在用 DeepSeek 为您编写代码并保存文件。',
-                      tool_calls: [{
-                        id: 'call_wf_1',
-                        type: 'function',
-                        function: {
-                          name: 'write_file',
-                          arguments: JSON.stringify({ path: 'calculator.mjs', content: 'export const multiply = (a, b) => a * b;\n' }),
-                        },
-                      }],
-                    },
-                    finish_reason: 'tool_calls',
-                  }],
-                }));
-              }
-              return res.end(JSON.stringify({
-                model: body.model,
-                choices: [{
-                  message: {
-                    role: 'assistant',
-                    content: '文件 calculator.mjs 已成功创建，乘法函数实现完毕。',
-                  },
-                  finish_reason: 'stop',
-                }],
-              }));
-            }
-
-            return res.end(JSON.stringify({
-              model: body.model,
-              choices: [{
-                message: {
-                  role: 'assistant',
-                  content: 'Connection test OK',
-                },
-                finish_reason: 'stop',
-              }],
-            }));
-          }
-
-          res.statusCode = 404;
-          res.end(JSON.stringify({ error: 'not found' }));
-        });
-      });
-
-      await new Promise<void>((r) => dsSrv.listen(0, '127.0.0.1', () => r()));
-      servers.push(dsSrv);
-      const dsAddr = dsSrv.address() as net.AddressInfo;
-      const dsBase = `http://127.0.0.1:${dsAddr.port}`;
-
-      const proj = gitProject('proj-stage9-webcodex', {
-        'package.json': JSON.stringify({
-          name: 'proj-stage9',
-          type: 'module',
-          scripts: { test: vitestScript() },
-        }, null, 2),
-        'tests/stage9.test.ts': "import { it, expect } from 'vitest';\nit('Stage 9 真实测试通过', () => { expect(1).toBe(1); });\n",
-        'index.html': '<h1>Stage 9 Test</h1>\n',
-      });
-
-      const a = await launch(mk('user-stage9'));
-      await a.page.getByRole('button', { name: '暂不同意，先看看' }).click();
-      await a.page.getByTestId('onboarding-continue').click();
-      await a.page.getByTestId('workbench').waitFor();
-
-      // 在主进程内将发往 api.deepseek.com 的 fetch 转发到本地假 HTTP 服务
-      await a.app.evaluate(
-        (_el, { dsTarget }) => {
-          const origFetch = globalThis.fetch.bind(globalThis);
-          globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-            if (url.startsWith('https://api.deepseek.com')) {
-              const mapped = `${dsTarget}${url.slice('https://api.deepseek.com'.length)}`;
-              return origFetch(mapped, init);
-            }
-            return origFetch(input, init);
-          }) as typeof fetch;
-        },
-        { dsTarget: dsBase },
-      );
-
-      // 1. 设置页接入 DeepSeek API 并设为默认执行者
-      await a.page.getByTestId('nav-settings').click();
-      await a.page.getByTestId('settings-api-providers').waitFor();
-      await a.page.getByTestId('provider-preset-select').selectOption('deepseek');
-      await a.page.getByTestId('provider-secret-input').fill(DS_KEY);
-      await a.page.getByTestId('provider-save-test').click();
-      await a.page.getByTestId('provider-form-notice').waitFor();
-
-      const setDefaultBtn = a.page.getByRole('button', { name: '设为默认执行者' }).first();
-      await setDefaultBtn.waitFor();
-      await setDefaultBtn.click();
-      await a.page.waitForFunction(() => {
-        const el = document.querySelector('[data-testid="global-role-executor"]') as HTMLSelectElement | null;
-        return !!el && el.value.startsWith('api:');
-      });
-
-      // 2. 打开项目看板，验证 SOP 蓝图选择
-      await stubDialog(a.app, proj);
-      await a.page.getByTestId('nav-open-project').click();
-      await a.page.getByTestId('project').waitFor();
-
-      // 选用 SOP 蓝图
-      const sopSelect = a.page.getByTestId('select-sop-blueprint');
-      await sopSelect.selectOption('sop-desktop-offline');
-      const reqText = await a.page.getByTestId('request').inputValue();
-      expect(reqText).toContain('极简桌面离线工具 SOP');
-      await stage9Shot(a.page, '01-sop-blueprint-selected');
-
-      // 3. 点击侧栏中的「ChatGPT 网页」，体验官方视界
-      await a.page.getByTestId('nav-chatgpt-web').click();
-      await a.page.waitForSelector('#chatgpt-webview');
-      await a.page.waitForTimeout(500);
-      await stage9Shot(a.page, '02-chatgpt-official-webview');
-
-      // 4. 模拟从网页中提炼方案并转为当前项目任务
-      await a.page.evaluate(() => {
-        // @ts-ignore
-        window.prompt = () => '【来自 ChatGPT 网页方案】实现高精度乘法函数 calculator.mjs';
-      });
-      await a.page.getByRole('button', { name: '📥 提炼方案并转为任务' }).click();
-
-      // 阶段 P0-2-R2：统一受控确认门禁，提炼后必须经确认卡核准方可创建任务
-      await a.page.getByTestId('plan-import-preview').waitFor();
-      await a.page.getByTestId('confirm-import-plan-button').click();
-
-      // 跳过讨论直接进入开工计划
-      await a.page.getByTestId('skip-discussion-button').waitFor();
-      await a.page.getByTestId('skip-discussion-button').click();
-
-      // 自动切回任务并进入开工计划
-      await a.page.getByTestId('plan-card').waitFor();
-      const planText = await a.page.getByTestId('executor-info').innerText();
-      expect(planText).toContain('DeepSeek');
-      await stage9Shot(a.page, '03-deepseek-plan-ready');
-
-      // 5. 点击批准开工，由 DeepSeek 执行施工
-      await a.page.getByTestId('start-button').click();
-      await inState(a.page, 'reviewing');
-
-      // 验收卡呈现
-      const factsText = await a.page.getByTestId('facts').innerText();
-      expect(factsText).toContain('通过');
-      await stage9Shot(a.page, '04-deepseek-execution-acceptance');
-
-      // 6. 保存到项目
-      const overallBtn = a.page.getByTestId('confirm-overall');
-      await overallBtn.waitFor({ state: 'visible' });
-      await overallBtn.click();
-      await a.page.waitForFunction(() => {
-        const btn = document.querySelector('[data-testid="confirm-overall"]') as HTMLButtonElement | null;
-        return btn?.getAttribute('aria-pressed') === 'true';
-      });
-
-      const saveBtn = a.page.getByTestId('save-button');
-      await a.page.waitForFunction(() => !(document.querySelector('[data-testid="save-button"]') as HTMLButtonElement | null)?.disabled, { timeout: 15_000 });
-      await saveBtn.click();
-      if (await a.page.getByTestId('unchecked-confirm-panel').isVisible().catch(() => false)) {
-        await a.page.getByTestId('unchecked-confirm-save-button').click();
-      }
-      await a.page.waitForSelector('[data-testid="save-result-panel"][data-outcome="saved"]', { timeout: 30_000 });
-      await stage9Shot(a.page, '05-save-result-complete');
-
-      // 校验物理文件落盘
-      expect(fs.readFileSync(path.join(proj, 'calculator.mjs'), 'utf8')).toContain('multiply');
-    });
-  });
-
-  describe('阶段 P0-2 · ChatGPT 伴侣窗口安全控制、方案受控导入门禁与审查反馈包全流程闭环（E2E）', () => {
-    it('伴侣窗口生命周期与安全状态、方案输入与防绕过门禁失效、微调确认建任务与反馈包审查复制闭环', async () => {
-      const proj = gitProject('proj-p0-2-e2e', {
-        'package.json': JSON.stringify({ name: 'proj-p0-2-e2e', type: 'module' }),
-        'index.html': '<h1>P0-2 Test</h1>\n',
-      });
-
-      const a = await launch(mk('user-p0-2'));
-      await a.page.getByRole('button', { name: '暂不同意，先看看' }).click();
-      await a.page.getByTestId('onboarding-continue').click();
-      await a.page.getByTestId('workbench').waitFor();
-
-      // 1. 验证独立伴侣视界 IPC 状态与生命周期
-      const statusInit = await a.page.evaluate(async () => {
-        // @ts-ignore
-        return window.studio.getChatGPTCompanionStatus();
-      });
-      expect(statusInit.isOpen).toBe(false);
-      expect(statusInit.authStatus).toBe('LIVE_LOGIN_NOT_VERIFIED');
-
-      const openRes = await a.page.evaluate(async () => {
-        // @ts-ignore
-        return window.studio.openChatGPTCompanion();
-      });
-      expect(openRes.ok).toBe(true);
-      expect(openRes.status.isOpen).toBe(true);
-
-      // 1.1 在真实 Electron WebContents 与会话中验证真实服务端 302 重定向、子框架导航拦截与真实权限拒绝（杜绝假阳性）
-      const electronSec = await a.app.evaluate(
-        async (_e, args) => {
-          const { createRequire } = process.getBuiltinModule('module');
-          const req = createRequire(args.companionUrl);
-          const http = req('node:http');
-          const srv = http.createServer((req: any, res: any) => {
-            if (req.url === '/302-forbidden') {
-              res.writeHead(302, { Location: 'https://attacker-phishing.com/steal-token' });
-              res.end();
-            } else if (req.url === '/frame-test') {
-              res.writeHead(200, { 'Content-Type': 'text/html' });
-              res.end('<html><body><iframe id="sub" src="https://attacker-iframe.com/leak"></iframe></body></html>');
-            } else {
-              res.writeHead(200, { 'Content-Type': 'text/html' });
-              res.end('<html><body>OK</body></html>');
-            }
-          });
-          await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
-          const port = (srv.address() as any).port;
-          const redirectTestUrl = `http://127.0.0.1:${port}/302-forbidden`;
-          const frameTestUrl = `http://127.0.0.1:${port}/frame-test`;
-
-          const { chatgptCompanion } = req(args.companionPath);
-          const compWin = chatgptCompanion.getCompanionWindow();
-          if (!compWin) {
-            srv.close();
-            throw new Error('FAIL: 未找到已打开的真实伴侣视界 BrowserWindow');
-          }
-
-          // A. 验证服务端 302 重定向被真实拦截，且最终 URL 未加载攻击者域名
-          try {
-            await compWin.loadURL(redirectTestUrl);
-          } catch {
-            // will-redirect preventDefault 导致加载中止为预期行为
-          }
-          const blockedRedirect = chatgptCompanion.getLastBlockedUrl();
-          const finalUrlAfter302 = compWin.webContents.getURL();
-          const loadedPhishing = finalUrlAfter302.includes('attacker-phishing.com');
-
-          // B. 验证子框架（iframe）跨域非法导航被真实拦截
-          try {
-            await compWin.loadURL(frameTestUrl);
-            await new Promise((r) => setTimeout(r, 300));
-          } catch {
-            // will-frame-navigate 拦截
-          }
-          const blockedFrameNav = chatgptCompanion.getLastBlockedUrl();
-          const hasPhishingFrame = compWin.webContents.getURL().includes('attacker-iframe.com');
-
-          // C. 严格校验真实 Electron session 的系统权限请求与同步权限查询全拒绝（严禁 fallback : true 假阳性）
-          const checkHandler = chatgptCompanion.getPermissionCheckHandler();
-          if (!checkHandler || typeof checkHandler !== 'function') {
-            srv.close();
-            throw new Error('FAIL: chatgptCompanion 未配置 permissionCheckHandler，存在检测盲区');
-          }
-          const permCheckResult = checkHandler(compWin.webContents, 'geolocation', 'https://chatgpt.com', {});
-          if (permCheckResult !== false) {
-            srv.close();
-            throw new Error(`FAIL: geolocation 权限检查未被拒绝，实际返回: ${permCheckResult}`);
-          }
-
-          const reqHandler = chatgptCompanion.getPermissionRequestHandler();
-          if (!reqHandler || typeof reqHandler !== 'function') {
-            srv.close();
-            throw new Error('FAIL: chatgptCompanion 未配置 permissionRequestHandler，存在检测盲区');
-          }
-          let reqGranted: boolean | null = null;
-          reqHandler(compWin.webContents, 'geolocation', (granted: boolean) => {
-            reqGranted = granted;
-          });
-          if (reqGranted !== false) {
-            srv.close();
-            throw new Error(`FAIL: permissionRequestHandler 未返回 false，实际返回: ${reqGranted}`);
-          }
-
-          // D. 在真实 DOM 内验证 navigator.permissions.query 同步拒绝
-          let domPermState = 'unknown';
-          try {
-            domPermState = await compWin.webContents.executeJavaScript(
-              'navigator.permissions.query({ name: "geolocation" }).then(p => p.state).catch(() => "denied")'
-            );
-          } catch {
-            domPermState = 'denied';
-          }
-          if (domPermState !== 'denied') {
-            srv.close();
-            throw new Error(`FAIL: DOM 内 navigator.permissions.query 未返回 denied，实际状态: ${domPermState}`);
-          }
-
-          srv.close();
-          return {
-            blockedRedirect,
-            loadedPhishing,
-            blockedFrameNav,
-            hasPhishingFrame,
-            permDenied: true,
-            domPermState,
-          };
-        },
-        {
-          companionUrl: distMainUrl('chatgpt-companion.js'),
-          companionPath: fileURLToPath(distMainUrl('chatgpt-companion.js')),
-        },
-      );
-
-      expect(electronSec.blockedRedirect).toBe('https://attacker-phishing.com/steal-token');
-      expect(electronSec.loadedPhishing).toBe(false);
-      expect(electronSec.blockedFrameNav).toBe('https://attacker-iframe.com/leak');
-      expect(electronSec.hasPhishingFrame).toBe(false);
-      expect(electronSec.permDenied).toBe(true);
-      expect(electronSec.domPermState).toBe('denied');
-
-      const closeRes = await a.page.evaluate(async () => {
-        // @ts-ignore
-        return window.studio.closeChatGPTCompanion();
-      });
-      expect(closeRes.ok).toBe(true);
-
-      // 2. 打开项目并切换到 ChatGPT 官方视界
-      await stubDialog(a.app, proj);
-      await a.page.getByTestId('nav-open-project').click();
-      await a.page.getByTestId('project').waitFor();
-
-      await a.page.getByTestId('nav-chatgpt-web').click();
-      await a.page.waitForSelector('#chatgpt-webview');
-
-      // 验证诚实标注状态与项目名称
-      const authBadge = await a.page.getByTestId('chatgpt-auth-status').innerText();
-      expect(authBadge).toContain('LIVE_LOGIN_NOT_VERIFIED');
-      const curProjText = await a.page.getByTestId('chatgpt-current-project').innerText();
-      expect(curProjText).toContain('proj-p0-2-e2e');
-
-      // 2.1 测试网页自动抓取失败时的降级感知（不伪造自动获取成功）
-      await a.page.evaluate(() => {
-        // @ts-ignore
-        window.prompt = () => null;
-      });
-      const extractBtn = a.page.getByRole('button', { name: '📥 提炼方案并转为任务' });
-      await extractBtn.waitFor({ state: 'visible' });
-      await extractBtn.click();
-      const fallbackHint = a.page.getByTestId('manual-fallback-hint');
-      await fallbackHint.waitFor({ state: 'visible' });
-      expect(await fallbackHint.innerText()).toContain('未能直接从网页抓取内容');
-
-      // 3. 输入方案文本并解析
-      const rawInput = a.page.getByTestId('chatgpt-raw-input');
-      await rawInput.fill(`
-# 任务：编写大整数加法函数
-## 目标
-实现大整数加法函数 add_big.mjs 并通过验证
-## 施工范围
-- \`src/add_big.mjs\`
-## 验收标准
-- [ ] 导出 addBig 函数
-- [ ] 边界测试全部通过
-## 重要约束
-- 必须基于 Node 22 原生特性
-      `);
-
-      await a.page.getByTestId('parse-plan-button').click();
-      const previewCard = a.page.getByTestId('plan-import-preview');
-      await previewCard.waitFor({ state: 'visible' });
-
-      // 验证解析出的内容
-      const goalInput = a.page.getByTestId('preview-edited-goal');
-      expect(await goalInput.inputValue()).toContain('实现大整数加法函数 add_big.mjs');
-
-      // 4. 关键门禁测试：修改原始文本后，旧预览与旧确认立即失效
-      await rawInput.fill('输入已被用户修改');
-      expect(await previewCard.isVisible()).toBe(false);
-
-      // 5. 重新输入包含代码块的有效方案并解析
-      await rawInput.fill(`
-# 任务：实现精确乘法工具
-## 目标
-实现可靠乘法工具 multiply.mjs
-## 施工范围
-- \`src/multiply.mjs\`
-## 验收标准
-- [ ] 导出 multiply(a, b)
-## 重要约束
-- 必须遵循模块化规范
-\`\`\`javascript
-export function multiply(a, b) {
-  return a * b;
-}
-\`\`\`
-      `);
-      await a.page.getByTestId('parse-plan-button').click();
-      await previewCard.waitFor({ state: 'visible' });
-
-      // 验证代码块展示
-      const codeBlockPreview = a.page.getByTestId('preview-code-blocks');
-      await codeBlockPreview.waitFor({ state: 'visible' });
-      expect(await codeBlockPreview.innerText()).toContain('export function multiply');
-
-      // 微调目标、施工范围与验收标准
-      await goalInput.fill('实现可靠乘法工具 multiply.mjs（已微调）');
-      const scopeInput = a.page.getByTestId('preview-edited-scope');
-      await scopeInput.fill('src/multiply.mjs\nsrc/types.d.ts');
-      const criteriaInput = a.page.getByTestId('preview-edited-criteria');
-      await criteriaInput.fill('导出 multiply(a, b)\n通过精度边界测试');
-
-      // 5.1 验证目标项目下拉选择器与未选门禁拦截
-      const projSelect = a.page.getByTestId('target-project-select');
-      await projSelect.waitFor({ state: 'visible' });
-      const currentPid = await projSelect.inputValue();
-      expect(currentPid).toBeTruthy();
-      const selectedOptionText = await projSelect.locator('option:checked').innerText();
-      expect(selectedOptionText).toContain('proj-p0-2-e2e');
-
-      // 切换为未选择状态：确认按钮必须被禁用
-      await projSelect.selectOption({ value: '' });
-      const confirmBtn = a.page.getByTestId('confirm-import-plan-button');
-      expect(await confirmBtn.isDisabled()).toBe(true);
-
-      // 重新切回正确的目标项目
-      await projSelect.selectOption({ value: currentPid });
-      expect(await confirmBtn.isDisabled()).toBe(false);
-
-      // 5.2 验证清空目标门禁拦截：目标为空时确认按钮必须禁用，严禁回退旧值
-      await goalInput.fill('   ');
-      expect(await confirmBtn.isDisabled()).toBe(true);
-      await goalInput.fill('实现可靠乘法工具 multiply.mjs（已微调）');
-      expect(await confirmBtn.isDisabled()).toBe(false);
-
-      // 6. 显式确认导入，任务受控创建
-      await confirmBtn.click();
-
-      // 验证跳转至讨论/计划页，且任务标题已为微调后的目标
-      await a.page.getByTestId('task-page').waitFor();
-      const taskTitle = await a.page.getByTestId('task-title').innerText();
-      expect(taskTitle).toContain('实现可靠乘法工具 multiply.mjs（已微调）');
-
-      // 7. 验证反馈包内容审查与脱敏模态框（含隐私免责声明与人工核验勾选框）
-      const copyBtn = a.page.getByTestId('copy-chatgpt-feedback');
-      await copyBtn.waitFor({ state: 'visible' });
-      await copyBtn.click();
-
-      const reviewModal = a.page.getByTestId('feedback-review-modal');
-      await reviewModal.waitFor({ state: 'visible' });
-
-      // 验证隐私安全免责声明
-      const disclaimer = a.page.getByTestId('feedback-privacy-disclaimer');
-      await disclaimer.waitFor({ state: 'visible' });
-      expect(await disclaimer.innerText()).toContain('无法保证 100% 覆盖所有私有凭证');
-
-      const textarea = a.page.getByTestId('feedback-packet-textarea');
-      const packetContent = await textarea.inputValue();
-      expect(packetContent).toContain('Human-in-the-loop transfer · 阶段 P0-2');
-      expect(packetContent).toContain('### 宿主真实检查事实 (Host Verified Facts)');
-      expect(packetContent).toContain('无宿主自动化测试事实记录');
-
-      // 验证在勾选人工核验前，确认复制按钮处于禁用状态
-      const confirmCopyBtn = a.page.getByTestId('confirm-copy-feedback-button');
-      expect(await confirmCopyBtn.isDisabled()).toBe(true);
-
-      // 勾选人工核验复选框
-      await a.page.getByTestId('feedback-manual-review-ack').check();
-      expect(await confirmCopyBtn.isDisabled()).toBe(false);
-
-      // 7.1 验证当选项或正文发生变动时，人工核验确认必须立即重置失效
-      await a.page.getByTestId('feedback-opt-include-diagnostics').click();
-      expect(await a.page.getByTestId('feedback-manual-review-ack').isChecked()).toBe(false);
-      expect(await confirmCopyBtn.isDisabled()).toBe(true);
-
-      // 重新勾选核验
-      await a.page.getByTestId('feedback-manual-review-ack').check();
-      expect(await confirmCopyBtn.isDisabled()).toBe(false);
-
-      // 确认并复制
-      await confirmCopyBtn.click();
-      await a.page.waitForFunction(() => {
-        const btn = document.querySelector('[data-testid="copy-chatgpt-feedback"]');
-        return btn?.textContent?.includes('已复制反馈包');
-      });
-    });
   });
 });
 

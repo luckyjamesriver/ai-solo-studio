@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { AppStore, type AppStoreOptions } from './app-store.js';
-import type { SecretVault } from './claude-key.js';
+import type { SecretVault } from './secret-vault.js';
+import { DEFAULT_CLAUDE_API_MODEL } from '../thinking/claude-api.js';
 import {
   API_PROVIDER_CATALOG,
   findProviderPreset,
@@ -11,8 +12,12 @@ import {
 } from '../executor/api/catalog.js';
 import { redactApiSecrets, testProviderConnection, type ApiErrorCategory } from '../executor/api/client.js';
 
+export type { SecretVault };
+
 const PROFILES_RECORD_ID = 'provider-profiles';
 const SECRETS_RECORD_ID = 'provider-secrets';
+const LEGACY_CLAUDE_KEY_RECORD_ID = 'claude-api-key';
+const LEGACY_ROLES_RECORD_ID = 'ai-roles';
 export const PROVIDER_PROFILE_ID_RE = /^[a-z0-9_-]{1,48}$/;
 
 export interface StoredProviderProfile {
@@ -338,6 +343,99 @@ export class ProviderProfileStore {
       profile: view,
       message: tested.toolCallingSupported ? tested.note : tested.warning,
     };
+  }
+
+  /**
+   * 一次性平滑迁移旧版独立 `claude-api-key` 密文记录为统一通道池中的 `anthropic` Profile。
+   * - 绝不解密明文，直接搬移密文；
+   * - 若已存在 `anthropic` Profile 则不重复创建，直接复用其 ID；
+   * - 返回迁移目标 Profile ID（若未迁移或无需迁移则返回 null）。
+   */
+  async migrateLegacyClaudeKey(): Promise<string | null> {
+    const legacy = await this.app.read(LEGACY_CLAUDE_KEY_RECORD_ID);
+    if (!legacy) return null;
+    if (typeof legacy.migratedToProfileId === 'string' && legacy.migratedToProfileId) {
+      return legacy.migratedToProfileId;
+    }
+    if (legacy.configured !== true || typeof legacy.cipherB64 !== 'string' || !legacy.cipherB64) {
+      return null;
+    }
+
+    const profiles = await this.readProfilesMap();
+    const existingAnthropic = Object.values(profiles).find((p) => p.presetId === 'anthropic');
+    if (existingAnthropic) {
+      await this.app.update(
+        LEGACY_CLAUDE_KEY_RECORD_ID,
+        {},
+        () => ({
+          configured: false,
+          migratedToProfileId: existingAnthropic.id,
+          migratedAt: new Date().toISOString(),
+        }),
+        'claude-key-migrated-existing',
+      );
+      return existingAnthropic.id;
+    }
+
+    const legacyRoles = await this.app.read(LEGACY_ROLES_RECORD_ID);
+    const model =
+      typeof legacyRoles?.claudeModel === 'string' && legacyRoles.claudeModel.trim()
+        ? legacyRoles.claudeModel.trim().slice(0, 100)
+        : DEFAULT_CLAUDE_API_MODEL;
+    const preset = findProviderPreset('anthropic')!;
+    const id = `anthropic_migrated_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    const now = new Date().toISOString();
+
+    await this.app.update(
+      SECRETS_RECORD_ID,
+      { items: {} },
+      (cur) => {
+        const items = (cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>;
+        return { items: { ...items, [id]: { cipherB64: legacy.cipherB64 } } };
+      },
+      'provider-secret-migrate-claude',
+    );
+
+    const migratedProfile: StoredProviderProfile = {
+      id,
+      presetId: 'anthropic',
+      label: defaultLabel(preset.name, model),
+      protocol: 'anthropic',
+      endpoint: preset.defaultEndpoint,
+      model,
+      requiresKey: true,
+      hasSecret: true,
+      last4: typeof legacy.last4 === 'string' && legacy.last4 ? legacy.last4 : '****',
+      verifiedAt: typeof legacy.verifiedAt === 'string' ? legacy.verifiedAt : now,
+      toolCallingSupported: false,
+      executorReady: false,
+      toolWarning: '从旧版 Anthropic API Key 自动迁移（可用于首席/复核思考；如需担任执行者请点击重新测试连接）。',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.app.update(
+      PROFILES_RECORD_ID,
+      { items: {} },
+      (cur) => {
+        const items = (cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>;
+        return { items: { ...items, [id]: migratedProfile } };
+      },
+      'provider-profile-migrate-claude',
+    );
+
+    await this.app.update(
+      LEGACY_CLAUDE_KEY_RECORD_ID,
+      {},
+      () => ({
+        configured: false,
+        migratedToProfileId: id,
+        migratedAt: now,
+      }),
+      'claude-key-migrated',
+    );
+
+    return id;
   }
 
   async deleteProfile(id: string, onDeleted?: (id: string) => Promise<void> | void): Promise<ProviderProfileView[]> {

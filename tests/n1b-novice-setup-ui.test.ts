@@ -224,10 +224,8 @@ describe('AISS-N1B 模块 B & C：NoviceSetupPage 与双入口渲染', () => {
 
     const readyAiSettings: GlobalAiSettingsView = {
       codex: { available: false, statusLabel: '不可用', detail: '未安装' },
-      claudeKey: { configured: false, available: false, last4: null, verifiedAt: null, unavailableReason: null },
-      roles: { chief: 'codex', reviewer: 'none', claudeModel: 'claude-opus-5-5' },
+      roles: { chief: 'codex', reviewer: 'none' },
       sameAiNotice: null,
-      availableClaudeModels: ['claude-opus-5-5'],
       defaultExecutor: 'api:deepseek_12345678',
       providerProfiles: [
         {
@@ -371,10 +369,8 @@ describe('AISS-N1B R2 定点回归：异步竞态、空态禁写、同帧防重�
   function makeAiSettings(profiles: ProviderProfileView[]): GlobalAiSettingsView {
     return {
       codex: { available: false, statusLabel: '不可用', detail: '未安装' },
-      claudeKey: { configured: false, available: false, last4: null, verifiedAt: null, unavailableReason: null },
-      roles: { chief: 'codex', reviewer: 'none', claudeModel: 'claude-opus-5-5' },
+      roles: { chief: 'codex', reviewer: 'none' },
       sameAiNotice: null,
-      availableClaudeModels: ['claude-opus-5-5'],
       defaultExecutor: 'codex',
       providerProfiles: profiles,
     };

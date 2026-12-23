@@ -14,6 +14,7 @@ import { createStandaloneSandboxRunner, type StandaloneSandboxResult } from '../
 import { CodexExecutor, VERIFIED_CODEX_VERSION } from '../core/executor/adapters/codex.js';
 import { ApiAgentExecutor } from '../core/executor/adapters/api-agent.js';
 import { ClaudeCodeExecutor } from '../core/executor/adapters/claude-code.js';
+import { GeminiCliExecutor } from '../core/executor/adapters/gemini-cli.js';
 import { AcpExecutor } from '../core/executor/adapters/acp.js';
 import {
   findSubscriptionCliSpec,
@@ -22,14 +23,15 @@ import {
 } from '../core/executor/cli/subscriptions.js';
 import { API_PROVIDER_CATALOG, findProviderPreset, normalizeApiEndpoint } from '../core/executor/api/catalog.js';
 import { fetchProviderModels } from '../core/executor/api/client.js';
-import { ClaudeApiThinker } from '../core/thinking/claude-api.js';
+import { ApiThinker } from '../core/thinking/api-thinker.js';
+import { SubscriptionCliThinker } from '../core/thinking/subscription-cli-thinker.js';
 import { ClaudeCliThinker, DEV_PERSONAL_ENV } from '../core/thinking/claude-cli.js';
 import { CodexThinker } from '../core/thinking/codex.js';
 import { RecentProjects } from '../core/app/recent.js';
 import { BudgetGuard } from '../core/app/budget-guard.js';
 import { DisclosureStore, buildDisclosure } from '../core/app/disclosure.js';
 import { AppStore } from '../core/app/app-store.js';
-import { ClaudeKeyStore, type SecretVault } from '../core/app/claude-key.js';
+import type { SecretVault } from '../core/app/secret-vault.js';
 import {
   ProviderProfileStore,
   PROVIDER_PROFILE_ID_RE,
@@ -39,8 +41,8 @@ import { SubscriptionCliStore } from '../core/app/subscription-clis.js';
 import {
   AiSettingsStore,
   buildSameAiNotice,
-  buildVerifiedExecutorOptions,
-  SUGGESTED_CLAUDE_MODELS,
+  buildVerifiedAiChannels,
+  type AiChannelId,
   type GlobalAiSettingsView,
 } from '../core/app/ai-settings.js';
 import { TaskStore } from '../core/task/store.js';
@@ -48,7 +50,6 @@ import { TaskController } from '../core/app/task-controller.js';
 import { TaskPrefs } from '../core/app/prefs.js';
 import { OpenProjectManager, type WorkbenchEntry } from '../core/app/open-projects.js';
 import { localApfsProbe, RecordStore, VolumeNotSupportedError, WriterLockedError, type OpenOptions } from '../core/persistence/index.js';
-import { chatgptCompanion } from './chatgpt-companion.js';
 import { createMainWindowState, createWillQuitHandler, showOpenDialogSafely } from './lifecycle.js';
 
 /**
@@ -83,13 +84,13 @@ const safeStorageVault: SecretVault = {
     if (!ok) {
       return {
         ok: false,
-        reason: '当前系统的安全加密存储（safeStorage）不可用，拒绝以明文存储或解密 Anthropic API Key。',
+        reason: '当前系统的安全加密存储（safeStorage）不可用，拒绝以明文存储或解密 API Key。',
       };
     }
     if (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text') {
       return {
         ok: false,
-        reason: '当前 Linux 桌面环境未配置系统密钥环（当前后端为明文 basic_text），拒绝以明文保存 Anthropic API Key。',
+        reason: '当前 Linux 桌面环境未配置系统密钥环（当前后端为明文 basic_text），拒绝以明文保存 API Key。',
       };
     }
     return { ok: true };
@@ -103,10 +104,22 @@ const safeStorageVault: SecretVault = {
     return res.result;
   },
 };
-const claudeKeyStore = () => new ClaudeKeyStore(dataDir(), safeStorageVault, STORE_OPTS);
 const providerProfileStore = () => new ProviderProfileStore(dataDir(), safeStorageVault, STORE_OPTS);
 const subscriptionCliStore = () => new SubscriptionCliStore(dataDir(), STORE_OPTS);
 const aiSettingsStore = () => new AiSettingsStore(dataDir(), STORE_OPTS);
+let legacyClaudeMigrationPromise: Promise<void> | null = null;
+async function ensureLegacyClaudeMigrated(): Promise<void> {
+  if (!legacyClaudeMigrationPromise) {
+    legacyClaudeMigrationPromise = (async () => {
+      const migratedId = await providerProfileStore().migrateLegacyClaudeKey();
+      await aiSettingsStore().migrateLegacyClaudeRoles(migratedId ? `api:${migratedId}` : 'unset');
+    })().catch((err) => {
+      legacyClaudeMigrationPromise = null;
+      throw err;
+    });
+  }
+  return legacyClaudeMigrationPromise;
+}
 let budgetGuardSingleton: BudgetGuard | null = null;
 function getBudgetGuard(): BudgetGuard {
   if (!budgetGuardSingleton) {
@@ -176,7 +189,9 @@ async function probeSubscriptionCli(
   const exec =
     cliId === 'claude_cli'
       ? new ClaudeCodeExecutor({ command: foundTool.path, model: opts.model, riskGate: store })
-      : new AcpExecutor({ cliId, command: foundTool.path, model: opts.model, riskGate: store });
+      : cliId === 'gemini_cli'
+        ? new GeminiCliExecutor({ command: foundTool.path, model: opts.model, riskGate: store })
+        : new AcpExecutor({ cliId, command: foundTool.path, model: opts.model, riskGate: store });
   const detect = await exec.detect();
   subProbeCache.set(cliId, { resolvedPath: foundTool.path, at: Date.now(), detect });
   return detect;
@@ -195,11 +210,12 @@ async function detectCodexAvailability(
   }
 }
 
-async function getVerifiedExecutorsForMain(
+async function getVerifiedChannelsForMain(
   explicitCodexCmd?: string,
   onlyIfEnabled = false,
   opts: { strictProbes?: boolean } = {},
 ) {
+  await ensureLegacyClaudeMigrated();
   const strict = opts.strictProbes === true;
   let hasProbeError = false;
   let probeError: unknown;
@@ -221,18 +237,19 @@ async function getVerifiedExecutorsForMain(
   if (strict && hasProbeError) {
     throw probeError;
   }
+  const channels = buildVerifiedAiChannels(codex.available, profiles, subscriptions);
   return {
     codex,
     profiles,
     subscriptions,
-    verified: buildVerifiedExecutorOptions(codex.available, profiles, subscriptions),
+    channels,
+    verified: channels.filter((c) => c.canExecute),
   };
 }
 
 async function getGlobalAiView(): Promise<GlobalAiSettingsView> {
-  const [{ codex, profiles, subscriptions, verified }, claudeKey, roles, defaultExecutor, standalone] = await Promise.all([
-    getVerifiedExecutorsForMain(),
-    claudeKeyStore().status(),
+  const [{ codex, profiles, subscriptions, channels, verified }, roles, defaultExecutor, standalone] = await Promise.all([
+    getVerifiedChannelsForMain(),
     aiSettingsStore().getGlobalRoles(),
     aiSettingsStore().getDefaultExecutor(),
     getStandaloneSandbox(),
@@ -247,20 +264,65 @@ async function getGlobalAiView(): Promise<GlobalAiSettingsView> {
     codex: {
       available: codex.available,
       statusLabel: codex.available ? '可用' : '不可用',
-      detail: codex.note ?? (codex.available ? '本机 ChatGPT 登录 / Codex CLI 就绪' : '尚未安装或尚未登录 Codex'),
+      detail: codex.note ?? (codex.available ? '本机 Codex CLI 就绪' : '尚未安装或尚未登录 Codex'),
     },
-    claudeKey,
     roles,
-    sameAiNotice: buildSameAiNotice(roles.chief, roles.reviewer),
-    availableClaudeModels: SUGGESTED_CLAUDE_MODELS,
+    sameAiNotice: buildSameAiNotice(roles.chief, roles.reviewer, channels),
     executorPresets: API_PROVIDER_CATALOG,
     providerProfiles: profiles,
     subscriptionClis: subscriptions,
+    verifiedChannels: channels,
     verifiedExecutors: verified,
     defaultExecutor,
     executorProblem,
     standaloneSandbox: standalone.status,
   };
+}
+
+async function buildThinkerForChannel(channelId: AiChannelId, codexPath: string) {
+  if (channelId === 'unset') {
+    throw new Error('当前角色未设置（原 AI 通道可能已删除或停用），请先在「设置 → AI 与角色」重新指定。');
+  }
+  if (channelId === 'codex') {
+    return new CodexThinker({ command: codexPath });
+  }
+  if (channelId.startsWith('api:')) {
+    const profileId = channelId.slice(4);
+    const profile = await providerProfileStore().getProfile(profileId);
+    if (!profile || !profile.available) {
+      throw new Error('所选 API 思考者通道不可用或已被删除，请前往「设置 → AI 与角色」重新配置。');
+    }
+    return new ApiThinker({
+      id: channelId,
+      displayName: `${profile.label}（API）`,
+      service: `${profile.presetName}（${profile.endpointOrigin}）`,
+      protocol: profile.protocol,
+      endpoint: profile.endpoint,
+      model: profile.model,
+      requiresKey: profile.requiresKey,
+      getSecret: () => providerProfileStore().getSecret(profileId),
+      budgetGuard: getBudgetGuard(),
+    });
+  }
+  if (channelId.startsWith('sub:')) {
+    const cliIdRaw = channelId.slice(4);
+    if (!isSubscriptionCliId(cliIdRaw)) {
+      throw new Error(`未知的本机订阅 CLI 标识：${channelId}`);
+    }
+    const store = subscriptionCliStore();
+    const rec = await store.getRiskRecord(cliIdRaw);
+    const spec = findSubscriptionCliSpec(cliIdRaw)!;
+    const foundTool = await resolveTool(spec.binaryName, {});
+    const command = foundTool?.path ?? spec.binaryName;
+    const model = typeof rec?.model === 'string' && rec.model.trim() ? rec.model.trim() : undefined;
+    return new SubscriptionCliThinker({
+      cliId: cliIdRaw,
+      command,
+      ...(model ? { model } : {}),
+      riskGate: store,
+    });
+  }
+  throw new Error(`未知的 AI 思考者通道标识：${channelId}`);
 }
 
 openProjects.setHealthProbe(async (): Promise<WorkbenchEntry[]> => {
@@ -331,8 +393,10 @@ async function createController(dir: string): Promise<TaskController> {
   return new TaskController({
     repo: dir,
     makeExecutor: () => new CodexExecutor({ command: codexPath }),
+    getVerifiedChannels: async (opts) =>
+      (await getVerifiedChannelsForMain(codexPath, true, { strictProbes: opts?.strict === true })).channels,
     getVerifiedExecutors: async (opts) =>
-      (await getVerifiedExecutorsForMain(codexPath, true, { strictProbes: opts?.strict === true })).verified,
+      (await getVerifiedChannelsForMain(codexPath, true, { strictProbes: opts?.strict === true })).verified,
     ...(standalone.runner ? { fallbackSandboxRunner: standalone.runner } : {}),
     resolveExecutor: async (executorId?: string) => {
       const target = executorId ?? (await aiSettingsStore().getDefaultExecutor());
@@ -365,13 +429,20 @@ async function createController(dir: string): Promise<TaskController> {
                 riskGate: store,
                 ...(sandboxRunner ? { sandboxRunner } : {}),
               })
-            : new AcpExecutor({
-                cliId: cliIdRaw,
-                command,
-                model,
-                riskGate: store,
-                ...(sandboxRunner ? { sandboxRunner } : {}),
-              });
+            : cliIdRaw === 'gemini_cli'
+              ? new GeminiCliExecutor({
+                  command,
+                  model,
+                  riskGate: store,
+                  ...(sandboxRunner ? { sandboxRunner } : {}),
+                })
+              : new AcpExecutor({
+                  cliId: cliIdRaw,
+                  command,
+                  model,
+                  riskGate: store,
+                  ...(sandboxRunner ? { sandboxRunner } : {}),
+                });
         return {
           executor,
           ...(sandboxRunner ? { sandboxRunner } : {}),
@@ -420,24 +491,7 @@ async function createController(dir: string): Promise<TaskController> {
     },
     devPersonalEnabled,
     aiSettings: aiSettingsStore(),
-    getAiAvailability: async () => {
-      const [codex, keyStatus] = await Promise.all([
-        detectCodexAvailability(codexPath),
-        claudeKeyStore().status(),
-      ]);
-      return {
-        codexAvailable: codex.available,
-        claudeAvailable: keyStatus.configured && keyStatus.available,
-      };
-    },
-    makeThinkerByProvider: (provider, model) =>
-      provider === 'claude'
-        ? new ClaudeApiThinker({
-            ...(model ? { model } : {}),
-            getSecret: () => claudeKeyStore().getSecret(),
-            budgetGuard: getBudgetGuard(),
-          })
-        : new CodexThinker({ command: codexPath }),
+    makeThinkerByChannel: (channelId) => buildThinkerForChannel(channelId, codexPath),
     pickDirectory: async () => {
       const r = await showOpenDialogForMain({ properties: ['openDirectory'], title: '选择允许 AI 修改的另一个文件夹' });
       return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
@@ -672,9 +726,9 @@ async function health(): Promise<HealthReport & { firstRun?: boolean }> {
 }
 
 async function disclosure() {
-  const [codex, keyStatus, profiles, subscriptions] = await Promise.all([
+  await ensureLegacyClaudeMigrated();
+  const [codex, profiles, subscriptions] = await Promise.all([
     resolveTool('codex', {}),
-    claudeKeyStore().status().catch(() => ({ configured: false, available: false })),
     providerProfileStore().listProfiles().catch(() => []),
     subscriptionCliStore()
       .listViews((cliId) => probeSubscriptionCli(cliId, { onlyIfEnabled: true }))
@@ -685,18 +739,19 @@ async function disclosure() {
       .filter((p) => p.available)
       .map((p) => ({
         name: `${p.presetName}（${p.endpointOrigin}）`,
-        role: p.executorReady ? '担任后台执行者，读取并修改你指定任务副本中的文件' : '已配置 API 连接（支持对话/思考）',
+        role: p.executorReady
+          ? '可担任首席/复核思考者，也可担任后台执行者读取并修改你指定任务副本中的文件'
+          : '已配置 API 连接（可担任首席/复核思考者）',
       })),
     ...subscriptions
       .filter((s) => s.enabled)
       .map((s) => ({
         name: s.displayName,
-        role: `本机订阅 CLI（风险自担${s.model ? `，模型 ${s.model}` : ''}）：担任后台执行者，读取并修改你指定任务副本中的文件；按本机登录账号额度计费`,
+        role: `本机订阅 CLI（风险自担${s.model ? `，模型 ${s.model}` : ''}）：可担任首席/复核思考者或后台执行者；按本机登录账号额度计费`,
       })),
   ];
   const content = buildDisclosure({
     codexInstalled: !!codex,
-    claudeApiConfigured: keyStatus.configured && keyStatus.available,
     devPersonalClaude: process.env[DEV_PERSONAL_ENV] === '1' && !app.isPackaged,
     apiServices,
   });
@@ -704,6 +759,7 @@ async function disclosure() {
 }
 
 async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
+  await ensureLegacyClaudeMigrated();
   const bundledBinDir = resolveBundledBinDir();
   const activeEntry = openProjects.find(openProjects.activeId);
   const activeDir = activeEntry?.path ?? null;
@@ -836,30 +892,10 @@ ipcMain.handle('disclosure:accept', async () => {
   await disclosureStore().accept((await disclosure()).content);
   return disclosure();
 });
-ipcMain.handle('settings:getClaudeKey', () => claudeKeyStore().status());
-ipcMain.handle('settings:saveClaudeKey', async (_e, secret: unknown) => {
-  if (typeof secret !== 'string' || secret.length > 512) {
-    throw new Error('无效的 API Key 输入参数。');
-  }
-  const roles = await aiSettingsStore().getGlobalRoles();
-  return claudeKeyStore().save(secret, { model: roles.claudeModel });
-});
-ipcMain.handle('settings:deleteClaudeKey', () =>
-  claudeKeyStore().delete(() => aiSettingsStore().onClaudeKeyDeleted()),
-);
 ipcMain.handle('settings:getAi', () => getGlobalAiView());
-ipcMain.handle('settings:saveAiRoles', async (_e, chief: unknown, reviewer: unknown, model: unknown) => {
-  const [codex, claudeKey] = await Promise.all([
-    detectCodexAvailability(),
-    claudeKeyStore().status(),
-  ]);
-  await aiSettingsStore().saveGlobalRoles(
-    { chief, reviewer, claudeModel: model },
-    {
-      codexAvailable: codex.available,
-      claudeAvailable: claudeKey.configured && claudeKey.available,
-    },
-  );
+ipcMain.handle('settings:saveAiRoles', async (_e, chief: unknown, reviewer: unknown) => {
+  const { channels } = await getVerifiedChannelsForMain();
+  await aiSettingsStore().saveGlobalRoles({ chief, reviewer }, channels);
   return getGlobalAiView();
 });
 
@@ -907,8 +943,8 @@ ipcMain.handle('providers:delete', async (_e, id: unknown) => {
   return getGlobalAiView();
 });
 ipcMain.handle('settings:saveDefaultExecutor', async (_e, id: unknown) => {
-  const { verified } = await getVerifiedExecutorsForMain();
-  await aiSettingsStore().saveDefaultExecutor(id, verified);
+  const { channels } = await getVerifiedChannelsForMain();
+  await aiSettingsStore().saveDefaultExecutor(id, channels);
   return getGlobalAiView();
 });
 ipcMain.handle('subscriptions:list', () =>
@@ -933,12 +969,6 @@ ipcMain.handle('subscriptions:disable', async (_e, id: unknown) => {
   );
   return getGlobalAiView();
 });
-
-// 阶段 P0-2：ChatGPT 独立安全伴侣视界 IPC 处理程序
-ipcMain.handle('chatgpt:openCompanion', () => chatgptCompanion.openCompanion());
-ipcMain.handle('chatgpt:closeCompanion', () => chatgptCompanion.closeCompanion());
-ipcMain.handle('chatgpt:getStatus', () => chatgptCompanion.getStatus());
-ipcMain.handle('chatgpt:openSystemBrowser', () => chatgptCompanion.openSystemBrowser());
 
 // 单实例（ADR 0005）：第二个实例只唤起已有窗口，不启动，更不会写数据——所有写入都来自同一个主进程。
 const gotSingleInstanceLock = app.requestSingleInstanceLock();

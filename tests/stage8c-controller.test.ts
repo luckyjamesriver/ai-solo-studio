@@ -175,10 +175,8 @@ describe('阶段 8C · 独立检查沙箱与控制器/验收/设置页全链路�
         env: null,
         aiSettings: {
           codex: { available: false, statusLabel: '不可用', detail: '未安装' },
-          claudeKey: { configured: false, available: false, last4: null, verifiedAt: null, unavailableReason: null },
-          roles: { chief: 'codex', reviewer: 'none', claudeModel: 'claude-opus-5-5' },
+          roles: { chief: 'codex', reviewer: 'none' },
           sameAiNotice: null,
-          availableClaudeModels: ['claude-opus-5-5'],
           standaloneSandbox: linuxStandalone.status,
         },
         error: null,

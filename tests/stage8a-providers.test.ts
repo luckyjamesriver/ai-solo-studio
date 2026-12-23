@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { SecretVault } from '../src/core/app/claude-key.js';
+import type { SecretVault } from '../src/core/app/secret-vault.js';
 import { ProviderProfileStore } from '../src/core/app/provider-profiles.js';
 import {
   API_PROVIDER_CATALOG,
