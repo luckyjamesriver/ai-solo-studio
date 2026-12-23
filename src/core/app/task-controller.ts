@@ -54,10 +54,20 @@ import {
   type ProjectBriefView,
 } from '../thinking/flow/index.js';
 import {
+  DEFAULT_REQUIREMENT_RECORD_ID,
+  REQUIREMENTS_COLLECTION,
   RequirementsStore,
   type FreezeRequirementResult,
   type RequirementDraftView,
 } from '../novice/requirements-store.js';
+import {
+  DemoStore,
+  type DemoPreviewView,
+  type NoviceDemoStateView,
+  type RevertDemoSnapshotResult,
+  type SubmitDemoAnnotationResult,
+} from '../novice/demo-store.js';
+import type { DemoDiffSnapshot, DemoStage } from '../novice/demo-state.js';
 
 export interface PlanInput {
   goal: string;
@@ -133,6 +143,7 @@ export class TaskController {
   private runner: TaskRunner | undefined;
   private discussion: DiscussionService | undefined;
   private requirements: RequirementsStore | undefined;
+  private demo: DemoStore | undefined;
   private readonly active = new Set<string>();
   private readonly startErrors = new Map<string, string>();
 
@@ -201,6 +212,98 @@ export class TaskController {
   /** N2A：校验方案卡阻断项清零后冻结规格，原子写入 docs/requirements/ 并更新状态为 approved。 */
   async freezeRequirementSpec(): Promise<FreezeRequirementResult> {
     return this.reqStore().freezeSpec();
+  }
+
+  private demoStore(): DemoStore {
+    this.demo ??= new DemoStore({
+      projectRoot: this.o.repo,
+      getRecordStore: () => this.openRecordStore(),
+      createTask: (request) => this.createTask(request),
+      listTasks: () => this.listTasksRaw(),
+      getSandboxRunner: () => this.r().resolveProjectSandboxRunner(),
+      checkProjectBlockingReason: async () => {
+        if (await this.hasRunningTasks()) {
+          return MESSAGES.busy;
+        }
+        const tasks = await this.listTasksRaw();
+        if (tasks.some((t) => !!t.manualReview)) {
+          return MESSAGES.abnormal;
+        }
+        return null;
+      },
+      resolveRequirementFreezeState: async () => {
+        const store = await this.openRecordStore();
+        const existing = await store.repo(REQUIREMENTS_COLLECTION).get(DEFAULT_REQUIREMENT_RECORD_ID);
+        if (!existing) {
+          return { reopenedDraft: false, approvedVersion: null };
+        }
+        const s6 = existing.value.step6;
+        if (s6.status !== 'approved') {
+          return {
+            reopenedDraft: s6.frozenHistory.length > 0,
+            approvedVersion: null,
+          };
+        }
+        return {
+          reopenedDraft: false,
+          approvedVersion: s6.frozenVersion ?? 'v1.0',
+        };
+      },
+    });
+    return this.demo;
+  }
+
+  /** N3A：读取本项目三级 Demo 当前状态、诚实标签、批注、快照与双轨验收视图。 */
+  async demoGetState(): Promise<NoviceDemoStateView> {
+    return this.demoStore().getState();
+  }
+
+  /** N3A：基于已冻结 spec.v1.0.json 初始化或升级本项目 Demo 阶段。 */
+  async demoBootstrap(input?: unknown): Promise<NoviceDemoStateView> {
+    return this.demoStore().bootstrap(input);
+  }
+
+  /** N3A：启动受控本地回环（127.0.0.1:0）只读站点预览服务。 */
+  async demoStartPreview(): Promise<DemoPreviewView> {
+    return this.demoStore().startPreview();
+  }
+
+  /** N3A：停止本项目本地回环预览服务并释放监听端口。 */
+  async demoStopPreview(): Promise<DemoPreviewView> {
+    return this.demoStore().stopPreview();
+  }
+
+  /** N3A：提交视觉点选批注并复用 TaskController.createTask 创建隔离 worktree 修改任务。 */
+  async demoSubmitAnnotation(input: unknown): Promise<SubmitDemoAnnotationResult> {
+    return this.demoStore().submitAnnotation(input);
+  }
+
+  /** N3A：执行机器轨道（runProjectChecks + 静态 A11y/密钥扫描）与用户轨道验收并返回白话结果。 */
+  async demoRunAcceptance(input?: unknown): Promise<NoviceDemoStateView> {
+    return this.demoStore().runAcceptance(input);
+  }
+
+  /** N3A：校验 beforeCommitSha 归属当前项目历史后执行安全无损回滚。 */
+  async demoRevertSnapshot(snapshotIdOrSha: unknown): Promise<RevertDemoSnapshotResult> {
+    return this.demoStore().revertSnapshot(snapshotIdOrSha);
+  }
+
+  /** N3A：登记绑定真实 Git 前后 Commit SHA 的对比快照。 */
+  async recordDemoCommitSnapshot(input: {
+    beforeCommitSha: string;
+    afterCommitSha: string;
+    summary: string;
+    annotationIds?: readonly string[];
+    demoStage?: DemoStage;
+  }): Promise<DemoDiffSnapshot> {
+    return this.demoStore().recordCommitSnapshot(input);
+  }
+
+  /** 项目关闭时释放关联的运行期资源（如受控本地预览端口），防止遗留孤儿监听服务。 */
+  async disposeProjectResources(): Promise<void> {
+    if (this.demo) {
+      await this.demo.dispose().catch(() => undefined);
+    }
   }
 
   isTaskActive(id: string): boolean {
@@ -325,6 +428,10 @@ export class TaskController {
     const threadId = await this.d().ensureBoundThread(t);
     const bound = await this.r().bindThread(t.id, threadId);
     return this.view(bound);
+  }
+
+  async createTask(request: unknown): Promise<TaskView> {
+    return this.create(request);
   }
 
   private async withTaskOp<T>(

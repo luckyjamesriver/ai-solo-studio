@@ -31,6 +31,7 @@ import { RecentProjects } from '../core/app/recent.js';
 import { BudgetGuard } from '../core/app/budget-guard.js';
 import { EntryModeStore } from '../core/novice/entry-mode.js';
 import { listNoviceTemplates } from '../core/novice/template-catalog.js';
+import { stopAllDemoPreviewServers } from '../core/novice/demo-preview-server.js';
 import { DisclosureStore, buildDisclosure } from '../core/app/disclosure.js';
 import { AppStore } from '../core/app/app-store.js';
 import type { SecretVault } from '../core/app/secret-vault.js';
@@ -801,6 +802,13 @@ ipcMain.handle('novice:listTemplates', () => listNoviceTemplates());
 ipcMain.handle('novice:getRequirementDraft', (_e, projectId: unknown) => controllerFor(projectId).getRequirementDraft());
 ipcMain.handle('novice:saveRequirementDraft', (_e, projectId: unknown, patch: unknown) => controllerFor(projectId).saveRequirementDraft(patch));
 ipcMain.handle('novice:freezeRequirementSpec', (_e, projectId: unknown) => controllerFor(projectId).freezeRequirementSpec());
+ipcMain.handle('novice:demoGetState', (_e, projectId: unknown) => controllerFor(projectId).demoGetState());
+ipcMain.handle('novice:demoBootstrap', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoBootstrap(input));
+ipcMain.handle('novice:demoStartPreview', (_e, projectId: unknown) => controllerFor(projectId).demoStartPreview());
+ipcMain.handle('novice:demoStopPreview', (_e, projectId: unknown) => controllerFor(projectId).demoStopPreview());
+ipcMain.handle('novice:demoSubmitAnnotation', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoSubmitAnnotation(input));
+ipcMain.handle('novice:demoRunAcceptance', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoRunAcceptance(input));
+ipcMain.handle('novice:demoRevertSnapshot', (_e, projectId: unknown, id: unknown) => controllerFor(projectId).demoRevertSnapshot(id));
 ipcMain.handle('budget:get', () => getBudgetGuard().getStatus());
 ipcMain.handle('budget:save', (_e, input: unknown) => getBudgetGuard().updateConfig(input));
 ipcMain.handle('projects:listOpen', () => openProjects.listSummaries());
@@ -996,8 +1004,9 @@ if (!gotSingleInstanceLock) {
     app.on('activate', () => BrowserWindow.getAllWindows().length === 0 && createWindow());
   });
 }
-// 退出时通过防重入异步清理等待释放数据目录租约（附带超时兜底，防止永久挂起）
+// 退出时通过防重入异步清理等待释放预览端口与数据目录租约（附带超时兜底，防止永久挂起）
 const willQuit = createWillQuitHandler({
+  stopPreviewServers: () => stopAllDemoPreviewServers(),
   closeAll: () => RecordStore.closeAll(),
   quit: () => app.quit(),
   timeoutMs: 5_000,

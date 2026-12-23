@@ -45,7 +45,11 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd,
  * E2E 测试项目不在本仓库内，所以 test 脚本写仓库自身 Vitest 的绝对路径；
  * verbose + no-color 让宿主能解析逐项测试名并保持输出可脱敏展示。
  */
-const vitestScript = (extra = '') => `${path.resolve(root, 'node_modules', '.bin', 'vitest')} run --reporter=verbose --no-color${extra ? ` ${extra}` : ''}`;
+const localVitestBin = path.resolve(root, 'node_modules', '.bin', 'vitest');
+const resolvedVitestBin = fs.existsSync(localVitestBin)
+  ? localVitestBin
+  : path.join(path.dirname(createRequire(import.meta.url).resolve('vitest/package.json')), 'vitest.mjs');
+const vitestScript = (extra = '') => `${resolvedVitestBin} run --reporter=verbose --no-color${extra ? ` ${extra}` : ''}`;
 function gitProject(name: string, files: Record<string, string> = { 'index.html': '<h1>hi</h1>' }): string {
   const d = path.join(mk('proj'), name);
   fs.mkdirSync(d);
@@ -697,7 +701,7 @@ describe('施工模式界面', () => {
     expect(r.fullTrustNoAck).toContain('我已了解风险');
     expect(r.badId).toContain('找不到');
     expect(r.forgedProject).toContain('找不到');
-    expect(r.apis).toEqual(['acceptDisclosure', 'ackDenied', 'addExtraDir', 'adjudicateDiscussion', 'chooseProject', 'closeProject', 'confirmCriterion', 'confirmDiscussionRequirements', 'confirmDiscussionSend', 'confirmOverall', 'confirmScopeChange', 'continueTask', 'createTask', 'decideDiscussionApproval', 'deleteProviderProfile', 'detectEnvironment', 'disableSubscriptionCli', 'discardTask', 'editReworkPermissions', 'enableSubscriptionCli', 'exportExternalTask', 'fetchProviderModels', 'freezeRequirementSpec', 'getAcceptanceView', 'getAiSettings', 'getBudgetGuard', 'getDisclosure', 'getDiscussionView', 'getEntryMode', 'getNoviceEnvSummary', 'getProjectBrief', 'getProjectRoles', 'getRequirementDraft', 'getSaveHistory', 'getTask', 'getWorkbench', 'importExternalReport', 'initProject', 'listNoviceTemplates', 'listOpenProjects', 'listProviderCatalog', 'listProviderProfiles', 'listSubscriptionClis', 'listTasks', 'modifyDiscussionRequirements', 'onSaveProgress', 'openPreview', 'openRecent', 'projectStatus', 'recentProjects', 'recheck', 'rejectCriterion', 'removeExtraDir', 'resolveDiscussionFailure', 'retryCleanup', 'revealHandoff', 'revealProject', 'reworkConflictTask', 'reworkExternalTask', 'reworkTask', 'saveAiRoles', 'saveAndTestProvider', 'saveBudgetGuard', 'saveDefaultExecutor', 'savePlan', 'saveProjectBrief', 'saveProjectExecutor', 'saveProjectRoles', 'saveRequirementDraft', 'saveTask', 'saveUncheckedTask', 'sendDiscussionChat', 'setEntryMode', 'setTaskExecutor', 'skipDiscussion', 'skipPreview', 'startDiscussion', 'startTask', 'stopTask', 'undoFromHistory', 'undoSave']);
+    expect(r.apis).toEqual(['acceptDisclosure', 'ackDenied', 'addExtraDir', 'adjudicateDiscussion', 'chooseProject', 'closeProject', 'confirmCriterion', 'confirmDiscussionRequirements', 'confirmDiscussionSend', 'confirmOverall', 'confirmScopeChange', 'continueTask', 'createTask', 'decideDiscussionApproval', 'deleteProviderProfile', 'demoBootstrap', 'demoGetState', 'demoRevertSnapshot', 'demoRunAcceptance', 'demoStartPreview', 'demoStopPreview', 'demoSubmitAnnotation', 'detectEnvironment', 'disableSubscriptionCli', 'discardTask', 'editReworkPermissions', 'enableSubscriptionCli', 'exportExternalTask', 'fetchProviderModels', 'freezeRequirementSpec', 'getAcceptanceView', 'getAiSettings', 'getBudgetGuard', 'getDisclosure', 'getDiscussionView', 'getEntryMode', 'getNoviceEnvSummary', 'getProjectBrief', 'getProjectRoles', 'getRequirementDraft', 'getSaveHistory', 'getTask', 'getWorkbench', 'importExternalReport', 'initProject', 'listNoviceTemplates', 'listOpenProjects', 'listProviderCatalog', 'listProviderProfiles', 'listSubscriptionClis', 'listTasks', 'modifyDiscussionRequirements', 'onSaveProgress', 'openPreview', 'openRecent', 'projectStatus', 'recentProjects', 'recheck', 'rejectCriterion', 'removeExtraDir', 'resolveDiscussionFailure', 'retryCleanup', 'revealHandoff', 'revealProject', 'reworkConflictTask', 'reworkExternalTask', 'reworkTask', 'saveAiRoles', 'saveAndTestProvider', 'saveBudgetGuard', 'saveDefaultExecutor', 'savePlan', 'saveProjectBrief', 'saveProjectExecutor', 'saveProjectRoles', 'saveRequirementDraft', 'saveTask', 'saveUncheckedTask', 'sendDiscussionChat', 'setEntryMode', 'setTaskExecutor', 'skipDiscussion', 'skipPreview', 'startDiscussion', 'startTask', 'stopTask', 'undoFromHistory', 'undoSave']);
   });
 
   it('确定性并发控制：模拟 listTasks 延迟返回旧空列表期间创建任务不消失；模拟任务放弃后刷新正常移除', async () => {
@@ -1680,7 +1684,7 @@ describe('阶段 4：验收页、检查依据、退回修改、多轮切换与�
         scripts: {
           build: 'node -e "console.log(\'build ok\')"',
           pretest: 'node -e "console.log(\'SECRET_API_KEY=sk-proj-e2e-secret-999999\'); console.log(\'> s4-review-site@1.0.0 test\')"',
-          test: `${path.resolve(root, 'node_modules', '.bin', 'vitest')} run --reporter=verbose --no-color`,
+          test: vitestScript(),
         },
       }),
       'tests/s4.test.ts': [
