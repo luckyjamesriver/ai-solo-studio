@@ -21,6 +21,7 @@ export interface BusinessPlanCardProps {
   }) => Promise<void> | void;
   onFreeze: () => Promise<void> | void;
   onReopenForRevision: (reason: string) => Promise<void> | void;
+  onOpenDemoStudio?: () => void;
 }
 
 export interface SafeFreezeContext {
@@ -72,6 +73,7 @@ export function BusinessPlanCard({
   onUpdateStep6,
   onFreeze,
   onReopenForRevision,
+  onOpenDemoStudio,
 }: BusinessPlanCardProps) {
   const isFrozen = draft.step6.status === 'approved';
   const locked = isFrozen || busy || freezing;
@@ -456,6 +458,18 @@ export function BusinessPlanCard({
             <p className="muted">
               已冻结的规格文件受只读保护，不会被静默覆盖；如需修改需求，请点击下方按钮显式开启修订模式，再次冻结将生成新版本（如 v1.1）。
             </p>
+            {onOpenDemoStudio && (
+              <div className="row">
+                <button
+                  type="button"
+                  disabled={busy || freezing}
+                  data-testid="plan-open-demo-studio"
+                  onClick={onOpenDemoStudio}
+                >
+                  下一步：进入站点 Demo 工作台
+                </button>
+              </div>
+            )}
             <div className="row">
               <input
                 type="text"

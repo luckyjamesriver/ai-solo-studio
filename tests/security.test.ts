@@ -504,10 +504,13 @@ describe('安全基线（防回归）', () => {
       expect(rendererFiles.length).toBeGreaterThan(5);
       for (const f of rendererFiles) {
         const s = read(f);
-        expect(s, f).not.toMatch(/AcceptanceCard/);
+        // N3B 精确化修订：采用词边界 \bAcceptanceCard\b，继续严格拦截核心内部 AcceptanceCard 类型引用，
+        // 同时避免误伤 N3B 渲染层双轨验收组件 DualTrackAcceptanceCard。
+        expect(s, f).not.toMatch(/\bAcceptanceCard\b/);
         expect(s, f).not.toMatch(/\bevidence\b/i);
       }
-      expect('import type { AcceptanceCard } from "x"').toMatch(/AcceptanceCard/);
+      expect('import type { AcceptanceCard } from "x"').toMatch(/\bAcceptanceCard\b/);
+      expect('import { DualTrackAcceptanceCard } from "./DualTrackAcceptanceCard.js"').not.toMatch(/\bAcceptanceCard\b/);
       expect('card.items[0].evidence').toMatch(/\bevidence\b/i);
     });
 
@@ -1482,6 +1485,30 @@ describe('安全基线（防回归）', () => {
         expect(JSON.stringify(diag)).not.toContain(fakeAws);
         expect(diag.plainReason).toContain('app.js');
       }
+    });
+  });
+
+  describe('AISS-N3B：站点 Demo 工作台 CSP 收敛与受控 iframe 沙箱安全基线（只增不减）', () => {
+    it('renderer index.html CSP 仅精确放行 frame-src http://127.0.0.1:*，严禁通配或外网协议', () => {
+      const html = read('src/renderer/index.html');
+      const frameDirectives = [...html.matchAll(/\bframe-src\s+([^;"']+)/gi)].map((m) => m[1]!.trim());
+      expect(frameDirectives).toEqual(['http://127.0.0.1:*']);
+    });
+
+    it('NoviceDemoPage 预览 iframe 强制前端回环 URL 校验与最小权限配置，零 dangerouslySetInnerHTML', () => {
+      for (const rel of [
+        'src/renderer/NoviceDemoPage.tsx',
+        'src/renderer/DemoDiffCard.tsx',
+        'src/renderer/DualTrackAcceptanceCard.tsx',
+      ]) {
+        const src = read(rel);
+        expect(src, rel).not.toMatch(/dangerouslySetInnerHTML/);
+        expect(src, rel).not.toMatch(/allow-same-origin|allow-top-navigation|allow-popups/);
+      }
+      const demoPage = stripComments(read('src/renderer/NoviceDemoPage.tsx'));
+      expect(demoPage).toContain('sandbox="allow-scripts allow-forms"');
+      expect(demoPage).toContain('isSafeLoopbackPreviewUrl(');
+      expect(demoPage).toContain('/^http:\\/\\/127\\.0\\.0\\.1:[1-9]\\d{0,4}\\/?$/');
     });
   });
 });
