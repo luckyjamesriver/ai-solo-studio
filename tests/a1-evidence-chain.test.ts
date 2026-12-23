@@ -5,7 +5,6 @@ import { TaskPrefs } from '../src/core/app/prefs.js';
 import { FakeExecutor, type FakeStep } from '../src/core/executor/adapters/fake.js';
 import { RecordStore } from '../src/core/persistence/index.js';
 import { buildTaskView } from '../src/core/app/task-view.js';
-import { buildChatGPTFeedbackPacket } from '../src/renderer/chatgptFeedback.js';
 import type { Task } from '../src/core/task/model.js';
 import { makeRepo, realVitestScript, testSandboxRunner, tmpDir, useRealVitest } from './helpers.js';
 
@@ -323,26 +322,6 @@ describe('R1-04 保存前试合并：已确认范围仍然有效才允许保存'
     // “仍然保存”也不能绕过范围不一致
     const again = await ctl.saveUncheckedTask(id, (await ctl.getAcceptanceView(id)).version);
     expect(again.ok).toBe(false);
-  });
-});
-
-describe('A1 全链路：ChatGPT 反馈包中的宿主事实', () => {
-  it('反馈包把宿主证据与 AI 自述分开，未取得可信证据时明确标注不可视为通过', async () => {
-    const { id, ctl } = await setup({ vitest: false, testScript: 'echo ok' });
-    const raw = (await ctl.listTasksRaw()).find((t) => t.id === id)!;
-    const view = buildTaskView(raw, { scripts: ['build', 'test'], running: false });
-    const packet = buildChatGPTFeedbackPacket(view, '测试项目');
-    expect(packet).toMatch(/宿主真实检查事实/);
-    expect(packet).toMatch(/没有取得可信证据|不可视为已通过|未检查/);
-    expect(packet).not.toMatch(/✅ \*\*检查「测试」\*\*: 通过/);
-  });
-
-  it('真实通过时宿主事实显示通过，并带报告事实（不是 AI 自述）', async () => {
-    const { id, ctl } = await setup({ vitest: {} });
-    const raw = (await ctl.listTasksRaw()).find((t) => t.id === id)!;
-    const packet = buildChatGPTFeedbackPacket(buildTaskView(raw, { scripts: ['build', 'test'], running: false }), '测试项目');
-    expect(packet).toMatch(/宿主真实检查事实/);
-    expect(packet).toMatch(/✅ \*\*检查「测试」\*\*: 通过/);
   });
 });
 

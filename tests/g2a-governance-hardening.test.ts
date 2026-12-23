@@ -565,7 +565,7 @@ describe('G2A 回归 4 · TaskController.modifyDiscussionRequirements 并发互�
           raw.state = 'planned';
           await ts.save(raw);
         }
-        return [{ id: 'codex', label: 'Codex（本机）', kind: 'codex', officialEndpoint: true }];
+        return [{ id: 'codex', label: 'Codex（本机）', kind: 'codex', canThink: true, canExecute: true, officialEndpoint: true }];
       },
       makeThinkers: (preset) => ({
         preset,

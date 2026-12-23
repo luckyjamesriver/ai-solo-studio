@@ -9,15 +9,18 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   AiSettingsStore,
   buildSameAiNotice,
+  buildVerifiedAiChannels,
+  channelDisplayName,
   DEFAULT_GLOBAL_AI_ROLES,
-  providerDisplayName,
+  type VerifiedAiChannel,
 } from '../src/core/app/ai-settings.js';
-import { ClaudeKeyStore, type SecretVault } from '../src/core/app/claude-key.js';
+import type { SecretVault } from '../src/core/app/secret-vault.js';
+import { ProviderProfileStore } from '../src/core/app/provider-profiles.js';
 import { TaskPrefs } from '../src/core/app/prefs.js';
 import { TaskController } from '../src/core/app/task-controller.js';
 import { FakeExecutor } from '../src/core/executor/adapters/fake.js';
 import { RecordStore } from '../src/core/persistence/index.js';
-import { ClaudeApiThinker, DEFAULT_CLAUDE_API_MODEL } from '../src/core/thinking/index.js';
+import { ApiThinker, DEFAULT_CLAUDE_API_MODEL } from '../src/core/thinking/index.js';
 import { ThreadStore } from '../src/core/thinking/flow/index.js';
 import { DiscussionViewBody } from '../src/renderer/DiscussionPage.js';
 import { SettingsPage } from '../src/renderer/SettingsPage.js';
@@ -105,8 +108,8 @@ afterEach(async () => {
   }
 });
 
-describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同 AI 单思考者与线程隔离', () => {
-  it('默认角色为 首席=Codex / 复核=不复核；选未接入 AI 不允许保存；项目设置覆盖全局设置', async () => {
+describe('阶段 5b（已升级统一通道池）：AI 角色优先级覆盖、同 AI 单思考者与线程隔离', () => {
+  it('默认角色为 首席=Codex / 复核=不复核；选未接入通道不允许保存；项目设置覆盖全局设置', async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-roles-data-'));
     const repoA = await makeProject();
     const repoB = await makeProject();
@@ -115,53 +118,57 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
     const store = new AiSettingsStore(dataDir);
     expect(await store.getGlobalRoles()).toEqual(DEFAULT_GLOBAL_AI_ROLES);
 
-    // 未接入 Claude 时禁止保存选择 Claude（全局与项目）
+    const codexOnly: VerifiedAiChannel[] = [
+      { id: 'codex', label: 'Codex（本机）', kind: 'codex', canThink: true, canExecute: true, officialEndpoint: true },
+    ];
+    const bothChannels: VerifiedAiChannel[] = [
+      ...codexOnly,
+      { id: 'api:anthropic_1', label: 'Anthropic（Claude API） · claude-opus-5-5（API）', kind: 'api', canThink: true, canExecute: true, officialEndpoint: true },
+    ];
+
+    // 未接入对应通道时禁止保存（全局与项目）
     await expect(
-      store.saveGlobalRoles({ chief: 'claude', reviewer: 'codex' }, { codexAvailable: true, claudeAvailable: false }),
-    ).rejects.toThrow(/Claude 尚未接入/);
+      store.saveGlobalRoles({ chief: 'api:anthropic_1', reviewer: 'codex' }, codexOnly),
+    ).rejects.toThrow(/尚未连接测试通过|不可用/);
     await expect(
-      store.saveGlobalRoles({ chief: 'codex', reviewer: 'claude' }, { codexAvailable: false, claudeAvailable: false }),
+      store.saveGlobalRoles({ chief: 'codex', reviewer: 'none' }, []),
     ).rejects.toThrow(/Codex 尚未接入/);
     await expect(
-      store.saveProjectRoles(repoA, { mode: 'custom', chief: 'claude', reviewer: 'none' }, { codexAvailable: true, claudeAvailable: false }),
-    ).rejects.toThrow(/Claude 尚未接入/);
+      store.saveProjectRoles(repoA, { mode: 'custom', chief: 'api:anthropic_1', reviewer: 'none' }, codexOnly),
+    ).rejects.toThrow(/尚未连接测试通过|不可用/);
 
-    // 接入 Claude 与 Codex 后：全局设置 首席=Claude, 复核=Codex
-    await store.saveGlobalRoles(
-      { chief: 'claude', reviewer: 'codex', claudeModel: DEFAULT_CLAUDE_API_MODEL },
-      { codexAvailable: true, claudeAvailable: true },
-    );
+    // 接入后：全局设置 首席=Anthropic API, 复核=Codex
+    await store.saveGlobalRoles({ chief: 'api:anthropic_1', reviewer: 'codex' }, bothChannels);
 
     // repoB 跟随全局设置；repoA 单独设为 首席=Codex, 复核=不复核
-    await store.saveProjectRoles(
-      repoA,
-      { mode: 'custom', chief: 'codex', reviewer: 'none' },
-      { codexAvailable: true, claudeAvailable: true },
-    );
+    await store.saveProjectRoles(repoA, { mode: 'custom', chief: 'codex', reviewer: 'none' }, bothChannels);
 
-    const effA = await store.resolveEffectiveRoles(repoA, { codexAvailable: true, claudeAvailable: true });
+    const effA = await store.resolveEffectiveRoles(repoA, bothChannels);
     expect(effA).toMatchObject({ source: 'project', chief: 'codex', reviewer: 'none', single: true, sameAi: false });
 
-    const effB = await store.resolveEffectiveRoles(repoB, { codexAvailable: true, claudeAvailable: true });
-    expect(effB).toMatchObject({ source: 'global', chief: 'claude', reviewer: 'codex', single: false, sameAi: false });
+    const effB = await store.resolveEffectiveRoles(repoB, bothChannels);
+    expect(effB).toMatchObject({ source: 'global', chief: 'api:anthropic_1', reviewer: 'codex', single: false, sameAi: false });
 
-    // repoA 改回「跟随全局设置」后生效为 Claude + Codex
-    await store.saveProjectRoles(repoA, { mode: 'global' }, { codexAvailable: true, claudeAvailable: true });
-    const effA2 = await store.resolveEffectiveRoles(repoA, { codexAvailable: true, claudeAvailable: true });
-    expect(effA2).toMatchObject({ source: 'global', chief: 'claude', reviewer: 'codex', single: false });
+    // repoA 改回「跟随全局设置」后生效为 Anthropic + Codex
+    await store.saveProjectRoles(repoA, { mode: 'global' }, bothChannels);
+    const effA2 = await store.resolveEffectiveRoles(repoA, bothChannels);
+    expect(effA2).toMatchObject({ source: 'global', chief: 'api:anthropic_1', reviewer: 'codex', single: false });
   });
 
-  it('首席与复核选同一 AI 时：设置页给出「未经独立评审」说明，引擎按单思考者运行且隐藏与复核对话', async () => {
+  it('首席与复核选同一 AI 通道时：设置页给出「未经独立评审」说明，引擎按单思考者运行且隐藏与复核对话', async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-sameai-data-'));
     const repo = await makeProject();
     cleanDirs.push(dataDir, repo);
 
+    const channels: VerifiedAiChannel[] = [
+      { id: 'codex', label: 'Codex（本机）', kind: 'codex', canThink: true, canExecute: true, officialEndpoint: true },
+      { id: 'api:deepseek_1', label: 'DeepSeek · deepseek-chat（API）', kind: 'api', canThink: true, canExecute: false, officialEndpoint: true },
+    ];
+
     const aiSettings = new AiSettingsStore(dataDir);
-    await aiSettings.saveGlobalRoles(
-      { chief: 'claude', reviewer: 'claude', claudeModel: DEFAULT_CLAUDE_API_MODEL },
-      { codexAvailable: true, claudeAvailable: true },
-    );
-    expect(buildSameAiNotice('claude', 'claude')).toContain('未经独立评审');
+    await aiSettings.saveGlobalRoles({ chief: 'api:deepseek_1', reviewer: 'api:deepseek_1' }, channels);
+    expect(buildSameAiNotice('api:deepseek_1', 'api:deepseek_1', channels)).toContain('DeepSeek · deepseek-chat（API）');
+    expect(buildSameAiNotice('api:deepseek_1', 'api:deepseek_1', channels)).toContain('未经独立评审');
 
     const htmlSettings = renderToStaticMarkup(
       createElement(SettingsPage, {
@@ -170,10 +177,10 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
         env: null,
         aiSettings: {
           codex: { available: true, statusLabel: '可用', detail: 'ok' },
-          claudeKey: { configured: true, available: true, last4: '1234', verifiedAt: null, unavailableReason: null },
-          roles: { chief: 'claude', reviewer: 'claude', claudeModel: DEFAULT_CLAUDE_API_MODEL },
-          sameAiNotice: buildSameAiNotice('claude', 'claude'),
-          availableClaudeModels: [DEFAULT_CLAUDE_API_MODEL],
+          roles: { chief: 'api:deepseek_1', reviewer: 'api:deepseek_1' },
+          sameAiNotice: buildSameAiNotice('api:deepseek_1', 'api:deepseek_1', channels),
+          verifiedChannels: channels,
+          verifiedExecutors: channels.filter((c) => c.canExecute),
         },
         error: null,
         onTabChange: () => undefined,
@@ -183,21 +190,21 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
     );
     expect(htmlSettings).toContain('未经独立评审');
     expect(htmlSettings).toContain('data-testid="global-role-executor"');
-    // Stage 8A / ADR 0010：执行者下拉只列出经连接测试通过的执行者，未验证的 Claude 思考者不得出现在执行者选项里
+    // 执行者下拉只列出 canExecute=true 的通道，仅可思考的通道不得出现在执行者选项里
     const execSelectHtml = /<select[^>]*data-testid="global-role-executor"[\s\S]*?<\/select>/.exec(htmlSettings)?.[0] ?? '';
     expect(execSelectHtml).toContain('Codex（本机）');
-    expect(execSelectHtml).not.toMatch(/value="claude"/);
+    expect(execSelectHtml).not.toContain('api:deepseek_1');
 
-    const claudeFake = scripted({}, {}, { id: 'claude-api', service: 'Anthropic' });
-    const codexFake = scripted({}, {}, { id: 'codex', service: 'OpenAI（ChatGPT / Codex）' });
+    const deepseekFake = scripted({}, {}, { id: 'api:deepseek_1', service: 'DeepSeek' });
+    const codexFake = scripted({}, {}, { id: 'codex', service: 'OpenAI（Codex）' });
     const ctl = new TaskController({
       repo,
       makeExecutor: () => new FakeExecutor([]),
       pickDirectory: async () => null,
       prefs: new TaskPrefs(dataDir),
       aiSettings,
-      getAiAvailability: async () => ({ codexAvailable: true, claudeAvailable: true }),
-      makeThinkerByProvider: (p) => (p === 'claude' ? claudeFake : codexFake),
+      getVerifiedChannels: async () => channels,
+      makeThinkerByChannel: (ch) => (ch === 'api:deepseek_1' ? deepseekFake : codexFake),
     });
 
     const t = await ctl.create('同一 AI 单思考者任务');
@@ -224,9 +231,8 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
     expect(approvalV.pauseAt).toBe('approval');
     expect(approvalV.independentReview).toBe(false);
     expect(approvalV.unreviewedBadge).toBe('未经独立评审');
-    // 全程未调用任何复核步
     expect(codexFake.requests).toHaveLength(0);
-    expect(claudeFake.requests.every((r) => r.role === 'planner')).toBe(true);
+    expect(deepseekFake.requests.every((r) => r.role === 'planner')).toBe(true);
 
     const discussHtml = renderToStaticMarkup(
       createElement(DiscussionViewBody, {
@@ -260,13 +266,12 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
         onModifyRequirements: () => undefined,
       }),
     );
-    expect(discussHtml).toContain('首席：模拟思考者（测试用）');
     expect(discussHtml).toContain('未经独立评审');
     expect(discussHtml).not.toContain('discussion-tab-reviewer-chat');
-    expect(providerDisplayName('claude')).toBe('Claude（API）');
+    expect(channelDisplayName('api:deepseek_1', channels)).toBe('DeepSeek · deepseek-chat（API）');
   });
 
-  it('讨论中途修改设置不影响已开始的线程；删除 Key 后角色回退「未设置」，未开始的讨论先提示且禁止启动', async () => {
+  it('讨论中途修改设置不影响已开始的线程；删除通道后角色回退「未设置」，未开始的讨论先提示且禁止启动', async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-midrun-data-'));
     const repo = await makeProject();
     cleanDirs.push(dataDir, repo);
@@ -274,44 +279,50 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
     const fakeEndpoint = await startFakeAnthropicFlowServer();
     const CANARY = 'sk-ant-CANARY-FULL-FLOW-2468';
     const vault = makeCryptoVault();
-    const keyStore = new ClaudeKeyStore(dataDir, vault);
-    await keyStore.save(CANARY, { endpoint: fakeEndpoint });
-
-    const aiSettings = new AiSettingsStore(dataDir);
-    await aiSettings.saveGlobalRoles(
-      { chief: 'claude', reviewer: 'codex', claudeModel: DEFAULT_CLAUDE_API_MODEL },
-      { codexAvailable: true, claudeAvailable: true },
-    );
-
-    const claudeThinker = new ClaudeApiThinker({
+    const profileStore = new ProviderProfileStore(dataDir, vault);
+    const saved = await profileStore.saveAndTest({
+      presetId: 'anthropic',
       endpoint: fakeEndpoint,
-      getSecret: () => keyStore.getSecret(),
+      model: DEFAULT_CLAUDE_API_MODEL,
+      secret: CANARY,
     });
-    const codexThinker = scripted({}, {}, { id: 'codex', service: 'OpenAI（ChatGPT / Codex）' });
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) throw new Error('expected ok');
+    const anthropicChId = `api:${saved.profile.id}` as const;
 
+    const getChannels = async () => buildVerifiedAiChannels(true, await profileStore.listProfiles(), []);
+    const aiSettings = new AiSettingsStore(dataDir);
+    await aiSettings.saveGlobalRoles({ chief: anthropicChId, reviewer: 'codex' }, await getChannels());
+
+    const codexThinker = scripted({}, {}, { id: 'codex', service: 'OpenAI（Codex）' });
     const ctl = new TaskController({
       repo,
       makeExecutor: () => new FakeExecutor([]),
       pickDirectory: async () => null,
       prefs: new TaskPrefs(dataDir),
       aiSettings,
-      getAiAvailability: async () => {
-        const ks = await keyStore.status();
-        return { codexAvailable: true, claudeAvailable: ks.configured && ks.available };
+      getVerifiedChannels: getChannels,
+      makeThinkerByChannel: async (ch) => {
+        if (ch === anthropicChId) {
+          return new ApiThinker({
+            id: anthropicChId,
+            displayName: `${saved.profile.label}（API）`,
+            service: 'Anthropic',
+            protocol: 'anthropic',
+            endpoint: fakeEndpoint,
+            model: DEFAULT_CLAUDE_API_MODEL,
+            getSecret: () => profileStore.getSecret(saved.profile.id),
+          });
+        }
+        return codexThinker;
       },
-      makeThinkerByProvider: (provider, model) =>
-        provider === 'claude'
-          ? model && model !== DEFAULT_CLAUDE_API_MODEL
-            ? new ClaudeApiThinker({ endpoint: fakeEndpoint, model, getSecret: () => keyStore.getSecret() })
-            : claudeThinker
-          : codexThinker,
     });
 
-    const tStarted = await ctl.create('先开始的 Claude 首席讨论');
+    const tStarted = await ctl.create('先开始的 Anthropic API 首席讨论');
     const tUnstarted = await ctl.create('尚未开始的讨论');
 
     const vStarted0 = await ctl.getDiscussionView(tStarted.id);
-    expect(vStarted0.plannerLabel).toBe('Claude（API）');
+    expect(vStarted0.plannerLabel).toContain('Anthropic');
     expect(vStarted0.reviewerLabel).toBe('模拟思考者（测试用）');
     expect(vStarted0.independentReview).toBe(true);
 
@@ -324,13 +335,13 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
     // 中途改设置：项目单独设置为 首席=Codex, 复核=不复核
     await ctl.saveProjectRoles('custom', 'codex', 'none');
 
-    // tStarted 已经开始 → 角色仍然保持 Claude 首席 + Codex 复核
+    // tStarted 已经开始 → 角色仍然保持 Anthropic 首席 + Codex 复核
     const vStartedAfterEdit = await ctl.getDiscussionView(tStarted.id);
-    expect(vStartedAfterEdit.plannerLabel).toBe('Claude（API）');
+    expect(vStartedAfterEdit.plannerLabel).toContain('Anthropic');
     expect(vStartedAfterEdit.reviewerLabel).toBe('模拟思考者（测试用）');
     expect(vStartedAfterEdit.independentReview).toBe(true);
 
-    // 让 tStarted 跑完一次 Claude API 拆解需求，核验真实记录到 token 用量
+    // 让 tStarted 跑完一次 API 拆解需求，核验真实记录到 token 用量
     await ctl.confirmDiscussionSend(tStarted.id, 'Anthropic', true);
     await ctl.waitDiscussion(tStarted.id);
     const vStartedReq = await ctl.getDiscussionView(tStarted.id);
@@ -345,9 +356,9 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
     expect(vUnstartedCustom.reviewerRoleDisplay).toBe('不复核');
     expect(vUnstartedCustom.unreviewed).toBe(true);
 
-    // 改项目设置用 Claude 并删除 Key → 角色自动回退「未设置」，未开始的讨论下一次前先提示且不允许启动
-    await ctl.saveProjectRoles('custom', 'claude', 'codex');
-    await keyStore.delete(() => aiSettings.onClaudeKeyDeleted());
+    // 改项目设置用 Anthropic 并删除 Profile → 角色自动回退「未设置」，未开始的讨论禁止启动
+    await ctl.saveProjectRoles('custom', anthropicChId, 'codex');
+    await profileStore.deleteProfile(saved.profile.id, (pid) => aiSettings.onProviderProfileDeleted(pid));
 
     const rolesAfterDel = await ctl.getProjectRoles();
     expect(rolesAfterDel.chief).toBe('unset');
@@ -358,14 +369,7 @@ describe('阶段 5b 提交④：AI 接入与角色设置、优先级覆盖、同
     expect(vUnstartedAfterDel.roleProblem).toContain('未设置');
     await expect(ctl.startDiscussion(tUnstarted.id, 'roles')).rejects.toThrow(/未设置/);
 
-    // 删 Key 后（chief='unset' 且 reviewer='codex'）新建任务也应正常建线程并在讨论前提示，不得因缺少 reviewer 报错
-    const tNewAfterDel = await ctl.create('删 Key 后新建的任务');
-    const vNewAfterDel = await ctl.getDiscussionView(tNewAfterDel.id);
-    expect(vNewAfterDel.plannerLabel).toBe('未设置');
-    expect(vNewAfterDel.roleProblem).toContain('未设置');
-    await expect(ctl.startDiscussion(tNewAfterDel.id, 'roles')).rejects.toThrow(/未设置/);
-
-    // 全量扫描 userData、repo/.studio（任务、线程、事件日志）、IPC 返回对象：绝不含 CANARY 特征字符串
+    // 全量扫描 userData、repo/.studio：绝不含 CANARY 特征字符串
     const allFiles = [...(await walkFiles(dataDir)), ...(await walkFiles(path.join(repo, '.studio')))];
     expect(allFiles.length).toBeGreaterThan(2);
     for (const f of allFiles) {

@@ -1,22 +1,23 @@
 import type { ApiProviderPreset } from '../executor/api/catalog.js';
-import type { SubscriptionCliId } from '../executor/cli/subscriptions.js';
+import { isSubscriptionCliId, type SubscriptionCliId } from '../executor/cli/subscriptions.js';
 import type { StandaloneSandboxStatus } from '../executor/sandbox/index.js';
-import { DEFAULT_CLAUDE_API_MODEL } from '../thinking/claude-api.js';
 import { AppStore, type AppStoreOptions } from './app-store.js';
-import type { ClaudeKeyStatus } from './claude-key.js';
-import type { ProviderProfileView } from './provider-profiles.js';
+import { PROVIDER_PROFILE_ID_RE, type ProviderProfileView } from './provider-profiles.js';
 import type { SubscriptionCliView } from './subscription-clis.js';
 
-export type AiProviderId = 'codex' | 'claude';
-export type ChiefRoleChoice = AiProviderId | 'unset';
-export type ReviewerRoleChoice = AiProviderId | 'none' | 'unset';
+export type AiChannelId = 'codex' | `api:${string}` | `sub:${SubscriptionCliId}` | 'unset';
+export type ConcreteAiChannelId = Exclude<AiChannelId, 'unset'>;
+export type ChiefRoleChoice = AiChannelId;
+export type ReviewerRoleChoice = AiChannelId | 'none';
 export type ProjectRoleMode = 'global' | 'custom';
-export type ExecutorChoice = 'codex' | `api:${string}` | `sub:${string}` | 'unset';
+export type ExecutorChoice = AiChannelId;
 
-export interface VerifiedExecutorOption {
-  id: 'codex' | `api:${string}` | `sub:${SubscriptionCliId}`;
+export interface VerifiedAiChannel {
+  id: ConcreteAiChannelId;
   label: string;
   kind: 'codex' | 'api' | 'subscription';
+  canThink: boolean;
+  canExecute: boolean;
   cliId?: SubscriptionCliId;
   presetId?: string;
   presetName?: string;
@@ -26,6 +27,9 @@ export interface VerifiedExecutorOption {
   isolationSummary?: string;
   riskAcknowledgedAt?: string;
 }
+
+/** 兼容旧命名：指向统一通道池中的可用条目（执行者入口应过滤 `canExecute === true`）。 */
+export type VerifiedExecutorOption = VerifiedAiChannel;
 
 export interface EffectiveExecutorResult {
   source: 'project' | 'global';
@@ -41,9 +45,8 @@ export interface ProjectExecutorConfig {
 }
 
 export interface GlobalAiRoles {
-  chief: ChiefRoleChoice;
-  reviewer: ReviewerRoleChoice;
-  claudeModel: string;
+  chief: AiChannelId;
+  reviewer: AiChannelId | 'none';
 }
 
 export interface ProjectAiRolesConfig {
@@ -52,21 +55,15 @@ export interface ProjectAiRolesConfig {
   reviewer: ReviewerRoleChoice;
 }
 
-export interface AiAvailability {
-  codexAvailable: boolean;
-  codexStatusLabel: string;
-  codexDetail: string;
-  claudeKey: ClaudeKeyStatus;
-}
-
 export interface EffectiveRolesResult {
   source: 'project' | 'global';
   sourceLabel: string;
   chief: ChiefRoleChoice;
   reviewer: ReviewerRoleChoice;
+  chiefLabel: string;
+  reviewerLabel: string;
   sameAi: boolean;
   single: boolean;
-  claudeModel: string;
   problem: string | null;
 }
 
@@ -76,14 +73,13 @@ export interface GlobalAiSettingsView {
     statusLabel: string;
     detail: string;
   };
-  claudeKey: ClaudeKeyStatus;
   roles: GlobalAiRoles;
   sameAiNotice: string | null;
-  availableClaudeModels: string[];
   executorPresets?: readonly ApiProviderPreset[];
   providerProfiles?: ProviderProfileView[];
   subscriptionClis?: SubscriptionCliView[];
-  verifiedExecutors?: VerifiedExecutorOption[];
+  verifiedChannels?: VerifiedAiChannel[];
+  verifiedExecutors?: VerifiedAiChannel[];
   defaultExecutor?: string;
   executorProblem?: string | null;
   standaloneSandbox?: StandaloneSandboxStatus;
@@ -96,72 +92,91 @@ export interface ProjectRolesView {
   globalRoles: GlobalAiRoles;
   effective: EffectiveRolesResult;
   codexAvailable: boolean;
-  claudeAvailable: boolean;
   sameAiNotice: string | null;
   executorMode?: ProjectRoleMode;
   projectExecutor?: string;
   effectiveExecutor?: EffectiveExecutorResult;
-  verifiedExecutors?: VerifiedExecutorOption[];
+  verifiedChannels?: VerifiedAiChannel[];
+  verifiedExecutors?: VerifiedAiChannel[];
 }
 
 export const DEFAULT_GLOBAL_AI_ROLES: GlobalAiRoles = {
   chief: 'codex',
   reviewer: 'none',
-  claudeModel: DEFAULT_CLAUDE_API_MODEL,
 };
-
-/** 已知可用的当前一代 Anthropic 模型选项（2026-11-11 查证），同时允许输入任意模型 ID。 */
-export const SUGGESTED_CLAUDE_MODELS = [
-  DEFAULT_CLAUDE_API_MODEL,
-  'claude-sonnet-5-5',
-  'claude-haiku-5-5',
-];
 
 const GLOBAL_ROLES_RECORD_ID = 'ai-roles';
 const PROJECT_ROLES_RECORD_ID = 'project-ai-roles';
 
-export function providerDisplayName(id: AiProviderId): string {
-  return id === 'claude' ? 'Claude（API）' : 'ChatGPT（Codex）';
+export function isConcreteChannelId(raw: unknown): raw is ConcreteAiChannelId {
+  if (typeof raw !== 'string') return false;
+  if (raw === 'codex') return true;
+  if (raw.startsWith('api:')) return PROVIDER_PROFILE_ID_RE.test(raw.slice(4));
+  if (raw.startsWith('sub:')) return isSubscriptionCliId(raw.slice(4));
+  return false;
 }
 
-export function buildSameAiNotice(chief: ChiefRoleChoice, reviewer: ReviewerRoleChoice): string | null {
-  if ((chief === 'codex' || chief === 'claude') && chief === reviewer) {
-    const label = chief === 'claude' ? 'Claude' : 'Codex';
+export function channelDisplayName(
+  id: ChiefRoleChoice | ReviewerRoleChoice,
+  channels: readonly VerifiedAiChannel[] = [],
+): string {
+  if (id === 'none') return '不复核';
+  if (id === 'unset') return '未设置';
+  const hit = channels.find((c) => c.id === id);
+  if (hit) return hit.label;
+  if (id === 'codex') return 'Codex（本机）';
+  return id;
+}
+
+export function buildSameAiNotice(
+  chief: ChiefRoleChoice,
+  reviewer: ReviewerRoleChoice,
+  channels: readonly VerifiedAiChannel[] = [],
+): string | null {
+  if (chief !== 'unset' && reviewer !== 'none' && reviewer !== 'unset' && chief === reviewer) {
+    const label = channelDisplayName(chief, channels);
     return `「首席」与「复核」都选择了 ${label}：由于不是两个独立的 AI，讨论将按单思考者模式运行，并标记「未经独立评审」。`;
   }
   return null;
 }
 
 function parseChief(raw: unknown, allowUnset: boolean): ChiefRoleChoice {
-  if (raw === 'codex' || raw === 'claude') return raw;
+  if (isConcreteChannelId(raw)) return raw;
+  if (raw === 'claude') return 'unset';
   if (allowUnset && raw === 'unset') return 'unset';
   return 'codex';
 }
 
 function parseReviewer(raw: unknown, allowUnset: boolean): ReviewerRoleChoice {
-  if (raw === 'codex' || raw === 'claude' || raw === 'none') return raw;
+  if (raw === 'none') return 'none';
+  if (isConcreteChannelId(raw)) return raw;
+  if (raw === 'claude') return 'unset';
   if (allowUnset && raw === 'unset') return 'unset';
   return 'none';
 }
 
-function assertProviderConnected(
+function assertThinkChannelReady(
   roleLabel: string,
-  choice: AiProviderId,
-  avail: { codexAvailable: boolean; claudeAvailable: boolean },
+  choice: ConcreteAiChannelId,
+  channels: readonly VerifiedAiChannel[],
 ): void {
-  if (choice === 'codex' && !avail.codexAvailable) {
-    throw new Error(`角色「${roleLabel}」所选 Codex 尚未接入或未登录，请先在终端完成 Codex 登录后再保存。`);
-  }
-  if (choice === 'claude' && !avail.claudeAvailable) {
-    throw new Error(`角色「${roleLabel}」所选 Claude 尚未接入，请先在上方保存并验证 Anthropic API Key 后再保存。`);
+  const hit = channels.find((c) => c.id === choice);
+  if (!hit || !hit.canThink) {
+    if (choice === 'codex') {
+      throw new Error(`角色「${roleLabel}」所选 Codex 尚未接入或未登录，请先在终端完成 Codex 登录后再保存。`);
+    }
+    if (choice.startsWith('sub:')) {
+      throw new Error(`角色「${roleLabel}」所选本机订阅 CLI 尚未确认风险并启用，请先在通道池完成启用后再保存。`);
+    }
+    throw new Error(`角色「${roleLabel}」所选 AI 通道尚未连接测试通过或已不可用，请先在下方通道池配置并测试后再保存。`);
   }
 }
 
 /**
  * 全局 AI 角色配置与项目级角色覆盖存储（userData AppStore）。
- * - 产品默认值（未设置过时）：首席 Codex、复核 不复核（与阶段 5a 一致）、执行 固定 Codex；
- * - 选了未接入的 AI 不允许保存；
- * - 删除 Claude API Key 后，全局及各项目中选了 Claude 的角色自动回退为 `unset`（「未设置」）。
+ * - 所有已验证可用的 AI（Codex、API 通道、已启用订阅 CLI）统一纳入通道池，均可自由分配给首席/复核/执行；
+ * - 选了未就绪的通道不允许保存；
+ * - 删除 API 配置或停用订阅 CLI 后，全局及各项目中引用该通道的首席、复核、执行统一安全回退为 `unset`。
  */
 export class AiSettingsStore {
   private readonly app: AppStore;
@@ -173,42 +188,30 @@ export class AiSettingsStore {
   async getGlobalRoles(): Promise<GlobalAiRoles> {
     const raw = await this.app.read(GLOBAL_ROLES_RECORD_ID);
     if (!raw) return { ...DEFAULT_GLOBAL_AI_ROLES };
-    const model =
-      typeof raw.claudeModel === 'string' && raw.claudeModel.trim()
-        ? raw.claudeModel.trim()
-        : DEFAULT_CLAUDE_API_MODEL;
     return {
       chief: parseChief(raw.chief, true),
       reviewer: parseReviewer(raw.reviewer, true),
-      claudeModel: model,
     };
   }
 
   async saveGlobalRoles(
-    input: { chief: unknown; reviewer: unknown; claudeModel?: unknown },
-    avail: { codexAvailable: boolean; claudeAvailable: boolean },
+    input: { chief: unknown; reviewer: unknown },
+    channels: readonly VerifiedAiChannel[],
   ): Promise<GlobalAiRoles> {
-    if (input.chief !== 'codex' && input.chief !== 'claude') {
-      throw new Error('请先为默认「首席」选择一个已接入的 AI（Codex 或 Claude）。');
+    if (!isConcreteChannelId(input.chief)) {
+      throw new Error('请先为默认「首席」选择一个已接入且可用的 AI 通道。');
     }
-    if (input.reviewer !== 'codex' && input.reviewer !== 'claude' && input.reviewer !== 'none') {
-      throw new Error('请先为默认「复核」选择一个选项（Codex / Claude / 不复核）。');
+    if (input.reviewer !== 'none' && !isConcreteChannelId(input.reviewer)) {
+      throw new Error('请先为默认「复核」选择一个已接入且可用的 AI 通道，或选择「不复核」。');
     }
-    assertProviderConnected('首席', input.chief, avail);
+    assertThinkChannelReady('首席', input.chief, channels);
     if (input.reviewer !== 'none') {
-      assertProviderConnected('复核', input.reviewer, avail);
+      assertThinkChannelReady('复核', input.reviewer, channels);
     }
-
-    const cur = await this.getGlobalRoles();
-    const claudeModel =
-      typeof input.claudeModel === 'string' && input.claudeModel.trim()
-        ? input.claudeModel.trim().slice(0, 100)
-        : cur.claudeModel || DEFAULT_CLAUDE_API_MODEL;
 
     const next: GlobalAiRoles = {
       chief: input.chief,
       reviewer: input.reviewer,
-      claudeModel,
     };
     await this.app.update(
       GLOBAL_ROLES_RECORD_ID,
@@ -251,7 +254,7 @@ export class AiSettingsStore {
   async saveProjectRoles(
     projectRoot: string,
     input: { mode: unknown; chief?: unknown; reviewer?: unknown },
-    avail: { codexAvailable: boolean; claudeAvailable: boolean },
+    channels: readonly VerifiedAiChannel[],
   ): Promise<ProjectAiRolesConfig> {
     if (input.mode !== 'global' && input.mode !== 'custom') {
       throw new Error('无效的角色来源设置，请选择「跟随全局设置」或「本项目单独设置」。');
@@ -262,15 +265,15 @@ export class AiSettingsStore {
     let reviewer: ReviewerRoleChoice = prev.reviewer;
 
     if (input.mode === 'custom') {
-      if (input.chief !== 'codex' && input.chief !== 'claude') {
-        throw new Error('请为本项目的「首席」选择一个已接入的 AI（Codex 或 Claude）。');
+      if (!isConcreteChannelId(input.chief)) {
+        throw new Error('请为本项目的「首席」选择一个已接入且可用的 AI 通道。');
       }
-      if (input.reviewer !== 'codex' && input.reviewer !== 'claude' && input.reviewer !== 'none') {
-        throw new Error('请为本项目的「复核」选择一个选项（Codex / Claude / 不复核）。');
+      if (input.reviewer !== 'none' && !isConcreteChannelId(input.reviewer)) {
+        throw new Error('请为本项目的「复核」选择一个已接入且可用的 AI 通道，或选择「不复核」。');
       }
-      assertProviderConnected('首席', input.chief, avail);
+      assertThinkChannelReady('首席', input.chief, channels);
       if (input.reviewer !== 'none') {
-        assertProviderConnected('复核', input.reviewer, avail);
+        assertThinkChannelReady('复核', input.reviewer, channels);
       }
       chief = input.chief;
       reviewer = input.reviewer;
@@ -297,52 +300,147 @@ export class AiSettingsStore {
     return next;
   }
 
-  /** 删除 Claude API Key 后调用：所有使用 Claude 的角色自动回退为「未设置」（unset）。 */
-  async onClaudeKeyDeleted(): Promise<void> {
-    const global = await this.getGlobalRoles();
-    if (global.chief === 'claude' || global.reviewer === 'claude') {
+  /** 将历史记录中的 `'claude'` 角色平滑映射为新的 `api:<profileId>` 或 `'unset'`，并清理旧 `claudeModel` 字段。 */
+  async migrateLegacyClaudeRoles(replacementChannelId: AiChannelId): Promise<void> {
+    const rawGlobal = await this.app.read(GLOBAL_ROLES_RECORD_ID);
+    if (
+      rawGlobal &&
+      (rawGlobal.chief === 'claude' || rawGlobal.reviewer === 'claude' || 'claudeModel' in rawGlobal)
+    ) {
+      const nextChief = rawGlobal.chief === 'claude' ? replacementChannelId : parseChief(rawGlobal.chief, true);
+      const nextReviewer =
+        rawGlobal.reviewer === 'claude' ? replacementChannelId : parseReviewer(rawGlobal.reviewer, true);
       await this.app.update(
         GLOBAL_ROLES_RECORD_ID,
         {},
         () => ({
-          chief: global.chief === 'claude' ? 'unset' : global.chief,
-          reviewer: global.reviewer === 'claude' ? 'unset' : global.reviewer,
-          claudeModel: global.claudeModel,
+          chief: nextChief,
+          reviewer: nextReviewer,
           updatedAt: new Date().toISOString(),
         }),
-        'ai-roles-key-deleted',
+        'ai-roles-migrate-claude',
+      );
+    }
+
+    const rawProj = await this.app.read(PROJECT_ROLES_RECORD_ID);
+    const projects = rawProj?.projects;
+    if (projects && typeof projects === 'object' && !Array.isArray(projects)) {
+      let changed = false;
+      const nextMap: Record<string, ProjectAiRolesConfig> = {};
+      for (const [proj, val] of Object.entries(projects as Record<string, unknown>)) {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+        const v = val as Record<string, unknown>;
+        if (v.chief === 'claude' || v.reviewer === 'claude') {
+          changed = true;
+          nextMap[proj] = {
+            mode: v.mode === 'custom' ? 'custom' : 'global',
+            chief: v.chief === 'claude' ? replacementChannelId : parseChief(v.chief, true),
+            reviewer: v.reviewer === 'claude' ? replacementChannelId : parseReviewer(v.reviewer, true),
+          };
+        } else {
+          nextMap[proj] = {
+            mode: v.mode === 'custom' ? 'custom' : 'global',
+            chief: parseChief(v.chief, true),
+            reviewer: parseReviewer(v.reviewer, true),
+          };
+        }
+      }
+      if (changed) {
+        await this.app.update(
+          PROJECT_ROLES_RECORD_ID,
+          {},
+          () => ({ projects: nextMap }),
+          'project-ai-roles-migrate-claude',
+        );
+      }
+    }
+  }
+
+  /** 删除 API Profile 或停用订阅 CLI 时调用：全局及各项目中引用该通道的首席、复核、执行统一回退为 `unset`。 */
+  async onChannelRemoved(channelId: string): Promise<void> {
+    const global = await this.getGlobalRoles();
+    if (global.chief === channelId || global.reviewer === channelId) {
+      await this.app.update(
+        GLOBAL_ROLES_RECORD_ID,
+        {},
+        () => ({
+          chief: global.chief === channelId ? 'unset' : global.chief,
+          reviewer: global.reviewer === channelId ? 'unset' : global.reviewer,
+          updatedAt: new Date().toISOString(),
+        }),
+        'ai-roles-channel-removed',
       );
     }
 
     const projMap = await this.readProjectMap();
-    let changed = false;
-    const nextMap: Record<string, ProjectAiRolesConfig> = {};
+    let rolesChanged = false;
+    const nextRolesMap: Record<string, ProjectAiRolesConfig> = {};
     for (const [proj, cfg] of Object.entries(projMap)) {
-      if (cfg.chief === 'claude' || cfg.reviewer === 'claude') {
-        changed = true;
-        nextMap[proj] = {
+      if (cfg.chief === channelId || cfg.reviewer === channelId) {
+        rolesChanged = true;
+        nextRolesMap[proj] = {
           mode: cfg.mode,
-          chief: cfg.chief === 'claude' ? 'unset' : cfg.chief,
-          reviewer: cfg.reviewer === 'claude' ? 'unset' : cfg.reviewer,
+          chief: cfg.chief === channelId ? 'unset' : cfg.chief,
+          reviewer: cfg.reviewer === channelId ? 'unset' : cfg.reviewer,
         };
       } else {
-        nextMap[proj] = cfg;
+        nextRolesMap[proj] = cfg;
       }
     }
-    if (changed) {
+    if (rolesChanged) {
       await this.app.update(
         PROJECT_ROLES_RECORD_ID,
         {},
-        () => ({ projects: nextMap }),
-        'project-ai-roles-key-deleted',
+        () => ({ projects: nextRolesMap }),
+        'project-ai-roles-channel-removed',
       );
     }
+
+    const defExec = await this.getDefaultExecutor();
+    if (defExec === channelId) {
+      await this.app.update(
+        'ai-executor',
+        {},
+        () => ({ executor: 'unset', updatedAt: new Date().toISOString() }),
+        'ai-executor-channel-removed',
+      );
+    }
+
+    const execMap = await this.readProjectExecutorMap();
+    let execChanged = false;
+    const nextExecMap: Record<string, ProjectExecutorConfig> = {};
+    for (const [k, v] of Object.entries(execMap)) {
+      if (v.mode === 'custom' && v.executor === channelId) {
+        execChanged = true;
+        nextExecMap[k] = { mode: 'custom', executor: 'unset' };
+      } else {
+        nextExecMap[k] = v;
+      }
+    }
+    if (execChanged) {
+      await this.app.update(
+        'project-ai-executors',
+        {},
+        () => ({ projects: nextExecMap }),
+        'project-ai-executor-channel-removed',
+      );
+    }
+  }
+
+  /** 当某条 API 服务商配置被删除后，引用它的全局/项目首席、复核与执行者统一回退为 unset。 */
+  async onProviderProfileDeleted(profileId: string): Promise<void> {
+    await this.onChannelRemoved(`api:${profileId}`);
+  }
+
+  /** 当某条本机订阅 CLI 执行者被停用后，引用它的全局/项目首席、复核与执行者统一回退为 unset。 */
+  async onSubscriptionDisabled(cliId: SubscriptionCliId): Promise<void> {
+    await this.onChannelRemoved(`sub:${cliId}`);
   }
 
   /** 按「项目设置 → 全局设置」解析当前项目讨论应使用的角色与问题提示。 */
   async resolveEffectiveRoles(
     projectRoot: string,
-    avail?: { codexAvailable?: boolean; claudeAvailable?: boolean },
+    channels?: readonly VerifiedAiChannel[],
   ): Promise<EffectiveRolesResult> {
     const [global, project] = await Promise.all([
       this.getGlobalRoles(),
@@ -351,16 +449,24 @@ export class AiSettingsStore {
     const useProject = project.mode === 'custom';
     const chief = useProject ? project.chief : global.chief;
     const reviewer = useProject ? project.reviewer : global.reviewer;
-    const sameAi = (chief === 'codex' || chief === 'claude') && chief === reviewer;
+    const sameAi = chief !== 'unset' && reviewer !== 'none' && reviewer !== 'unset' && chief === reviewer;
     const single = sameAi || reviewer === 'none';
 
     let problem: string | null = null;
     if (chief === 'unset') {
-      problem = '「首席」角色已回退为「未设置」（Anthropic API Key 已删除或未配置），请先在设置中重新指定 AI 或重新添加 Key。';
+      problem = '「首席」角色已回退为「未设置」（原 AI 通道已删除或停用），请先在「设置 → AI 与角色」重新指定。';
     } else if (reviewer === 'unset') {
-      problem = '「复核」角色已回退为「未设置」（Anthropic API Key 已删除或未配置），请先在设置中重新指定 AI 或改为「不复核」。';
-    } else if (avail?.claudeAvailable === false && (chief === 'claude' || reviewer === 'claude')) {
-      problem = '当前角色配置用到了 Claude，但 Anthropic API Key 未设置或不可用，请先在设置中完成配置。';
+      problem = '「复核」角色已回退为「未设置」（原 AI 通道已删除或停用），请先在「设置 → AI 与角色」重新指定或改为「不复核」。';
+    } else if (channels) {
+      const chiefHit = channels.find((c) => c.id === chief && c.canThink);
+      if (!chiefHit) {
+        problem = `当前「首席」角色（${channelDisplayName(chief, channels)}）尚未就绪或不可用，请前往「设置 → AI 与角色」检查后再开始讨论。`;
+      } else if (reviewer !== 'none') {
+        const reviewerHit = channels.find((c) => c.id === reviewer && c.canThink);
+        if (!reviewerHit) {
+          problem = `当前「复核」角色（${channelDisplayName(reviewer, channels)}）尚未就绪或不可用，请前往「设置 → AI 与角色」检查或改为「不复核」。`;
+        }
+      }
     }
 
     return {
@@ -368,9 +474,10 @@ export class AiSettingsStore {
       sourceLabel: useProject ? '本项目单独设置' : '跟随全局设置',
       chief,
       reviewer,
+      chiefLabel: channelDisplayName(chief, channels),
+      reviewerLabel: channelDisplayName(reviewer, channels),
       sameAi,
       single,
-      claudeModel: global.claudeModel,
       problem,
     };
   }
@@ -385,19 +492,20 @@ export class AiSettingsStore {
 
   async saveDefaultExecutor(
     executorId: unknown,
-    verified: VerifiedExecutorOption[],
+    channels: readonly VerifiedAiChannel[],
   ): Promise<string> {
     if (typeof executorId !== 'string' || !executorId.trim()) {
       throw new Error('请选择一个已验证的执行者。');
     }
     const id = executorId.trim();
+    const verified = channels.filter((c) => c.canExecute);
     if (!verified.some((v) => v.id === id)) {
       throw new Error(
         id === 'codex'
           ? 'Codex 尚未就绪（未安装或未登录），请先在终端登录 Codex 或选用已测通的 API 执行者。'
           : id.startsWith('sub:')
-            ? '所选本机订阅 CLI 尚未确认风险说明并启用（或未安装/未登录），请先在下方「本机订阅 CLI 执行者（风险自担）」完成启用后再设为执行者。'
-            : '所选 API 执行者尚未通过连接测试或不支持工具调用，请先在下方测试通过后再设为执行者。',
+            ? '所选本机订阅 CLI 尚未确认风险说明并启用（或未安装/未登录），请先在下方「本机 CLI 工具」完成启用后再设为执行者。'
+            : '所选 API 通道尚未通过连接测试或不支持工具调用（Tool Calling），暂不能担任执行者。',
       );
     }
     await this.app.update('ai-executor', {}, () => ({ executor: id, updatedAt: new Date().toISOString() }), 'ai-executor-save');
@@ -430,7 +538,7 @@ export class AiSettingsStore {
     projectRoot: string,
     mode: unknown,
     executorId: unknown,
-    verified: VerifiedExecutorOption[],
+    channels: readonly VerifiedAiChannel[],
   ): Promise<ProjectExecutorConfig> {
     if (mode !== 'global' && mode !== 'custom') {
       throw new Error('无效的执行者来源设置，请选择「跟随全局设置」或「本项目单独设置」。');
@@ -441,8 +549,8 @@ export class AiSettingsStore {
         throw new Error('请为本项目选择一个已通过连接测试的执行者。');
       }
       nextExec = executorId.trim();
-      if (!verified.some((v) => v.id === nextExec)) {
-        throw new Error('所选执行者尚未连接测试通过，不能指定为本项目执行者。');
+      if (!channels.some((v) => v.id === nextExec && v.canExecute)) {
+        throw new Error('所选执行者尚未通过工具调用连接测试或已不可用，不能指定为本项目执行者。');
       }
     }
     const next: ProjectExecutorConfig = { mode, executor: nextExec };
@@ -462,66 +570,20 @@ export class AiSettingsStore {
     return next;
   }
 
-  /** 当某条 API 服务商配置被删除后，引用它的全局/项目执行者回退为 unset。 */
-  async onProviderProfileDeleted(profileId: string): Promise<void> {
-    const target = `api:${profileId}`;
-    const def = await this.getDefaultExecutor();
-    if (def === target) {
-      await this.app.update('ai-executor', {}, () => ({ executor: 'unset', updatedAt: new Date().toISOString() }), 'ai-executor-deleted');
-    }
-    const map = await this.readProjectExecutorMap();
-    let changed = false;
-    const nextMap: Record<string, ProjectExecutorConfig> = {};
-    for (const [k, v] of Object.entries(map)) {
-      if (v.mode === 'custom' && v.executor === target) {
-        changed = true;
-        nextMap[k] = { mode: 'custom', executor: 'unset' };
-      } else {
-        nextMap[k] = v;
-      }
-    }
-    if (changed) {
-      await this.app.update('project-ai-executors', {}, () => ({ projects: nextMap }), 'project-ai-executor-deleted');
-    }
-  }
-
-  /** 当某条本机订阅 CLI 执行者被停用后，引用它的全局/项目执行者回退为 unset。 */
-  async onSubscriptionDisabled(cliId: SubscriptionCliId): Promise<void> {
-    const target = `sub:${cliId}`;
-    const def = await this.getDefaultExecutor();
-    if (def === target) {
-      await this.app.update('ai-executor', {}, () => ({ executor: 'unset', updatedAt: new Date().toISOString() }), 'ai-executor-sub-disabled');
-    }
-    const map = await this.readProjectExecutorMap();
-    let changed = false;
-    const nextMap: Record<string, ProjectExecutorConfig> = {};
-    for (const [k, v] of Object.entries(map)) {
-      if (v.mode === 'custom' && v.executor === target) {
-        changed = true;
-        nextMap[k] = { mode: 'custom', executor: 'unset' };
-      } else {
-        nextMap[k] = v;
-      }
-    }
-    if (changed) {
-      await this.app.update('project-ai-executors', {}, () => ({ projects: nextMap }), 'project-ai-executor-sub-disabled');
-    }
-  }
-
   async resolveEffectiveExecutor(
     projectRoot: string,
-    verified: VerifiedExecutorOption[],
+    channels: readonly VerifiedAiChannel[],
   ): Promise<EffectiveExecutorResult> {
     const [def, proj] = await Promise.all([this.getDefaultExecutor(), this.getProjectExecutor(projectRoot)]);
     const useProj = proj.mode === 'custom';
     const id = useProj ? proj.executor : def;
-    const hit = verified.find((v) => v.id === id);
-    let label = hit?.label ?? (id === 'codex' ? 'Codex' : id === 'unset' ? '未设置' : id);
+    const hit = channels.find((v) => v.id === id && v.canExecute);
+    const label = hit?.label ?? (id === 'codex' ? 'Codex' : id === 'unset' ? '未设置' : id);
     let problem: string | null = null;
     if (id === 'unset') {
       problem = '执行者已回退为「未设置」（原配置已删除或已停用），请先在设置中重新指定执行者。';
     } else if (!hit) {
-      problem = `当前选定的执行者（${label}）尚未就绪或未通过连接测试，请前往「设置 → AI 与角色」检查后再开工。`;
+      problem = `当前选定的执行者（${label}）尚未就绪或未通过工具调用连接测试，请前往「设置 → AI 与角色」检查后再开工。`;
     }
     return {
       source: useProj ? 'project' : 'global',
@@ -533,26 +595,31 @@ export class AiSettingsStore {
   }
 }
 
-export function buildVerifiedExecutorOptions(
+/** 构造统一 AI 通道池：所有已验证可用 API 通道（含 chat-only）、就绪 Codex、已启用订阅 CLI 均入池。 */
+export function buildVerifiedAiChannels(
   codexAvailable: boolean,
   profiles: ProviderProfileView[],
   subscriptions: SubscriptionCliView[] = [],
-): VerifiedExecutorOption[] {
-  const out: VerifiedExecutorOption[] = [];
+): VerifiedAiChannel[] {
+  const out: VerifiedAiChannel[] = [];
   if (codexAvailable) {
     out.push({
       id: 'codex',
       label: 'Codex（本机）',
       kind: 'codex',
+      canThink: true,
+      canExecute: true,
       officialEndpoint: true,
     });
   }
   for (const p of profiles) {
-    if (!p.executorReady) continue;
+    if (!p.configured || !p.available) continue;
     out.push({
       id: `api:${p.id}`,
       label: `${p.label}（API）`,
       kind: 'api',
+      canThink: true,
+      canExecute: p.executorReady,
       presetId: p.presetId,
       presetName: p.presetName,
       model: p.model,
@@ -566,6 +633,8 @@ export function buildVerifiedExecutorOptions(
       id: `sub:${s.id}`,
       label: s.model ? `${s.name} · ${s.model}（本机订阅）` : s.displayName,
       kind: 'subscription',
+      canThink: true,
+      canExecute: true,
       cliId: s.id,
       model: s.model || undefined,
       officialEndpoint: true,
@@ -574,4 +643,13 @@ export function buildVerifiedExecutorOptions(
     });
   }
   return out;
+}
+
+/** 兼容入口：返回统一通道池中具备执行能力的通道列表（`canExecute === true`）。 */
+export function buildVerifiedExecutorOptions(
+  codexAvailable: boolean,
+  profiles: ProviderProfileView[],
+  subscriptions: SubscriptionCliView[] = [],
+): VerifiedAiChannel[] {
+  return buildVerifiedAiChannels(codexAvailable, profiles, subscriptions).filter((c) => c.canExecute);
 }

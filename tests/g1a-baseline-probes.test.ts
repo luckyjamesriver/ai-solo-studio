@@ -7,7 +7,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { AiSettingsStore, buildVerifiedExecutorOptions } from '../src/core/app/ai-settings.js';
-import type { SecretVault } from '../src/core/app/claude-key.js';
+import type { SecretVault } from '../src/core/app/secret-vault.js';
 import { TaskPrefs } from '../src/core/app/prefs.js';
 import { ProviderProfileStore } from '../src/core/app/provider-profiles.js';
 import { SubscriptionCliStore } from '../src/core/app/subscription-clis.js';
@@ -499,7 +499,6 @@ describe('G1A 回归探针 2 · TaskController.modifyDiscussionRequirements 执�
       pickDirectory: async () => null,
       prefs: new TaskPrefs(dataDir),
       aiSettings,
-      getAiAvailability: async () => ({ codexAvailable: true, claudeAvailable: false }),
       // 镜像 src/main/index.ts 中 getVerifiedExecutorsForMain 的严格/软降级语义
       getVerifiedExecutors: async (opts) => {
         const strict = opts?.strict === true;
@@ -755,17 +754,17 @@ describe('G1A 回归探针 4 · src/main/index.ts 与 scripts/smoke.mjs 静态�
     // P1-2：控制器侧按操作区分严格探测（默认软降级，仅 modifyDiscussionRequirements 显式开启 strict: true）
     expect(mainSrc).toContain('if (opts.strict) throw e;');
     expect(mainSrc).toContain('if (strict && hasProbeError)');
-    expect(mainSrc).toContain('getVerifiedExecutorsForMain(codexPath, true, { strictProbes: opts?.strict === true })');
+    expect(mainSrc).toContain('getVerifiedChannelsForMain(codexPath, true, { strictProbes: opts?.strict === true })');
     const ctlSrc = await fs.readFile(path.join(process.cwd(), 'src/core/app/task-controller.ts'), 'utf8');
     expect(ctlSrc).toContain('this.o.getVerifiedExecutors({ strict: true })');
   });
 
-  it('scripts/smoke.mjs EXPECTED_API 含 confirmScopeChange 与 N1A 新增接口（82 项严格字母序）并保留异常退出断言', async () => {
+  it('scripts/smoke.mjs EXPECTED_API 含 confirmScopeChange 与 N1A 新增接口（75 项严格字母序）并保留异常退出断言', async () => {
     const smokeSrc = await fs.readFile(path.join(process.cwd(), 'scripts/smoke.mjs'), 'utf8');
     const match = smokeSrc.match(/const EXPECTED_API = (\[[^\]]+\]);/);
     expect(match).not.toBeNull();
     const apiList = JSON.parse(match![1]!.replace(/'/g, '"')) as string[];
-    expect(apiList).toHaveLength(82);
+    expect(apiList).toHaveLength(75);
     expect(apiList).toContain('confirmScopeChange');
     expect(apiList).toContain('getNoviceEnvSummary');
     expect(apiList).toContain('getBudgetGuard');

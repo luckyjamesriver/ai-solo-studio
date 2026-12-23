@@ -6,13 +6,10 @@ import { Disclosure, SettingsPage, type SettingsTab } from './SettingsPage.js';
 import { Sidebar, type SidebarActive } from './Sidebar.js';
 import { TaskPage } from './TaskPage.js';
 import { Workbench } from './Workbench.js';
-import { ChatGPTView } from './ChatGPTView.js';
 import {
   studio,
   type BudgetGuardPatch,
   type BudgetGuardStatus,
-  type ClaudeKeySaveResult,
-  type ClaudeKeyStatus,
   type DisclosureState,
   type GlobalAiSettingsView,
   type HealthReport,
@@ -41,8 +38,7 @@ export type AppScreen =
   | { kind: 'workbench' }
   | { kind: 'project'; projectId: string; tab: ProjectBoardTab }
   | { kind: 'task'; projectId: string; taskId: string }
-  | { kind: 'settings'; tab: SettingsTab }
-  | { kind: 'chatgpt_web'; projectId?: string };
+  | { kind: 'settings'; tab: SettingsTab };
 
 export function App() {
   const [screen, setScreen] = useState<AppScreen>({ kind: 'onboarding' });
@@ -58,7 +54,6 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [disc, setDisc] = useState<DisclosureState | null>(null);
   const [showDisc, setShowDisc] = useState(false);
-  const [claudeKey, setClaudeKey] = useState<ClaudeKeyStatus | null>(null);
   const [aiSettings, setAiSettings] = useState<GlobalAiSettingsView | null>(null);
   const [noviceEnv, setNoviceEnv] = useState<NoviceEnvSummary | null>(null);
   const [noviceRefreshing, setNoviceRefreshing] = useState(false);
@@ -85,16 +80,11 @@ export function App() {
       .then((s) => {
         if (!mountedRef.current || aiSettingsSeqRef.current !== seq) return;
         setAiSettings(s);
-        setClaudeKey(s.claudeKey);
       })
       .catch((e: Error) => {
         if (mountedRef.current && aiSettingsSeqRef.current === seq) setError(e.message);
       });
   }, []);
-
-  const refreshClaudeKey = useCallback(() => {
-    refreshAiSettings();
-  }, [refreshAiSettings]);
 
   const refreshNoviceEnv = useCallback(async () => {
     if (typeof studio().getNoviceEnvSummary !== 'function') return;
@@ -222,7 +212,7 @@ export function App() {
     refreshEnv(true);
     refreshRecent();
     refreshWorkbench();
-    refreshClaudeKey();
+    refreshAiSettings();
     studio()
       .getDisclosure()
       .then((d) => {
@@ -236,7 +226,7 @@ export function App() {
     return () => {
       mountedRef.current = false;
     };
-  }, [refreshEnv, refreshRecent, refreshWorkbench, refreshClaudeKey]);
+  }, [refreshEnv, refreshRecent, refreshWorkbench, refreshAiSettings]);
 
   const activeProjectId = screen.kind === 'project' || screen.kind === 'task' ? screen.projectId : null;
   const activeTaskList = activeProjectId ? tasksByProject[activeProjectId]?.tasks ?? [] : [];
@@ -297,32 +287,11 @@ export function App() {
       }
     }).catch((e: Error) => setError(e.message));
 
-  const handleSaveClaudeKey = async (secret: string): Promise<ClaudeKeySaveResult> => {
-    const res = await studio().saveClaudeKey(secret);
-    if (res.ok && mountedRef.current) {
-      setClaudeKey(res.status);
-      refreshAiSettings();
-      refreshDisclosure();
-    }
-    return res;
-  };
-
-  const handleDeleteClaudeKey = async (): Promise<ClaudeKeyStatus> => {
-    const s = await studio().deleteClaudeKey();
-    if (mountedRef.current) {
-      setClaudeKey(s);
-      refreshAiSettings();
-      refreshDisclosure();
-    }
-    return s;
-  };
-
-  const handleSaveAiRoles = async (chief: string, reviewer: string, model: string): Promise<GlobalAiSettingsView> => {
+  const handleSaveAiRoles = async (chief: string, reviewer: string): Promise<GlobalAiSettingsView> => {
     const seq = ++aiSettingsSeqRef.current;
-    const updated = await studio().saveAiRoles(chief, reviewer, model);
+    const updated = await studio().saveAiRoles(chief, reviewer);
     if (mountedRef.current && aiSettingsSeqRef.current === seq) {
       setAiSettings(updated);
-      setClaudeKey(updated.claudeKey);
     }
     return updated;
   };
@@ -497,9 +466,7 @@ export function App() {
           ? { kind: 'onboarding' }
           : screen.kind === 'novice_setup'
             ? { kind: 'novice_setup' }
-            : screen.kind === 'chatgpt_web'
-              ? { kind: 'chatgpt_web' }
-              : { kind: 'workbench' };
+            : { kind: 'workbench' };
 
   const currentProjectStatus =
     activeProjectId
@@ -531,11 +498,7 @@ export function App() {
         onSelectSettings={() => {
           navigate({ kind: 'settings', tab: 'ai' });
           refreshEnv();
-          refreshClaudeKey();
-        }}
-        onSelectChatGPTWeb={() => {
-          const currentPid = screen.kind === 'project' ? screen.projectId : (workbench.projects[0]?.id ?? undefined);
-          navigate({ kind: 'chatgpt_web', projectId: currentPid });
+          refreshAiSettings();
         }}
       />
 
@@ -661,7 +624,6 @@ export function App() {
             tab={screen.tab}
             disc={disc}
             env={env}
-            claudeKey={claudeKey}
             aiSettings={aiSettings}
             budgetGuard={budgetGuard}
             error={error}
@@ -677,8 +639,6 @@ export function App() {
               refreshEnv();
               refreshAiSettings();
             }}
-            onSaveClaudeKey={handleSaveClaudeKey}
-            onDeleteClaudeKey={handleDeleteClaudeKey}
             onSaveAiRoles={handleSaveAiRoles}
             onSaveAndTestProvider={handleSaveAndTestProvider}
             onDeleteProviderProfile={handleDeleteProviderProfile}
@@ -687,32 +647,6 @@ export function App() {
             onEnableSubscriptionCli={handleEnableSubscriptionCli}
             onDisableSubscriptionCli={handleDisableSubscriptionCli}
             onSaveBudgetGuard={handleSaveBudgetGuard}
-          />
-        )}
-
-        {screen.kind === 'chatgpt_web' && (
-          <ChatGPTView
-            currentProjectName={
-              screen.projectId
-                ? (projectsById[screen.projectId]?.name ?? screen.projectId)
-                : undefined
-            }
-            currentProjectId={screen.projectId}
-            projects={workbench.projects.map((p) => ({ id: p.id, name: p.name }))}
-            onImportPlanToTask={async (targetPid, content) => {
-              if (!targetPid) {
-                setNotice('请先选择或指定目标归属项目后再创建任务！');
-                throw new Error('未明确指定目标归属项目');
-              }
-              await createTask(targetPid, content);
-            }}
-            onBackToProject={() => {
-              if (screen.projectId) {
-                selectProject(screen.projectId, 'tasks');
-              } else {
-                navigate({ kind: 'workbench' });
-              }
-            }}
           />
         )}
       </div>

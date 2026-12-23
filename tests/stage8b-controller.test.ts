@@ -145,7 +145,6 @@ describe('阶段 8B 提交③ · 订阅 CLI 状态存储、执行者解析、诚
       pickDirectory: async () => null,
       prefs: new TaskPrefs(dataDir),
       aiSettings,
-      getAiAvailability: async () => ({ codexAvailable: true, claudeAvailable: false }),
       getVerifiedExecutors: async () => buildVerifiedExecutorOptions(true, [], await getSubs()),
       resolveExecutor: async (executorId) => {
         resolved.push(executorId ?? 'codex');
@@ -201,11 +200,10 @@ describe('阶段 8B 提交③ · 订阅 CLI 状态存储、执行者解析、诚
         env: null,
         aiSettings: {
           codex: { available: true, statusLabel: '可用', detail: 'ok' },
-          claudeKey: { configured: false, available: false, last4: null, verifiedAt: null, unavailableReason: null },
-          roles: { chief: 'codex', reviewer: 'none', claudeModel: 'claude-opus-5-5' },
+          roles: { chief: 'codex', reviewer: 'none' },
           sameAiNotice: null,
-          availableClaudeModels: ['claude-opus-5-5'],
           defaultExecutor: 'sub:agy',
+          verifiedChannels: verified,
           verifiedExecutors: verified,
           providerProfiles: [],
           subscriptionClis: subViews,
@@ -274,7 +272,6 @@ describe('阶段 8B 提交③ · 订阅 CLI 状态存储、执行者解析、诚
 
     const disc = buildDisclosure({
       codexInstalled: false,
-      claudeApiConfigured: false,
       devPersonalClaude: false,
       apiServices: [
         {

@@ -24,7 +24,7 @@ export interface SubscriptionCliProbeResult {
 export interface SubscriptionCliView {
   id: SubscriptionCliId;
   name: string;
-  binaryName: 'claude' | 'agy' | 'agent';
+  binaryName: 'claude' | 'agy' | 'agent' | 'gemini';
   displayName: string;
   installed: boolean;
   loggedIn: 'yes' | 'no' | 'unknown';
@@ -214,7 +214,7 @@ export class SubscriptionCliStore implements SubscriptionRiskGate {
     return {
       ok: true,
       item,
-      message: `${spec.name} 已通过连接检测并开启（风险已确认；可选用为执行者）。`,
+      message: `${spec.name} 已通过连接检测并开启（风险已确认；可选用为首席、复核或执行者）。`,
     };
   }
 
