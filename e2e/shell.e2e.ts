@@ -9,6 +9,13 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  applyRequirementDraftPatch,
+  createDefaultRequirementDraft,
+  renderFrozenSpec,
+  validateRequirementDraftPatch,
+} from '../src/core/novice/requirements-schema.js';
+import { findNoviceTemplate } from '../src/core/novice/template-catalog.js';
 
 /**
  * Electron 端到端测试（Playwright，驱动真实的 Electron 窗口）。
@@ -4065,4 +4072,203 @@ describe('阶段 N2B：6 步建站需求向导、开源模板画廊与默认入�
     await a.page.getByTestId('freeze-spec-button').waitFor();
     expect(nodeCrypto.createHash('sha256').update(fs.readFileSync(diskJsonPath)).digest('hex')).toBe(diskJsonSha);
   });
+});
+
+describe('阶段 N3B：新手站点 Demo 工作台、点选批注、对比回滚与双轨验收（E2E）', () => {
+  it('已冻结 spec.v1.0.json 项目完整闭环：Demo 1 初始化 → 127.0.0.1 预览双端切换 → 点选批注生成真实 Task → 推进 Demo 2/3 → 双轨验收门禁 → 快照真实无损回滚', async () => {
+    const data = mk('n3b-demo-studio-e2e');
+    const now = new Date('2026-12-23T12:00:00.000Z');
+    let draft = createDefaultRequirementDraft(now);
+    draft = applyRequirementDraftPatch(
+      draft,
+      validateRequirementDraftPatch({
+        currentStep: 6,
+        step1: {
+          siteName: '光影瞬间摄影馆',
+          oneLinePositioning: '面向城市独立人像客户的极简摄影作品集与预约咨询官网',
+          siteType: 'portfolio',
+          coreGoals: ['展示精选摄影作品', '收集潜在客户拍摄咨询'],
+          targetVisitors: '有个人写真与商业人像需求的客户',
+          successCriteria: '手机与电脑排版清晰，访客可顺利发送咨询留言',
+        },
+        step2: {
+          visitorRoles: ['潜在拍摄客户', '合作造型师'],
+          primaryDevices: ['mobile', 'desktop'],
+          coreUserJourney: '首页浏览精选画廊 → 查看价格与简介 → 进入联系页提交预约咨询',
+          contactFormEnabled: true,
+          contactFormDelivery: '通过 Formspree 表单网关转发至摄影师邮箱',
+          involvesTransactionsOrAdmin: false,
+        },
+        step3: {
+          pages: ['首页画廊', '作品详情', '关于摄影师', '预约与联系'],
+          mustHaveFeatures: ['自适应大图作品画廊', '拍摄套餐价格说明', '留言咨询表单'],
+          outOfScope: ['在线支付与购物车'],
+          acceptanceChecklist: ['双端自适应无遮挡', '表单测试邮件送达'],
+        },
+        step4: {
+          visualStyle: '暗黑极简杂志画廊风',
+          colorTone: 'dark',
+          templateId: 'astro-portfolio-minimal',
+          copyAssetsStatus: 'ready',
+          imageAssetsStatus: 'partial',
+        },
+        step5: {
+          deployPlatform: 'cloudflare_pages',
+          staticZipFallback: true,
+          customDomainPlan: 'buy_later',
+          mainlandChinaAccessConcern: true,
+        },
+        step6: {
+          assumptions: [
+            { id: 'A1', statement: '首期聚焦展示型官网与留言表单', confirmed: true },
+            { id: 'A2', statement: '默认 Cloudflare Pages + ZIP 静态导出保底', confirmed: true },
+          ],
+        },
+      }),
+      now,
+    );
+    const tpl = findNoviceTemplate('astro-portfolio-minimal')!;
+    const renderedSpec = renderFrozenSpec(draft, tpl, {
+      version: 'v1.0',
+      frozenAt: now.toISOString(),
+    });
+
+    const proj = gitProject('n3b-photo-studio', {
+      'README.md': '# Photo Studio\n',
+      'docs/requirements/spec.v1.0.json': renderedSpec.jsonText,
+      'docs/requirements/spec.v1.0.md': renderedSpec.mdText,
+    });
+
+    const a = await launch(data);
+    await a.page.getByRole('button', { name: '暂不同意，先看看' }).click();
+    await a.page.getByTestId('env-onboarding').waitFor();
+    await a.page.getByTestId('onboarding-continue').click();
+    await a.page.getByTestId('workbench').waitFor();
+
+    // 1. 侧栏进入站点 Demo 工作台：无项目态零手填路径框，通过系统对话框打开已冻结项目
+    await a.page.getByTestId('nav-novice-demo').click();
+    await a.page.getByTestId('demo-no-project').waitFor();
+    expect(await a.page.locator('[data-testid="demo-no-project"] input').count()).toBe(0);
+    await stubDialog(a.app, proj);
+    await a.page.getByTestId('demo-choose-project').click();
+    await a.page.getByTestId('demo-bootstrap-btn').waitFor();
+
+    // 2. 初始化 Demo 1 并校验三级诚实标签
+    await a.page.getByTestId('demo-bootstrap-btn').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-honesty-header"]')
+          ?.getAttribute('data-stage') === 'demo_1_visual',
+    );
+    expect(await a.page.getByTestId('demo-honesty-badge').innerText()).toBe('【视觉效果稿】');
+    expect(await a.page.getByTestId('demo-stage-title').innerText()).toContain('Demo 1');
+
+    // 3. 启动 127.0.0.1 受控预览并校验 iframe 最小 sandbox 权限与桌面/手机视口切换
+    await a.page.getByTestId('demo-start-preview').click();
+    await a.page.getByTestId('demo-preview-iframe').waitFor();
+    const iframeSrc = await a.page.getByTestId('demo-preview-iframe').getAttribute('src');
+    expect(iframeSrc).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/?$/);
+    expect(await a.page.getByTestId('demo-preview-iframe').getAttribute('sandbox')).toBe(
+      'allow-scripts allow-forms',
+    );
+
+    // 验证 iframe 内页面真实加载成功（受 CSP frame-src http://127.0.0.1:* 放行）
+    const previewFrame = a.page.frameLocator('[data-testid="demo-preview-iframe"]');
+    await previewFrame.locator('h1').waitFor({ timeout: 15_000 });
+    expect(await previewFrame.locator('h1').innerText()).toContain('光影瞬间摄影馆');
+
+    // 切换手机端与桌面端视口
+    await a.page.getByTestId('demo-viewport-mobile').click();
+    expect(await a.page.getByTestId('demo-preview-stage').getAttribute('data-viewport')).toBe('mobile');
+    await a.page.getByTestId('demo-viewport-desktop').click();
+    expect(await a.page.getByTestId('demo-preview-stage').getAttribute('data-viewport')).toBe('desktop');
+
+    // 4. 开启点选批注模式，点击透明覆盖层并提交批注，验证生成真实标准 Task 并可跳转查看
+    await a.page.getByTestId('demo-pin-mode-toggle').click();
+    await a.page.getByTestId('demo-pin-overlay').waitFor();
+    await a.page.getByTestId('demo-pin-overlay').click({ position: { x: 160, y: 120 } });
+    await a.page.getByTestId('demo-pin-marker').waitFor();
+    await a.page.getByTestId('demo-annotation-bubble').waitFor();
+    await a.page.getByTestId('demo-selector-preset-h1').click();
+    await a.page.getByTestId('demo-annotation-comment').fill('把主标题文字加大一点并保留暗黑极简质感');
+    await a.page.getByTestId('demo-annotation-submit').click();
+
+    await a.page.getByTestId('demo-annotation-created').waitFor();
+    const createdTaskId = (await a.page.getByTestId('demo-created-task-id').innerText()).trim();
+    expect(createdTaskId.length).toBeGreaterThan(0);
+    expect(await a.page.getByTestId('demo-annotations-list').innerText()).toContain(createdTaskId);
+
+    // 一键跳转至专业工作台任务页核实任务已真实落盘，再返回站点 Demo 工作台
+    await a.page.getByTestId('demo-open-linked-task').click();
+    await a.page.getByTestId('task-page').waitFor();
+    expect(await a.page.getByTestId('task-page').innerText()).toContain('把主标题文字加大一点');
+    await a.page.getByTestId('nav-novice-demo').click();
+    await a.page.getByTestId('demo-advance-stage-btn').waitFor();
+
+    // 5. 推进至 Demo 2 与 Demo 3
+    await a.page.getByTestId('demo-advance-stage-btn').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-honesty-header"]')
+          ?.getAttribute('data-stage') === 'demo_2_interactive',
+    );
+    expect(await a.page.getByTestId('demo-honesty-badge').innerText()).toBe('【交互演示稿】');
+
+    await a.page.getByTestId('demo-advance-stage-btn').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-honesty-header"]')
+          ?.getAttribute('data-stage') === 'demo_3_candidate',
+    );
+    expect(await a.page.getByTestId('demo-honesty-badge').innerText()).toBe('【真实预览稿】');
+    await a.page.getByTestId('demo-stage-max-badge').waitFor();
+
+    // 6. 触发双轨验收并验证机器/用户双轨门禁（含留言表单诚实提醒与未解决批注锁死发布）
+    await a.page.getByTestId('demo-run-machine-acceptance').click();
+    await a.page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="demo-machine-status"]');
+      const st = el?.getAttribute('data-status');
+      return st === 'passed' || st === 'failed';
+    }, undefined, { timeout: 30_000 });
+
+    expect(await a.page.getByTestId('demo-contact-honesty-reminder').innerText()).toContain(
+      '需上线后外网实测真实邮箱收信',
+    );
+    await a.page.getByTestId('demo-user-check-layoutResponsive').check();
+    await a.page.waitForFunction(
+      () => !(document.querySelector('[data-testid="demo-user-check-coreFlow"]') as HTMLInputElement | null)?.disabled,
+    );
+    await a.page.getByTestId('demo-user-check-coreFlow').check();
+    await a.page.waitForFunction(
+      () => !(document.querySelector('[data-testid="demo-user-check-copyAndAssets"]') as HTMLInputElement | null)?.disabled,
+    );
+    await a.page.getByTestId('demo-user-check-copyAndAssets').check();
+
+    // 存在未解决批注时「批注落实」勾选框保持禁用，发布按钮被双轨门禁强锁
+    expect(await a.page.getByTestId('demo-user-check-annotationsResolved').isDisabled()).toBe(true);
+    expect(await a.page.getByTestId('demo-publish-btn').isDisabled()).toBe(true);
+    await a.page.getByTestId('demo-publish-blockers').waitFor();
+
+    // 7. 执行前后对比卡「恢复上一版」二次确认并验证真实 Git 无损回滚生效
+    const preRevertHead = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
+    await a.page.getByTestId('demo-revert-trigger').click();
+    await a.page.getByTestId('demo-revert-confirm-panel').waitFor();
+    await a.page.getByTestId('demo-revert-confirm').click();
+    await a.page.getByTestId('demo-revert-result').waitFor({ timeout: 20_000 });
+
+    const postRevertHead = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
+    expect(postRevertHead).not.toBe(preRevertHead);
+    expect((await a.page.getByTestId('demo-revert-new-sha').innerText()).trim()).toBe(
+      postRevertHead.slice(0, 7),
+    );
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-honesty-header"]')
+          ?.getAttribute('data-stage') === 'demo_2_interactive',
+    );
+  }, 120_000);
 });

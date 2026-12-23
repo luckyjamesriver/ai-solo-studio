@@ -36,11 +36,13 @@ export const WIZARD_STEPS: readonly WizardStepMeta[] = [
 export interface NoviceWizardPageProps {
   projectId: string | null;
   projects: OpenProjectSummary[];
+  initialStep?: WizardStepNumber;
   initialView?: RequirementDraftView | null;
   initialTemplates?: readonly NoviceTemplate[];
   onSelectProject: (projectId: string) => void;
   onChooseProject: () => void;
   onOpenProjectBoard?: (projectId: string) => void;
+  onOpenDemoStudio?: (projectId: string) => void;
   onBackToSetup?: () => void;
 }
 
@@ -160,11 +162,13 @@ function clampStep(n: number): WizardStepNumber {
 export function NoviceWizardPage({
   projectId,
   projects,
+  initialStep,
   initialView = null,
   initialTemplates,
   onSelectProject,
   onChooseProject,
   onOpenProjectBoard,
+  onOpenDemoStudio,
   onBackToSetup,
 }: NoviceWizardPageProps) {
   const effectiveProjectId = projectId ?? projects[0]?.id ?? null;
@@ -175,7 +179,7 @@ export function NoviceWizardPage({
   const [view, setView] = useState<RequirementDraftView | null>(initialView);
   const [frozenResult, setFrozenResult] = useState<FreezeRequirementResult | null>(null);
   const [step, setStep] = useState<WizardStepNumber>(
-    initialView ? clampStep(initialView.draft.currentStep) : 1,
+    initialStep ?? (initialView ? clampStep(initialView.draft.currentStep) : 1),
   );
   const [loading, setLoading] = useState(Boolean(effectiveProjectId && !initialView));
   const [saving, setSaving] = useState(false);
@@ -292,6 +296,12 @@ export function NoviceWizardPage({
   }, [initialTemplates]);
 
   useEffect(() => {
+    if (initialStep !== undefined) {
+      setStep(initialStep);
+    }
+  }, [initialStep]);
+
+  useEffect(() => {
     if (initialView) return;
     if (!effectiveProjectId) {
       draftSeqRef.current += 1;
@@ -314,7 +324,7 @@ export function NoviceWizardPage({
       .then((loaded) => {
         if (!mountedRef.current || draftSeqRef.current !== seq) return;
         setView(loaded);
-        setStep(clampStep(loaded.draft.currentStep));
+        setStep(initialStep ?? clampStep(loaded.draft.currentStep));
         syncFormFromDraft(loaded.draft);
       })
       .catch((e: Error) => {
@@ -323,7 +333,7 @@ export function NoviceWizardPage({
       .finally(() => {
         if (mountedRef.current && draftSeqRef.current === seq) setLoading(false);
       });
-  }, [effectiveProjectId, initialView, syncFormFromDraft]);
+  }, [effectiveProjectId, initialStep, initialView, syncFormFromDraft]);
 
   const draft = view?.draft ?? null;
   const isFrozen = draft?.step6.status === 'approved';
@@ -1060,6 +1070,9 @@ export function NoviceWizardPage({
                     }
                     onFreeze={() => void handleFreezeSpec()}
                     onReopenForRevision={(reason) => void handleReopenForRevision(reason)}
+                    {...(onOpenDemoStudio && effectiveProjectId
+                      ? { onOpenDemoStudio: () => onOpenDemoStudio(effectiveProjectId) }
+                      : {})}
                   />
                 </div>
               )}

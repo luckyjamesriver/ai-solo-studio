@@ -1,0 +1,1016 @@
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
+import {
+  studio,
+  type AnnotationBoundingBox,
+  type DemoAnnotationInput,
+  type DemoStage,
+  type NoviceDemoStateView,
+  type OpenProjectSummary,
+  type RevertDemoSnapshotResult,
+  type TaskView,
+  type UserExperienceConfirmations,
+  type VisualAnnotation,
+} from './api.js';
+import { DemoDiffCard, formatShortSha } from './DemoDiffCard.js';
+import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
+
+export type PreviewViewportMode = 'desktop' | 'mobile';
+
+/**
+ * 预览 iframe src 前端二次安全校验正则：
+ * 严格仅允许本机回环 IPv4（127.0.0.1）与数字端口，拒绝外网域名、https、localhost、路径或查询参数。
+ */
+export const LOOPBACK_PREVIEW_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/?$/;
+
+export function isSafeLoopbackPreviewUrl(url: string | null | undefined): url is string {
+  if (typeof url !== 'string' || !LOOPBACK_PREVIEW_URL_RE.test(url)) {
+    return false;
+  }
+  const portMatch = url.match(/:(\d+)\/?$/);
+  if (!portMatch) return false;
+  const port = Number(portMatch[1]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+export interface SelectorPreset {
+  readonly value: string;
+  readonly label: string;
+}
+
+export const PIN_SELECTOR_PRESETS: readonly SelectorPreset[] = [
+  { value: 'header', label: '顶部导航栏（header）' },
+  { value: 'h1', label: '主标题（h1）' },
+  { value: '#gallery', label: '作品画廊区（#gallery）' },
+  { value: '#contact-form', label: '留言表单区（#contact-form）' },
+  { value: '#hero-top', label: '首屏主视觉（#hero-top）' },
+  { value: '#contact-section', label: '联系区块（#contact-section）' },
+  { value: 'footer', label: '页脚与署名区（footer）' },
+];
+
+export interface PinDraftPoint {
+  percentX: number;
+  percentY: number;
+  boundingBox: AnnotationBoundingBox;
+}
+
+export function computeRelativeBoundingBox(
+  offsetX: number,
+  offsetY: number,
+  rectWidth: number,
+  rectHeight: number,
+): PinDraftPoint {
+  const safeW = Math.max(1, Number.isFinite(rectWidth) ? rectWidth : 1);
+  const safeH = Math.max(1, Number.isFinite(rectHeight) ? rectHeight : 1);
+  const clampedX = Math.max(0, Math.min(safeW, Number.isFinite(offsetX) ? offsetX : 0));
+  const clampedY = Math.max(0, Math.min(safeH, Number.isFinite(offsetY) ? offsetY : 0));
+  const boxW = Math.round(Math.min(160, Math.max(48, safeW * 0.18)));
+  const boxH = Math.round(Math.min(72, Math.max(36, safeH * 0.1)));
+  return {
+    percentX: Math.round((clampedX / safeW) * 1000) / 10,
+    percentY: Math.round((clampedY / safeH) * 1000) / 10,
+    boundingBox: {
+      x: Math.round(clampedX),
+      y: Math.round(clampedY),
+      width: boxW,
+      height: boxH,
+    },
+  };
+}
+
+export interface GuardedDemoActionContext<T> {
+  busyRef: { current: boolean };
+  seqRef: { current: number };
+  mountedRef: { current: boolean };
+  setBusy: (v: boolean) => void;
+  setError: (v: string | null) => void;
+  run: () => Promise<T>;
+  onSuccess: (result: T) => void;
+}
+
+/**
+ * 同步防连点锁（busyRef）+ 单调序列防过期覆盖（seqRef）+ 卸载保护（mountedRef）。
+ */
+export async function runGuardedDemoAction<T>(
+  ctx: GuardedDemoActionContext<T>,
+): Promise<T | null> {
+  if (ctx.busyRef.current) return null;
+  ctx.busyRef.current = true;
+  const seq = ++ctx.seqRef.current;
+  ctx.setBusy(true);
+  ctx.setError(null);
+  try {
+    const res = await ctx.run();
+    if (!ctx.mountedRef.current || ctx.seqRef.current !== seq) return null;
+    ctx.onSuccess(res);
+    return res;
+  } catch (err) {
+    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
+      ctx.setError(err instanceof Error ? err.message : String(err));
+    }
+    return null;
+  } finally {
+    ctx.busyRef.current = false;
+    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
+      ctx.setBusy(false);
+    }
+  }
+}
+
+export function resolveNextAdvanceStage(currentStage: DemoStage | null): {
+  targetStage: DemoStage;
+  buttonLabel: string;
+} | null {
+  if (currentStage === null) {
+    return { targetStage: 'demo_1_visual', buttonLabel: '初始化 Demo 1' };
+  }
+  if (currentStage === 'demo_1_visual') {
+    return { targetStage: 'demo_2_interactive', buttonLabel: '推进至 Demo 2（交互流程稿）' };
+  }
+  if (currentStage === 'demo_2_interactive') {
+    return { targetStage: 'demo_3_candidate', buttonLabel: '推进至 Demo 3（全功能候选稿）' };
+  }
+  return null;
+}
+
+export interface NoviceDemoPageProps {
+  projectId: string | null;
+  projects: OpenProjectSummary[];
+  initialState?: NoviceDemoStateView | null;
+  onSelectProject: (projectId: string) => void;
+  onChooseProject: () => void;
+  onJumpToWizardStep6: (projectId: string) => void;
+  onOpenTask: (projectId: string, taskId: string) => void;
+  onOpenProjectBoard?: (projectId: string) => void;
+  onTasksChanged?: (projectId: string) => void;
+}
+
+/**
+ * 新手站点 Demo 工作台（AISS-N3B 模块 1）：
+ * 集成了空态/未冻结引导、三级 Demo 诚实状态顶栏与阶段推进、受控 127.0.0.1 回环预览、
+ * 透明点选批注（Pin & Edit）转标准 Task、前后真实对比卡无损回滚及双轨阶段验收。
+ */
+export function NoviceDemoPage({
+  projectId,
+  projects,
+  initialState = null,
+  onSelectProject,
+  onChooseProject,
+  onJumpToWizardStep6,
+  onOpenTask,
+  onOpenProjectBoard,
+  onTasksChanged,
+}: NoviceDemoPageProps) {
+  const effectiveProjectId = projectId ?? projects[0]?.id ?? null;
+
+  const [state, setState] = useState<NoviceDemoStateView | null>(initialState);
+  const [loading, setLoading] = useState<boolean>(Boolean(effectiveProjectId && !initialState));
+  const [busy, setBusy] = useState(false);
+  const [runningMachine, setRunningMachine] = useState(false);
+  const [reverting, setReverting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [publishNotice, setPublishNotice] = useState<string | null>(null);
+
+  const [viewport, setViewport] = useState<PreviewViewportMode>('desktop');
+  const [previewReloadKey, setPreviewReloadKey] = useState(0);
+
+  // 点选批注模式（Pin & Edit）本地态
+  const [pinMode, setPinMode] = useState(false);
+  const [pinPoint, setPinPoint] = useState<PinDraftPoint | null>(null);
+  const [selectorInput, setSelectorInput] = useState('h1');
+  const [elementTextInput, setElementTextInput] = useState('');
+  const [commentInput, setCommentInput] = useState('');
+  const [createdTaskBanner, setCreatedTaskBanner] = useState<{
+    annotation: VisualAnnotation;
+    task: TaskView;
+  } | null>(null);
+  const [lastRevertNotice, setLastRevertNotice] = useState<{
+    targetSnapshotId: string;
+    revertedToBeforeSha: string;
+    newHeadCommitSha: string;
+  } | null>(null);
+
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadState = useCallback(
+    async (pid: string) => {
+      if (typeof window === 'undefined' || !window.studio || typeof studio().demoGetState !== 'function') {
+        return;
+      }
+      const seq = ++seqRef.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const next = await studio().demoGetState(pid);
+        if (!mountedRef.current || seqRef.current !== seq) return;
+        setState(next);
+      } catch (err) {
+        if (mountedRef.current && seqRef.current === seq) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (mountedRef.current && seqRef.current === seq) {
+          setLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (initialState) {
+      setState(initialState);
+      setLoading(false);
+      return;
+    }
+    if (!effectiveProjectId) {
+      seqRef.current += 1;
+      setState(null);
+      setLoading(false);
+      setError(null);
+      setNotice(null);
+      setCreatedTaskBanner(null);
+      setLastRevertNotice(null);
+      setPinPoint(null);
+      setPinMode(false);
+      return;
+    }
+    setState(null);
+    setCreatedTaskBanner(null);
+    setLastRevertNotice(null);
+    setPinPoint(null);
+    setPinMode(false);
+    setPublishNotice(null);
+    void loadState(effectiveProjectId);
+  }, [effectiveProjectId, initialState, loadState]);
+
+  const handleBootstrapStage = async (targetStage: DemoStage) => {
+    if (!effectiveProjectId) return;
+    setNotice(null);
+    setPublishNotice(null);
+    await runGuardedDemoAction({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy,
+      setError,
+      run: () => studio().demoBootstrap(effectiveProjectId, { stage: targetStage }),
+      onSuccess: (next) => {
+        setState(next);
+        setPreviewReloadKey((k) => k + 1);
+        setNotice(
+          next.honestyMeta
+            ? `已更新至 ${next.honestyMeta.title}（${next.honestyMeta.badge}）。`
+            : '站点 Demo 阶段已更新。',
+        );
+      },
+    });
+  };
+
+  const handleStartPreview = async () => {
+    if (!effectiveProjectId) return;
+    setNotice(null);
+    await runGuardedDemoAction({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy,
+      setError,
+      run: () => studio().demoStartPreview(effectiveProjectId),
+      onSuccess: (preview) => {
+        setState((prev) => (prev ? { ...prev, preview } : prev));
+        setPreviewReloadKey((k) => k + 1);
+        setNotice('本地回环预览服务已启动，可在下方切换桌面端与手机端检查效果。');
+      },
+    });
+  };
+
+  const handleStopPreview = async () => {
+    if (!effectiveProjectId) return;
+    setNotice(null);
+    await runGuardedDemoAction({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy,
+      setError,
+      run: () => studio().demoStopPreview(effectiveProjectId),
+      onSuccess: (preview) => {
+        setState((prev) => (prev ? { ...prev, preview } : prev));
+        setPinMode(false);
+        setPinPoint(null);
+        setNotice('本地回环预览服务已停止并释放端口。');
+      },
+    });
+  };
+
+  const handleRefreshPreview = () => {
+    setPreviewReloadKey((k) => k + 1);
+    setNotice('已刷新本地预览画面。');
+  };
+
+  const handleOverlayClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (!pinMode || busy) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const point = computeRelativeBoundingBox(
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+      rect.width,
+      rect.height,
+    );
+    setPinPoint(point);
+    setError(null);
+  };
+
+  const handleSubmitAnnotation = async () => {
+    if (!effectiveProjectId || !state?.currentStage || !pinPoint) return;
+    const selector = selectorInput.trim();
+    const comment = commentInput.trim();
+    if (!selector) {
+      setError('请选择或填写页面区域选择器（例如 header、h1、#gallery、#contact-form）。');
+      return;
+    }
+    if (!comment) {
+      setError('请用大白话填写你想修改的内容。');
+      return;
+    }
+    const payload: DemoAnnotationInput = {
+      demoStage: state.currentStage,
+      route: '/',
+      selector,
+      elementText: elementTextInput.trim(),
+      boundingBox: pinPoint.boundingBox,
+      comment,
+    };
+    setNotice(null);
+    await runGuardedDemoAction({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy,
+      setError,
+      run: () => studio().demoSubmitAnnotation(effectiveProjectId, payload),
+      onSuccess: (res) => {
+        setState(res.state);
+        setCreatedTaskBanner({ annotation: res.annotation, task: res.task });
+        setCommentInput('');
+        setElementTextInput('');
+        setPinPoint(null);
+        setPinMode(false);
+        setNotice(`批注已提交并生成标准施工任务（${res.task.id}）。`);
+        onTasksChanged?.(effectiveProjectId);
+      },
+    });
+  };
+
+  const handleRunMachineAcceptance = async () => {
+    if (!effectiveProjectId || !state || busyRef.current) return;
+    setNotice(null);
+    setPublishNotice(null);
+    setRunningMachine(true);
+    try {
+      await runGuardedDemoAction({
+        busyRef,
+        seqRef,
+        mountedRef,
+        setBusy,
+        setError,
+        run: () =>
+          studio().demoRunAcceptance(effectiveProjectId, {
+            userConfirmations: state.acceptance.userTrack.confirmations,
+          }),
+        onSuccess: (next) => {
+          setState(next);
+          setNotice(
+            next.acceptance.machineTrack.status === 'passed'
+              ? '机器自动化验收全部通过。'
+              : '机器自动化验收已完成，请按下方白话诊断逐项处理。',
+          );
+        },
+      });
+    } finally {
+      if (mountedRef.current) setRunningMachine(false);
+    }
+  };
+
+  const handleUpdateUserConfirmations = async (nextConfirmations: UserExperienceConfirmations) => {
+    if (!effectiveProjectId) return;
+    setNotice(null);
+    setPublishNotice(null);
+    await runGuardedDemoAction({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy,
+      setError,
+      run: () =>
+        studio().demoRunAcceptance(effectiveProjectId, {
+          userConfirmations: nextConfirmations,
+        }),
+      onSuccess: (next) => {
+        setState(next);
+      },
+    });
+  };
+
+  const handleRevertSnapshot = async (snapshotId: string) => {
+    if (!effectiveProjectId || busyRef.current) return;
+    setNotice(null);
+    setPublishNotice(null);
+    setReverting(true);
+    try {
+      await runGuardedDemoAction<RevertDemoSnapshotResult>({
+        busyRef,
+        seqRef,
+        mountedRef,
+        setBusy,
+        setError,
+        run: () => studio().demoRevertSnapshot(effectiveProjectId, snapshotId),
+        onSuccess: (res) => {
+          setState(res.state);
+          setPreviewReloadKey((k) => k + 1);
+          setLastRevertNotice({
+            targetSnapshotId: res.targetSnapshotId,
+            revertedToBeforeSha: res.revertedToBeforeSha,
+            newHeadCommitSha: res.newHeadCommitSha,
+          });
+          setNotice(
+            `已无损恢复上一版，生成新保存点 ${formatShortSha(res.newHeadCommitSha)}。`,
+          );
+        },
+      });
+    } finally {
+      if (mountedRef.current) setReverting(false);
+    }
+  };
+
+  const currentProjectName =
+    projects.find((p) => p.id === effectiveProjectId)?.name ?? effectiveProjectId ?? '';
+
+  const previewOrigin = state?.preview.previewOrigin ?? null;
+  const safePreviewUrl =
+    state?.preview.active && isSafeLoopbackPreviewUrl(previewOrigin) ? previewOrigin : null;
+  const unsafePreviewBlocked = Boolean(state?.preview.active && !safePreviewUrl);
+
+  const nextAdvance = state ? resolveNextAdvanceStage(state.currentStage) : null;
+  const pendingAnnotationCount =
+    state?.annotations.filter((a) => a.linkedTaskId !== null && a.resolvedCommitSha === null)
+      .length ?? 0;
+
+  return (
+    <main className="main" data-testid="novice-demo-page" aria-label="新手站点 Demo 工作台">
+      <div className="row sb">
+        <div>
+          <h1>站点 Demo 工作台</h1>
+          <p className="lede">
+            三级渐进式 Demo 预览、画面点选批注转标准任务、真实 Git 前后对比回滚与双轨验收门禁。
+          </p>
+        </div>
+        <div className="row">
+          {projects.length > 1 && effectiveProjectId && (
+            <select
+              aria-label="切换当前 Demo 项目"
+              data-testid="demo-project-select"
+              value={effectiveProjectId}
+              disabled={busy}
+              onChange={(e) => onSelectProject(e.target.value)}
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+          {effectiveProjectId && onOpenProjectBoard && (
+            <button
+              type="button"
+              className="secondary"
+              data-testid="demo-open-project-board"
+              onClick={() => onOpenProjectBoard(effectiveProjectId)}
+            >
+              专业项目看板（{currentProjectName}）
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <p role="alert" className="error" data-testid="demo-error">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p role="status" className="notice" data-testid="demo-notice">
+          {notice}
+        </p>
+      )}
+
+      {!effectiveProjectId ? (
+        <section className="box wizard-empty-card" data-testid="demo-no-project">
+          <h2>先选择一个项目文件夹，再启动站点 Demo 工作台</h2>
+          <p className="muted">
+            请通过系统文件夹选择器打开你的建站项目（项目内需先在「建站需求向导」冻结 <code>spec.v1.0.json</code>）。
+          </p>
+          <div className="row" style={{ marginTop: '12px' }}>
+            <button
+              type="button"
+              data-testid="demo-choose-project"
+              onClick={onChooseProject}
+            >
+              选择项目文件夹
+            </button>
+          </div>
+        </section>
+      ) : loading || !state ? (
+        <section className="box" data-testid="demo-loading">
+          <p className="muted">正在读取项目「{currentProjectName}」的站点 Demo 状态…</p>
+        </section>
+      ) : !state.specFrozen ? (
+        <section className="box wbox stack-tight" data-testid="demo-spec-unfrozen">
+          <div className="row sb">
+            <h2>需求规格尚未冻结，暂不可初始化站点 Demo</h2>
+            <span className="tag warn">等待冻结 spec.v1.0.json</span>
+          </div>
+          <p>
+            为确保站点排版、开源模板署名与功能范围有据可依，请先在「建站需求向导」第 6 步清零阻断项并确认冻结 <code>docs/requirements/spec.v1.0.json</code>。
+          </p>
+          <div className="row">
+            <button
+              type="button"
+              data-testid="demo-jump-wizard-step6"
+              onClick={() => onJumpToWizardStep6(effectiveProjectId)}
+            >
+              前往建站需求向导第 6 步冻结方案
+            </button>
+          </div>
+        </section>
+      ) : (
+        <div className="stack">
+          {/* 1. 三级 Demo 诚实状态顶栏与阶段推进 */}
+          <section
+            className="box stack-tight"
+            data-testid="demo-honesty-header"
+            data-stage={state.currentStage ?? 'uninitialized'}
+          >
+            <div className="row sb">
+              <div>
+                <div className="row">
+                  <h2 data-testid="demo-stage-title">
+                    {state.honestyMeta ? state.honestyMeta.title : '尚未初始化站点 Demo'}
+                  </h2>
+                  {state.honestyMeta ? (
+                    <span
+                      className={state.honestyMeta.allowsPublishAttempt ? 'tag ok' : 'tag warn'}
+                      data-testid="demo-honesty-badge"
+                    >
+                      {state.honestyMeta.badge}
+                    </span>
+                  ) : (
+                    <span className="tag">待初始化</span>
+                  )}
+                </div>
+                <p className="muted" data-testid="demo-honesty-label">
+                  {state.honestyMeta
+                    ? state.honestyMeta.honestyLabel
+                    : '方案规格已冻结，点击右侧按钮生成「Demo 1：框架与视觉稿」并建立首个受控版本快照。'}
+                </p>
+              </div>
+              <div className="row">
+                {!state.initialized ? (
+                  <button
+                    type="button"
+                    data-testid="demo-bootstrap-btn"
+                    disabled={busy}
+                    onClick={() => void handleBootstrapStage('demo_1_visual')}
+                  >
+                    {busy ? '正在初始化 Demo 1…' : '初始化 Demo 1'}
+                  </button>
+                ) : nextAdvance ? (
+                  <button
+                    type="button"
+                    data-testid="demo-advance-stage-btn"
+                    disabled={busy}
+                    onClick={() => void handleBootstrapStage(nextAdvance.targetStage)}
+                  >
+                    {busy ? '正在切换阶段…' : nextAdvance.buttonLabel}
+                  </button>
+                ) : (
+                  <span className="tag ok" data-testid="demo-stage-max-badge">
+                    已到达 Demo 3 发布候选阶段
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* 三级阶段进度条：直接渲染后端下发 allStagesMeta，绝不前端改写承诺 */}
+            <div className="demo-stage-stepper" data-testid="demo-stage-stepper">
+              {state.allStagesMeta.map((meta) => {
+                const isCurrent = state.currentStage === meta.stage;
+                const currentStepNum = state.honestyMeta?.stepNumber ?? 0;
+                const isPassed = currentStepNum > meta.stepNumber;
+                return (
+                  <div
+                    key={meta.stage}
+                    className={`demo-stage-pill${isCurrent ? ' is-cur' : isPassed ? ' is-done' : ''}`}
+                    data-testid={`demo-stage-pill-${meta.stage}`}
+                    data-active={isCurrent}
+                  >
+                    <div className="row sb">
+                      <strong>{meta.title}</strong>
+                      <span className="tag">{meta.badge}</span>
+                    </div>
+                    <p className="muted">{meta.honestyLabel}</p>
+                    <div className="muted">
+                      能力边界：{meta.allowsPublishAttempt ? '通过双轨验收后可解锁发布' : '仅用于阶段演示与修改确认，不可直接发布'}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {state.initialized && (
+              <div className="demo-meta-strip muted">
+                <span>站点：{state.siteName || currentProjectName}</span>
+                {state.specVersion && <span>规格版本：{state.specVersion}</span>}
+                {state.templateId && <span>模板：{state.templateId}</span>}
+                {state.currentCommitSha && (
+                  <span>
+                    当前版本：<code>{formatShortSha(state.currentCommitSha)}</code>
+                  </span>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* 2. 受控回环预览与点选批注（Pin & Edit） */}
+          {state.initialized && (
+            <section className="box stack-tight" data-testid="demo-preview-section">
+              <div className="row sb">
+                <div>
+                  <h2>本地受控预览与点选批注（Pin &amp; Edit）</h2>
+                  <p className="muted">
+                    仅通过本机回环地址提供只读预览；开启批注模式后点击画面任意位置，即可直接生成标准修改任务。
+                  </p>
+                </div>
+                <div className="row">
+                  {!state.preview.active ? (
+                    <button
+                      type="button"
+                      data-testid="demo-start-preview"
+                      disabled={busy}
+                      onClick={() => void handleStartPreview()}
+                    >
+                      {busy ? '正在启动预览…' : '启动本地预览'}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="secondary"
+                        data-testid="demo-refresh-preview"
+                        disabled={busy}
+                        onClick={handleRefreshPreview}
+                      >
+                        刷新预览
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary"
+                        data-testid="demo-stop-preview"
+                        disabled={busy}
+                        onClick={() => void handleStopPreview()}
+                      >
+                        停止预览
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="row sb demo-preview-toolbar">
+                <div className="row" role="group" aria-label="切换预览视口宽度">
+                  <button
+                    type="button"
+                    className={viewport === 'desktop' ? '' : 'secondary'}
+                    data-testid="demo-viewport-desktop"
+                    aria-pressed={viewport === 'desktop'}
+                    onClick={() => setViewport('desktop')}
+                  >
+                    桌面端视口
+                  </button>
+                  <button
+                    type="button"
+                    className={viewport === 'mobile' ? '' : 'secondary'}
+                    data-testid="demo-viewport-mobile"
+                    aria-pressed={viewport === 'mobile'}
+                    onClick={() => setViewport('mobile')}
+                  >
+                    手机端视口
+                  </button>
+                </div>
+
+                <div className="row">
+                  {safePreviewUrl && (
+                    <span className="tag ok" data-testid="demo-preview-origin">
+                      回环预览运行中（端口 {state.preview.port}）
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className={pinMode ? '' : 'secondary'}
+                    data-testid="demo-pin-mode-toggle"
+                    aria-pressed={pinMode}
+                    disabled={!safePreviewUrl || busy}
+                    onClick={() => {
+                      setPinMode((prev) => {
+                        const next = !prev;
+                        if (!next) setPinPoint(null);
+                        return next;
+                      });
+                    }}
+                  >
+                    {pinMode ? '退出点选批注模式' : '开启点选批注模式'}
+                  </button>
+                </div>
+              </div>
+
+              {unsafePreviewBlocked && (
+                <p role="alert" className="error" data-testid="demo-preview-url-blocked">
+                  已拦截非本机回环地址的预览源，仅允许受控的 127.0.0.1 本地端口。
+                </p>
+              )}
+
+              <div
+                className="demo-preview-stage"
+                data-testid="demo-preview-stage"
+                data-viewport={viewport}
+              >
+                <div className={`demo-preview-frame is-${viewport}`}>
+                  {safePreviewUrl ? (
+                    <div className="demo-iframe-shell">
+                      <iframe
+                        key={`${safePreviewUrl}-${previewReloadKey}`}
+                        title="站点本地受控预览"
+                        src={safePreviewUrl}
+                        sandbox="allow-scripts allow-forms"
+                        className="demo-preview-iframe"
+                        data-testid="demo-preview-iframe"
+                      />
+
+                      {pinMode && (
+                        <div
+                          className="demo-pin-overlay"
+                          data-testid="demo-pin-overlay"
+                          role="button"
+                          tabIndex={0}
+                          aria-label="在预览画面任意位置点击放置批注图钉"
+                          onClick={handleOverlayClick}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setPinPoint(
+                                computeRelativeBoundingBox(
+                                  rect.width * 0.5,
+                                  rect.height * 0.35,
+                                  rect.width,
+                                  rect.height,
+                                ),
+                              );
+                            }
+                          }}
+                        >
+                          <div className="demo-pin-hint">
+                            点选批注模式已开启：点击画面任意位置放钉并填写修改意见
+                          </div>
+                          {pinPoint && (
+                            <span
+                              className="demo-pin-marker"
+                              data-testid="demo-pin-marker"
+                              style={{
+                                left: `${pinPoint.percentX}%`,
+                                top: `${pinPoint.percentY}%`,
+                              }}
+                              aria-hidden="true"
+                            >
+                              ●
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="demo-preview-placeholder" data-testid="demo-preview-stopped">
+                      <p className="muted">本地预览尚未启动，点击上方「启动本地预览」即可在应用内安全浏览当前 Demo。</p>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* 点选批注气泡表单 */}
+              {pinMode && pinPoint && (
+                <div className="box demo-annotation-bubble stack-tight" data-testid="demo-annotation-bubble">
+                  <div className="row sb">
+                    <strong>新建画面批注（Pin &amp; Edit）</strong>
+                    <span className="muted" data-testid="demo-annotation-coords">
+                      相对区域：x={pinPoint.boundingBox.x}, y={pinPoint.boundingBox.y}, 宽={pinPoint.boundingBox.width}, 高={pinPoint.boundingBox.height}
+                    </span>
+                  </div>
+
+                  <div className="demo-selector-presets">
+                    <span className="muted">快速选区：</span>
+                    {PIN_SELECTOR_PRESETS.map((preset) => (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        className={`secondary demo-preset-chip${selectorInput === preset.value ? ' is-picked' : ''}`}
+                        data-testid={`demo-selector-preset-${preset.value.replace(/[^a-zA-Z0-9_-]/g, '')}`}
+                        onClick={() => setSelectorInput(preset.value)}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="wizard-form-grid">
+                    <label>
+                      <strong>页面区域选择器（可手填）</strong>
+                      <input
+                        type="text"
+                        data-testid="demo-annotation-selector"
+                        value={selectorInput}
+                        disabled={busy}
+                        placeholder="例如：header、h1、#gallery、#contact-form"
+                        onChange={(e) => setSelectorInput(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <strong>当前可见文字摘录（选填）</strong>
+                      <input
+                        type="text"
+                        data-testid="demo-annotation-element-text"
+                        value={elementTextInput}
+                        disabled={busy}
+                        placeholder="例如：首页大标题或按钮文字"
+                        onChange={(e) => setElementTextInput(e.target.value)}
+                      />
+                    </label>
+                  </div>
+
+                  <label>
+                    <strong>大白话修改意见（必填）</strong>
+                    <textarea
+                      rows={3}
+                      data-testid="demo-annotation-comment"
+                      value={commentInput}
+                      disabled={busy}
+                      placeholder="例如：把主标题改成「光影瞬间摄影馆」，并让手机端字体稍微柔和一点"
+                      onChange={(e) => setCommentInput(e.target.value)}
+                    />
+                  </label>
+
+                  <div className="row">
+                    <button
+                      type="button"
+                      data-testid="demo-annotation-submit"
+                      disabled={busy || !commentInput.trim() || !selectorInput.trim()}
+                      onClick={() => void handleSubmitAnnotation()}
+                    >
+                      {busy ? '正在提交并生成任务…' : '提交批注并生成修改任务'}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary"
+                      data-testid="demo-annotation-cancel"
+                      disabled={busy}
+                      onClick={() => setPinPoint(null)}
+                    >
+                      取消此图钉
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* 刚刚生成的标准 Task 联动入口 */}
+              {createdTaskBanner && (
+                <div
+                  className="box novice-banner novice-banner-ready"
+                  data-testid="demo-annotation-created"
+                >
+                  <div className="row sb">
+                    <div className="grow">
+                      <strong>
+                        已生成标准施工任务：<code data-testid="demo-created-task-id">{createdTaskBanner.task.id}</code>
+                      </strong>
+                      <div className="muted">
+                        当前状态：{createdTaskBanner.task.layer.statusTag} · 目标选区：
+                        <code>{createdTaskBanner.annotation.selector}</code>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary"
+                      data-testid="demo-open-linked-task"
+                      onClick={() => onOpenTask(effectiveProjectId, createdTaskBanner.task.id)}
+                    >
+                      前往专业工作台查看任务
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* 全部批注历史与解决状态 */}
+              <div className="stack-tight" data-testid="demo-annotations-list">
+                <div className="row sb">
+                  <h3>批注历史记录（{state.annotations.length}）</h3>
+                  <span className="muted">
+                    待解决 {pendingAnnotationCount} 条 · 已合入{' '}
+                    {state.annotations.length - pendingAnnotationCount} 条
+                  </span>
+                </div>
+                {state.annotations.length === 0 ? (
+                  <p className="muted">还没有提交过画面批注。启动预览并开启批注模式即可在页面上直接提修改意见。</p>
+                ) : (
+                  <div className="stack-tight">
+                    {[...state.annotations].reverse().map((ann) => (
+                      <div
+                        key={ann.id}
+                        className="demo-annotation-row"
+                        data-testid={`demo-annotation-item-${ann.id}`}
+                        data-resolved={Boolean(ann.resolvedCommitSha)}
+                      >
+                        <div className="row sb">
+                          <div className="row">
+                            <span className={ann.resolvedCommitSha ? 'tag ok' : 'tag warn'}>
+                              {ann.resolvedCommitSha
+                                ? `已落实（${formatShortSha(ann.resolvedCommitSha)}）`
+                                : '待施工与保存'}
+                            </span>
+                            <code>{ann.selector}</code>
+                            <span className="muted">
+                              ({Math.round(ann.boundingBox.x)}, {Math.round(ann.boundingBox.y)})
+                            </span>
+                          </div>
+                          {ann.linkedTaskId && (
+                            <button
+                              type="button"
+                              className="link"
+                              data-testid={`demo-annotation-task-${ann.id}`}
+                              onClick={() => onOpenTask(effectiveProjectId, ann.linkedTaskId!)}
+                            >
+                              查看任务 {ann.linkedTaskId}
+                            </button>
+                          )}
+                        </div>
+                        <p>{ann.comment}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* 3. 前后真实对比卡与无损回滚 */}
+          {state.initialized && (
+            <DemoDiffCard
+              snapshots={state.snapshots}
+              allStagesMeta={state.allStagesMeta}
+              currentCommitSha={state.currentCommitSha}
+              busy={busy}
+              reverting={reverting}
+              lastRevertNotice={lastRevertNotice}
+              onRevertSnapshot={handleRevertSnapshot}
+            />
+          )}
+
+          {/* 4. 双轨阶段验收卡 */}
+          {state.initialized && (
+            <DualTrackAcceptanceCard
+              acceptance={state.acceptance}
+              pendingAnnotationCount={pendingAnnotationCount}
+              busy={busy}
+              runningMachine={runningMachine}
+              publishNotice={publishNotice}
+              onRunMachineAcceptance={handleRunMachineAcceptance}
+              onUpdateUserConfirmations={handleUpdateUserConfirmations}
+              onProceedToPublish={() =>
+                setPublishNotice('双轨验收已通过并解锁！受控边缘发布与域名探测向导将在下一阶段（N4）接入。')
+              }
+            />
+          )}
+        </div>
+      )}
+    </main>
+  );
+}

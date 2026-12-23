@@ -17,6 +17,7 @@ interface WorkbenchProps {
   onInitConsent: (consent: boolean) => void;
   onEnterNoviceMode?: () => void;
   onOpenWizard?: () => void;
+  onOpenDemoStudio?: () => void;
 }
 
 /**
@@ -39,6 +40,7 @@ export function Workbench({
   onInitConsent,
   onEnterNoviceMode,
   onOpenWizard,
+  onOpenDemoStudio,
 }: WorkbenchProps) {
   const matchesFilter = (item: WorkbenchEntry) =>
     filterProjectId === 'all' || item.projectId === null || item.projectId === filterProjectId;
@@ -115,14 +117,26 @@ export function Workbench({
               <strong>当前处于新手建站模式</strong>
               <p className="muted">通过 6 步大白话向导整理网站需求、挑选开源模板并冻结规格，随时可在右上角切换至专业工作台。</p>
             </div>
-            <button
-              type="button"
-              className="secondary"
-              data-testid="workbench-open-wizard"
-              onClick={onOpenWizard}
-            >
-              打开建站需求向导
-            </button>
+            <div className="row">
+              <button
+                type="button"
+                className="secondary"
+                data-testid="workbench-open-wizard"
+                onClick={onOpenWizard}
+              >
+                打开建站需求向导
+              </button>
+              {onOpenDemoStudio && (
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid="workbench-open-demo"
+                  onClick={onOpenDemoStudio}
+                >
+                  站点 Demo 预览
+                </button>
+              )}
+            </div>
           </div>
         </section>
       )}
