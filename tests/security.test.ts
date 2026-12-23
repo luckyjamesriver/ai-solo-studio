@@ -303,9 +303,10 @@ describe('安全基线（防回归）', () => {
     // AISS-A1（可信证据）：新增 confirmScopeChange（参数 projectId: string, id: string, version: string，不放宽任何参数形态）
     // AISS-N1A（新手模式 N1 Core）：新增 getNoviceEnvSummary、getBudgetGuard、saveBudgetGuard（零路径参数）
     // AISS-AI-CHANNEL-UNIFY：移除 ChatGPT 伴侣 4 个 IPC 与旧独立 Claude Key 3 个 IPC，收敛至统一 AI 通道池（74 个方法，只减不增）
-    expect(entries.map((e) => e.name)).toEqual(['detectEnvironment', 'getNoviceEnvSummary', 'getBudgetGuard', 'saveBudgetGuard', 'chooseProject', 'recentProjects', 'openRecent', 'listOpenProjects', 'closeProject', 'getWorkbench', 'projectStatus', 'getProjectBrief', 'saveProjectBrief', 'initProject', 'getDisclosure', 'acceptDisclosure', 'getAiSettings', 'saveAiRoles', 'listProviderCatalog', 'listProviderProfiles', 'fetchProviderModels', 'saveAndTestProvider', 'deleteProviderProfile', 'saveDefaultExecutor', 'listSubscriptionClis', 'enableSubscriptionCli', 'disableSubscriptionCli', 'getProjectRoles', 'saveProjectRoles', 'saveProjectExecutor', 'listTasks', 'createTask', 'getTask', 'setTaskExecutor', 'savePlan', 'addExtraDir', 'removeExtraDir', 'startTask', 'exportExternalTask', 'importExternalReport', 'revealHandoff', 'stopTask', 'continueTask', 'reworkTask', 'reworkExternalTask', 'editReworkPermissions', 'getDiscussionView', 'startDiscussion', 'confirmDiscussionSend', 'confirmDiscussionRequirements', 'resolveDiscussionFailure', 'adjudicateDiscussion', 'decideDiscussionApproval', 'modifyDiscussionRequirements', 'sendDiscussionChat', 'skipDiscussion', 'getAcceptanceView', 'openPreview', 'skipPreview', 'confirmCriterion', 'rejectCriterion', 'confirmOverall', 'ackDenied', 'recheck', 'confirmScopeChange', 'saveTask', 'saveUncheckedTask', 'discardTask', 'undoSave', 'retryCleanup', 'reworkConflictTask', 'getSaveHistory', 'undoFromHistory', 'revealProject']);
-    expect(entries).toHaveLength(74);
-    const SHAPES = ['', 'id: string', 'input: ProviderModelFetchInput', 'input: ProviderSaveInput', 'input: SubscriptionEnableInput', 'input: BudgetGuardPatchInput', 'chief: string, reviewer: string', 'projectId: string', 'projectId: string, brief: ProjectBriefInput', 'projectId: string, mode: string, chief: string, reviewer: string', 'projectId: string, mode: string, id: string', 'consent: boolean', 'projectId: string, request: string', 'projectId: string, id: string', 'projectId: string, id: string, executorId: string', 'projectId: string, id: string, feedback: string', 'projectId: string, id: string, plan: PlanInput', 'projectId: string, id: string, key: string', 'projectId: string, id: string, ack: boolean', 'projectId: string, id: string, version: string', 'projectId: string, id: string, itemId: string, version: string', 'projectId: string, id: string, itemId: string, version: string, reason: string', 'projectId: string, id: string, preset: string', 'projectId: string, id: string, service: string, allow: boolean', 'projectId: string, id: string, edits: RequirementEditInput[]', 'projectId: string, id: string, choice: string, note: string', 'projectId: string, id: string, kind: string, key: string, decision: string, reason: string', 'projectId: string, id: string, decision: string', 'projectId: string, id: string, newRequest: string', 'projectId: string, id: string, target: string, message: string', 'projectId: string, id: string, target: string'];
+    // AISS-N2A（新手建站需求向导核心）：新增 getEntryMode、setEntryMode、listNoviceTemplates、getRequirementDraft、saveRequirementDraft、freezeRequirementSpec（74 → 80 个方法，全部零路径参数）
+    expect(entries.map((e) => e.name)).toEqual(['detectEnvironment', 'getNoviceEnvSummary', 'getEntryMode', 'setEntryMode', 'listNoviceTemplates', 'getRequirementDraft', 'saveRequirementDraft', 'freezeRequirementSpec', 'getBudgetGuard', 'saveBudgetGuard', 'chooseProject', 'recentProjects', 'openRecent', 'listOpenProjects', 'closeProject', 'getWorkbench', 'projectStatus', 'getProjectBrief', 'saveProjectBrief', 'initProject', 'getDisclosure', 'acceptDisclosure', 'getAiSettings', 'saveAiRoles', 'listProviderCatalog', 'listProviderProfiles', 'fetchProviderModels', 'saveAndTestProvider', 'deleteProviderProfile', 'saveDefaultExecutor', 'listSubscriptionClis', 'enableSubscriptionCli', 'disableSubscriptionCli', 'getProjectRoles', 'saveProjectRoles', 'saveProjectExecutor', 'listTasks', 'createTask', 'getTask', 'setTaskExecutor', 'savePlan', 'addExtraDir', 'removeExtraDir', 'startTask', 'exportExternalTask', 'importExternalReport', 'revealHandoff', 'stopTask', 'continueTask', 'reworkTask', 'reworkExternalTask', 'editReworkPermissions', 'getDiscussionView', 'startDiscussion', 'confirmDiscussionSend', 'confirmDiscussionRequirements', 'resolveDiscussionFailure', 'adjudicateDiscussion', 'decideDiscussionApproval', 'modifyDiscussionRequirements', 'sendDiscussionChat', 'skipDiscussion', 'getAcceptanceView', 'openPreview', 'skipPreview', 'confirmCriterion', 'rejectCriterion', 'confirmOverall', 'ackDenied', 'recheck', 'confirmScopeChange', 'saveTask', 'saveUncheckedTask', 'discardTask', 'undoSave', 'retryCleanup', 'reworkConflictTask', 'getSaveHistory', 'undoFromHistory', 'revealProject']);
+    expect(entries).toHaveLength(80);
+    const SHAPES = ['', 'id: string', 'mode: string', 'input: ProviderModelFetchInput', 'input: ProviderSaveInput', 'input: SubscriptionEnableInput', 'input: BudgetGuardPatchInput', 'chief: string, reviewer: string', 'projectId: string', 'projectId: string, brief: ProjectBriefInput', 'projectId: string, patch: RequirementDraftPatchInput', 'projectId: string, mode: string, chief: string, reviewer: string', 'projectId: string, mode: string, id: string', 'consent: boolean', 'projectId: string, request: string', 'projectId: string, id: string', 'projectId: string, id: string, executorId: string', 'projectId: string, id: string, feedback: string', 'projectId: string, id: string, plan: PlanInput', 'projectId: string, id: string, key: string', 'projectId: string, id: string, ack: boolean', 'projectId: string, id: string, version: string', 'projectId: string, id: string, itemId: string, version: string', 'projectId: string, id: string, itemId: string, version: string, reason: string', 'projectId: string, id: string, preset: string', 'projectId: string, id: string, service: string, allow: boolean', 'projectId: string, id: string, edits: RequirementEditInput[]', 'projectId: string, id: string, choice: string, note: string', 'projectId: string, id: string, kind: string, key: string, decision: string, reason: string', 'projectId: string, id: string, decision: string', 'projectId: string, id: string, newRequest: string', 'projectId: string, id: string, target: string, message: string', 'projectId: string, id: string, target: string'];
     for (const e of entries) {
       expect(SHAPES, `${e.name}(${e.params})`).toContain(e.params);
       expect(e.params, `${e.name} 不得有路径类参数`).not.toMatch(/\b(?:path|paths|dir|dirs|folder|file|filename|cwd|url)\b\s*:/i);
@@ -332,10 +333,18 @@ describe('安全基线（防回归）', () => {
     const budgetInputBody = /interface BudgetGuardPatchInput \{([\s\S]*?)\}/.exec(preload)?.[1] ?? '';
     expect(budgetInputBody, 'BudgetGuardPatchInput 定义缺失').toMatch(/monthlyLimitCny\?: number/);
     expect(budgetInputBody).not.toMatch(/path|dir|folder|file|cwd|url/i);
+    const reqPatchBody = /interface RequirementDraftPatchInput \{([\s\S]*?)\n\}/.exec(preload)?.[1] ?? '';
+    expect(reqPatchBody, 'RequirementDraftPatchInput 定义缺失').toMatch(/currentStep\?: number/);
+    expect(reqPatchBody).not.toMatch(/path|dir|folder|file|cwd|url/i);
+    for (const helperType of ['RequirementOpenQuestionInput', 'RequirementAssumptionInput']) {
+      const body = new RegExp(`interface ${helperType} \\{([\\s\\S]*?)\\}`).exec(preload)?.[1] ?? '';
+      expect(body, `${helperType} 定义缺失`).toMatch(/id: string/);
+      expect(body).not.toMatch(/path|dir|folder|file|cwd|url/i);
+    }
     // 每个 IPC 通道在主进程中都有处理函数，且主进程处理函数的参数形态同样固定
     const main = read('src/main/index.ts');
     for (const e of entries) expect(main, e.channel).toContain(`ipcMain.handle('${e.channel}'`);
-    const MAIN_SHAPES = ['', '_e', '_e, id: unknown', '_e, input: unknown', '_e, chief: unknown, reviewer: unknown', '_e, projectId: unknown', '_e, projectId: unknown, brief: unknown', '_e, projectId: unknown, mode: unknown, chief: unknown, reviewer: unknown', '_e, projectId: unknown, mode: unknown, id: unknown', '_e, consent: unknown', '_e, projectId: unknown, request: unknown', '_e, projectId: unknown, id: unknown', '_e, projectId: unknown, id: unknown, executorId: unknown', '_e, projectId: unknown, id: unknown, feedback: unknown', '_e, projectId: unknown, id: unknown, plan: unknown', '_e, projectId: unknown, id: unknown, key: unknown', '_e, projectId: unknown, id: unknown, ack: unknown', '_e, projectId: unknown, id: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, preset: unknown', '_e, projectId: unknown, id: unknown, service: unknown, allow: unknown', '_e, projectId: unknown, id: unknown, edits: unknown', '_e, projectId: unknown, id: unknown, choice: unknown, note: unknown', '_e, projectId: unknown, id: unknown, kind: unknown, key: unknown, decision: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, decision: unknown', '_e, projectId: unknown, id: unknown, newRequest: unknown', '_e, projectId: unknown, id: unknown, target: unknown, message: unknown', '_e, projectId: unknown, id: unknown, target: unknown'];
+    const MAIN_SHAPES = ['', '_e', '_e, id: unknown', '_e, mode: unknown', '_e, input: unknown', '_e, chief: unknown, reviewer: unknown', '_e, projectId: unknown', '_e, projectId: unknown, brief: unknown', '_e, projectId: unknown, patch: unknown', '_e, projectId: unknown, mode: unknown, chief: unknown, reviewer: unknown', '_e, projectId: unknown, mode: unknown, id: unknown', '_e, consent: unknown', '_e, projectId: unknown, request: unknown', '_e, projectId: unknown, id: unknown', '_e, projectId: unknown, id: unknown, executorId: unknown', '_e, projectId: unknown, id: unknown, feedback: unknown', '_e, projectId: unknown, id: unknown, plan: unknown', '_e, projectId: unknown, id: unknown, key: unknown', '_e, projectId: unknown, id: unknown, ack: unknown', '_e, projectId: unknown, id: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, preset: unknown', '_e, projectId: unknown, id: unknown, service: unknown, allow: unknown', '_e, projectId: unknown, id: unknown, edits: unknown', '_e, projectId: unknown, id: unknown, choice: unknown, note: unknown', '_e, projectId: unknown, id: unknown, kind: unknown, key: unknown, decision: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, decision: unknown', '_e, projectId: unknown, id: unknown, newRequest: unknown', '_e, projectId: unknown, id: unknown, target: unknown, message: unknown', '_e, projectId: unknown, id: unknown, target: unknown'];
     for (const m of main.matchAll(/ipcMain\.handle\('[^']+',\s*(?:async\s*)?\(([^)]*)\)/g)) {
       expect(MAIN_SHAPES, m[1]).toContain(m[1]);
     }
@@ -507,6 +516,12 @@ describe('安全基线（防回归）', () => {
     it('新增 IPC 的 preload 方法：参数只有已打开项目编号 / id / itemId / version（字符串），revealProject / listOpenProjects / getWorkbench 无参数；主进程处理函数与通道一一对应', () => {
       const preload = read('src/preload/index.cts');
       const NEW: Record<string, string> = {
+        getEntryMode: '',
+        setEntryMode: 'mode: string',
+        listNoviceTemplates: '',
+        getRequirementDraft: 'projectId: string',
+        saveRequirementDraft: 'projectId: string, patch: RequirementDraftPatchInput',
+        freezeRequirementSpec: 'projectId: string',
         listOpenProjects: '',
         getAiSettings: '',
         saveAiRoles: 'chief: string, reviewer: string',
@@ -665,6 +680,7 @@ describe('安全基线（防回归）', () => {
         'src/core/app/prefs.ts',
         'src/core/app/recent.ts',
         'src/core/app/task-controller.ts',
+        'src/core/novice/requirements-store.ts',
         'src/core/task/runner.ts',
         'src/core/task/store.ts',
         'src/main/index.ts',
@@ -693,7 +709,7 @@ describe('安全基线（防回归）', () => {
         const imps = importsOf(stripComments(s));
         if (!inPersistence(f)) {
           expect(imps.filter((i) => /^(?:write-file-atomic|proper-lockfile)$/.test(i)), f).toEqual([]);
-          if (!['src/core/task/store.ts', 'src/core/app/app-store.ts'].includes(rel(f))) expect(imps.filter((i) => i === 'zod'), f).toEqual([]);
+          if (!['src/core/task/store.ts', 'src/core/app/app-store.ts', 'src/core/novice/requirements-schema.ts'].includes(rel(f))) expect(imps.filter((i) => i === 'zod'), f).toEqual([]);
         }
       }
     });
@@ -902,8 +918,8 @@ describe('安全基线（防回归）', () => {
     it('每个接收 projectId 的 IPC 处理函数都先校验 projectId 在已打开项目表中', () => {
       const handlerPattern = /ipcMain\.handle\('([^']+)',\s*\(([^)]*)\)\s*=>\s*([^\n]+)\);/g;
       const guarded = [...main.matchAll(handlerPattern)].filter((m) => /\bprojectId\b/.test(m[2]!));
-      // 1 个 projects:close + 8 个 project:* + 16 个 tasks:* + 10 个 discussion:* + 15 个 acceptance:*（A1 新增 confirm-scope-change）= 50 个带 projectId 的处理函数
-      expect(guarded).toHaveLength(50);
+      // 1 个 projects:close + 8 个 project:* + 3 个 novice:*（N2A 需求向导） + 16 个 tasks:* + 10 个 discussion:* + 15 个 acceptance:*（A1 新增 confirm-scope-change）= 53 个带 projectId 的处理函数
+      expect(guarded).toHaveLength(53);
       const validBody = /^(?:controllerFor\(projectId\)\.\w+\(|projectStatus\(projectId\)|openProjects\.close\(projectId\))/;
       for (const m of guarded) {
         expect(m[3], `handler ${m[1]} 必须首先通过 openProjects 校验 projectId`).toMatch(validBody);

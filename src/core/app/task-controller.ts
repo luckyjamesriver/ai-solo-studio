@@ -53,6 +53,11 @@ import {
   saveProjectBrief as writeProjectBrief,
   type ProjectBriefView,
 } from '../thinking/flow/index.js';
+import {
+  RequirementsStore,
+  type FreezeRequirementResult,
+  type RequirementDraftView,
+} from '../novice/requirements-store.js';
 
 export interface PlanInput {
   goal: string;
@@ -127,6 +132,7 @@ const EDITABLE = ['draft', 'clarifying', 'planned', 'approved'];
 export class TaskController {
   private runner: TaskRunner | undefined;
   private discussion: DiscussionService | undefined;
+  private requirements: RequirementsStore | undefined;
   private readonly active = new Set<string>();
   private readonly startErrors = new Map<string, string>();
 
@@ -172,6 +178,29 @@ export class TaskController {
   /** 打开并取得本项目的持久化存储实例（取得 APFS/目录锁并完成存储对账）。 */
   openRecordStore() {
     return this.r().store.recordStore();
+  }
+
+  private reqStore(): RequirementsStore {
+    this.requirements ??= new RequirementsStore({
+      projectRoot: this.o.repo,
+      getRecordStore: () => this.openRecordStore(),
+    });
+    return this.requirements;
+  }
+
+  /** N2A：读取或初始化本项目 6 步需求向导草稿（复用本项目同一 RecordStore 租约锁）。 */
+  async getRequirementDraft(): Promise<RequirementDraftView> {
+    return this.reqStore().getOrCreateDraft();
+  }
+
+  /** N2A：分步保存本项目需求草稿补丁（支持选模板、回答阻断项、确认假设与显式修订）。 */
+  async saveRequirementDraft(patch: unknown): Promise<RequirementDraftView> {
+    return this.reqStore().saveDraftPatch(patch);
+  }
+
+  /** N2A：校验方案卡阻断项清零后冻结规格，原子写入 docs/requirements/ 并更新状态为 approved。 */
+  async freezeRequirementSpec(): Promise<FreezeRequirementResult> {
+    return this.reqStore().freezeSpec();
   }
 
   isTaskActive(id: string): boolean {

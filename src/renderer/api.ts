@@ -118,6 +118,37 @@ export type {
   TypeCSummary,
 } from '../core/env/runtime-tiers.js';
 export type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
+export type { EntryMode, EntryModeState } from '../core/novice/entry-mode.js';
+export type {
+  NoviceTemplate,
+  TemplateCategory,
+  TemplateLicense,
+  TemplatePreviewLayout,
+  TemplatePreviewPalette,
+  TemplatePreviewSection,
+} from '../core/novice/template-catalog.js';
+export type {
+  AssetReadiness,
+  BusinessPlanCard,
+  ColorTone,
+  CustomDomainPlan,
+  DeployPlatform,
+  DeviceType,
+  FrozenHistoryEntry,
+  RequirementAssumption,
+  RequirementDraft,
+  RequirementDraftPatch,
+  RequirementOpenQuestion,
+  RequirementStatus,
+  SiteType,
+  Step1Positioning,
+  Step2RolesAndFlow,
+  Step3PagesAndScope,
+  Step4VisualAndAssets,
+  Step5ConstraintsAndLaunch,
+  Step6SummaryAndFreeze,
+} from '../core/novice/requirements-schema.js';
+export type { FreezeRequirementResult, RequirementDraftView } from '../core/novice/requirements-store.js';
 export type { SubscriptionCliId } from '../core/executor/cli/subscriptions.js';
 export type {
   SubscriptionCliView,
@@ -161,6 +192,10 @@ import type { CloseProjectResult, OpenProjectSummary, WorkbenchView } from '../c
 import type { TaskView } from '../core/app/task-view.js';
 import type { NoviceEnvSummary } from '../core/env/runtime-tiers.js';
 import type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
+import type { EntryMode } from '../core/novice/entry-mode.js';
+import type { NoviceTemplate } from '../core/novice/template-catalog.js';
+import type { RequirementDraftPatch } from '../core/novice/requirements-schema.js';
+import type { FreezeRequirementResult, RequirementDraftView } from '../core/novice/requirements-store.js';
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
 export interface RequirementEditInput { id?: string; text: string }
@@ -214,6 +249,12 @@ interface StudioApi {
   onSaveProgress(listener: (ev: SaveProgressEvent) => void): () => void;
   detectEnvironment(): Promise<HealthReport>;
   getNoviceEnvSummary(): Promise<NoviceEnvSummary>;
+  getEntryMode(): Promise<EntryMode>;
+  setEntryMode(mode: EntryMode): Promise<EntryMode>;
+  listNoviceTemplates(): Promise<NoviceTemplate[]>;
+  getRequirementDraft(projectId: string): Promise<RequirementDraftView>;
+  saveRequirementDraft(projectId: string, patch: RequirementDraftPatch): Promise<RequirementDraftView>;
+  freezeRequirementSpec(projectId: string): Promise<FreezeRequirementResult>;
   getBudgetGuard(): Promise<BudgetGuardStatus>;
   saveBudgetGuard(input: BudgetGuardPatch): Promise<BudgetGuardStatus>;
   chooseProject(): Promise<OpenResult>;
