@@ -218,6 +218,22 @@ export class TaskRunner extends EventEmitter {
     return this.opts.fallbackSandboxRunner ?? this.opts.executor.sandboxRunner;
   }
 
+  /** 解析项目级自动检查（如新手建站双轨验收）使用的受限沙箱运行器；无可用沙箱时返回 undefined，绝不回退宿主直跑。 */
+  async resolveProjectSandboxRunner(): Promise<SandboxCommandRunner | undefined> {
+    if (this.opts.sandboxRunner) return this.opts.sandboxRunner;
+    if (this.opts.fallbackSandboxRunner) return this.opts.fallbackSandboxRunner;
+    if (this.opts.executor.sandboxRunner) return this.opts.executor.sandboxRunner;
+    if (this.opts.resolveExecutor) {
+      try {
+        const picked = await this.opts.resolveExecutor('codex');
+        return picked.sandboxRunner ?? picked.executor.sandboxRunner;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
   private log(task: Task, kind: TimelineEntry['kind'], text: string, source?: 'host') {
     task.timeline.push({ at: new Date().toISOString(), kind, text, ...(source ? { source } : {}) });
   }

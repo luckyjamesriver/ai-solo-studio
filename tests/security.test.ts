@@ -304,9 +304,10 @@ describe('安全基线（防回归）', () => {
     // AISS-N1A（新手模式 N1 Core）：新增 getNoviceEnvSummary、getBudgetGuard、saveBudgetGuard（零路径参数）
     // AISS-AI-CHANNEL-UNIFY：移除 ChatGPT 伴侣 4 个 IPC 与旧独立 Claude Key 3 个 IPC，收敛至统一 AI 通道池（74 个方法，只减不增）
     // AISS-N2A（新手建站需求向导核心）：新增 getEntryMode、setEntryMode、listNoviceTemplates、getRequirementDraft、saveRequirementDraft、freezeRequirementSpec（74 → 80 个方法，全部零路径参数）
-    expect(entries.map((e) => e.name)).toEqual(['detectEnvironment', 'getNoviceEnvSummary', 'getEntryMode', 'setEntryMode', 'listNoviceTemplates', 'getRequirementDraft', 'saveRequirementDraft', 'freezeRequirementSpec', 'getBudgetGuard', 'saveBudgetGuard', 'chooseProject', 'recentProjects', 'openRecent', 'listOpenProjects', 'closeProject', 'getWorkbench', 'projectStatus', 'getProjectBrief', 'saveProjectBrief', 'initProject', 'getDisclosure', 'acceptDisclosure', 'getAiSettings', 'saveAiRoles', 'listProviderCatalog', 'listProviderProfiles', 'fetchProviderModels', 'saveAndTestProvider', 'deleteProviderProfile', 'saveDefaultExecutor', 'listSubscriptionClis', 'enableSubscriptionCli', 'disableSubscriptionCli', 'getProjectRoles', 'saveProjectRoles', 'saveProjectExecutor', 'listTasks', 'createTask', 'getTask', 'setTaskExecutor', 'savePlan', 'addExtraDir', 'removeExtraDir', 'startTask', 'exportExternalTask', 'importExternalReport', 'revealHandoff', 'stopTask', 'continueTask', 'reworkTask', 'reworkExternalTask', 'editReworkPermissions', 'getDiscussionView', 'startDiscussion', 'confirmDiscussionSend', 'confirmDiscussionRequirements', 'resolveDiscussionFailure', 'adjudicateDiscussion', 'decideDiscussionApproval', 'modifyDiscussionRequirements', 'sendDiscussionChat', 'skipDiscussion', 'getAcceptanceView', 'openPreview', 'skipPreview', 'confirmCriterion', 'rejectCriterion', 'confirmOverall', 'ackDenied', 'recheck', 'confirmScopeChange', 'saveTask', 'saveUncheckedTask', 'discardTask', 'undoSave', 'retryCleanup', 'reworkConflictTask', 'getSaveHistory', 'undoFromHistory', 'revealProject']);
-    expect(entries).toHaveLength(80);
-    const SHAPES = ['', 'id: string', 'mode: string', 'input: ProviderModelFetchInput', 'input: ProviderSaveInput', 'input: SubscriptionEnableInput', 'input: BudgetGuardPatchInput', 'chief: string, reviewer: string', 'projectId: string', 'projectId: string, brief: ProjectBriefInput', 'projectId: string, patch: RequirementDraftPatchInput', 'projectId: string, mode: string, chief: string, reviewer: string', 'projectId: string, mode: string, id: string', 'consent: boolean', 'projectId: string, request: string', 'projectId: string, id: string', 'projectId: string, id: string, executorId: string', 'projectId: string, id: string, feedback: string', 'projectId: string, id: string, plan: PlanInput', 'projectId: string, id: string, key: string', 'projectId: string, id: string, ack: boolean', 'projectId: string, id: string, version: string', 'projectId: string, id: string, itemId: string, version: string', 'projectId: string, id: string, itemId: string, version: string, reason: string', 'projectId: string, id: string, preset: string', 'projectId: string, id: string, service: string, allow: boolean', 'projectId: string, id: string, edits: RequirementEditInput[]', 'projectId: string, id: string, choice: string, note: string', 'projectId: string, id: string, kind: string, key: string, decision: string, reason: string', 'projectId: string, id: string, decision: string', 'projectId: string, id: string, newRequest: string', 'projectId: string, id: string, target: string, message: string', 'projectId: string, id: string, target: string'];
+    // AISS-N3A（新手建站三级 Demo 流水线核心）：新增 demoGetState、demoBootstrap、demoStartPreview、demoStopPreview、demoSubmitAnnotation、demoRunAcceptance、demoRevertSnapshot（80 → 87 个方法，全部仅以 projectId 寻址、零路径参数）
+    expect(entries.map((e) => e.name)).toEqual(['detectEnvironment', 'getNoviceEnvSummary', 'getEntryMode', 'setEntryMode', 'listNoviceTemplates', 'getRequirementDraft', 'saveRequirementDraft', 'freezeRequirementSpec', 'demoGetState', 'demoBootstrap', 'demoStartPreview', 'demoStopPreview', 'demoSubmitAnnotation', 'demoRunAcceptance', 'demoRevertSnapshot', 'getBudgetGuard', 'saveBudgetGuard', 'chooseProject', 'recentProjects', 'openRecent', 'listOpenProjects', 'closeProject', 'getWorkbench', 'projectStatus', 'getProjectBrief', 'saveProjectBrief', 'initProject', 'getDisclosure', 'acceptDisclosure', 'getAiSettings', 'saveAiRoles', 'listProviderCatalog', 'listProviderProfiles', 'fetchProviderModels', 'saveAndTestProvider', 'deleteProviderProfile', 'saveDefaultExecutor', 'listSubscriptionClis', 'enableSubscriptionCli', 'disableSubscriptionCli', 'getProjectRoles', 'saveProjectRoles', 'saveProjectExecutor', 'listTasks', 'createTask', 'getTask', 'setTaskExecutor', 'savePlan', 'addExtraDir', 'removeExtraDir', 'startTask', 'exportExternalTask', 'importExternalReport', 'revealHandoff', 'stopTask', 'continueTask', 'reworkTask', 'reworkExternalTask', 'editReworkPermissions', 'getDiscussionView', 'startDiscussion', 'confirmDiscussionSend', 'confirmDiscussionRequirements', 'resolveDiscussionFailure', 'adjudicateDiscussion', 'decideDiscussionApproval', 'modifyDiscussionRequirements', 'sendDiscussionChat', 'skipDiscussion', 'getAcceptanceView', 'openPreview', 'skipPreview', 'confirmCriterion', 'rejectCriterion', 'confirmOverall', 'ackDenied', 'recheck', 'confirmScopeChange', 'saveTask', 'saveUncheckedTask', 'discardTask', 'undoSave', 'retryCleanup', 'reworkConflictTask', 'getSaveHistory', 'undoFromHistory', 'revealProject']);
+    expect(entries).toHaveLength(87);
+    const SHAPES = ['', 'id: string', 'mode: string', 'input: ProviderModelFetchInput', 'input: ProviderSaveInput', 'input: SubscriptionEnableInput', 'input: BudgetGuardPatchInput', 'chief: string, reviewer: string', 'projectId: string', 'projectId: string, brief: ProjectBriefInput', 'projectId: string, patch: RequirementDraftPatchInput', 'projectId: string, input?: DemoBootstrapInput', 'projectId: string, input: DemoAnnotationInput', 'projectId: string, input?: DemoAcceptanceInput', 'projectId: string, mode: string, chief: string, reviewer: string', 'projectId: string, mode: string, id: string', 'consent: boolean', 'projectId: string, request: string', 'projectId: string, id: string', 'projectId: string, id: string, executorId: string', 'projectId: string, id: string, feedback: string', 'projectId: string, id: string, plan: PlanInput', 'projectId: string, id: string, key: string', 'projectId: string, id: string, ack: boolean', 'projectId: string, id: string, version: string', 'projectId: string, id: string, itemId: string, version: string', 'projectId: string, id: string, itemId: string, version: string, reason: string', 'projectId: string, id: string, preset: string', 'projectId: string, id: string, service: string, allow: boolean', 'projectId: string, id: string, edits: RequirementEditInput[]', 'projectId: string, id: string, choice: string, note: string', 'projectId: string, id: string, kind: string, key: string, decision: string, reason: string', 'projectId: string, id: string, decision: string', 'projectId: string, id: string, newRequest: string', 'projectId: string, id: string, target: string, message: string', 'projectId: string, id: string, target: string'];
     for (const e of entries) {
       expect(SHAPES, `${e.name}(${e.params})`).toContain(e.params);
       expect(e.params, `${e.name} 不得有路径类参数`).not.toMatch(/\b(?:path|paths|dir|dirs|folder|file|filename|cwd|url)\b\s*:/i);
@@ -341,10 +342,21 @@ describe('安全基线（防回归）', () => {
       expect(body, `${helperType} 定义缺失`).toMatch(/id: string/);
       expect(body).not.toMatch(/path|dir|folder|file|cwd|url/i);
     }
+    for (const demoType of [
+      'DemoBootstrapInput',
+      'DemoAnnotationBoundingBoxInput',
+      'DemoAnnotationInput',
+      'DemoUserConfirmationsInput',
+      'DemoAcceptanceInput',
+    ]) {
+      const body = new RegExp(`interface ${demoType} \\{([\\s\\S]*?)\\}`).exec(preload)?.[1] ?? '';
+      expect(body.trim().length, `${demoType} 定义缺失`).toBeGreaterThan(0);
+      expect(body, `${demoType} 不得含任何路径或 url 字段`).not.toMatch(/path|dir|folder|file|cwd|url/i);
+    }
     // 每个 IPC 通道在主进程中都有处理函数，且主进程处理函数的参数形态同样固定
     const main = read('src/main/index.ts');
     for (const e of entries) expect(main, e.channel).toContain(`ipcMain.handle('${e.channel}'`);
-    const MAIN_SHAPES = ['', '_e', '_e, id: unknown', '_e, mode: unknown', '_e, input: unknown', '_e, chief: unknown, reviewer: unknown', '_e, projectId: unknown', '_e, projectId: unknown, brief: unknown', '_e, projectId: unknown, patch: unknown', '_e, projectId: unknown, mode: unknown, chief: unknown, reviewer: unknown', '_e, projectId: unknown, mode: unknown, id: unknown', '_e, consent: unknown', '_e, projectId: unknown, request: unknown', '_e, projectId: unknown, id: unknown', '_e, projectId: unknown, id: unknown, executorId: unknown', '_e, projectId: unknown, id: unknown, feedback: unknown', '_e, projectId: unknown, id: unknown, plan: unknown', '_e, projectId: unknown, id: unknown, key: unknown', '_e, projectId: unknown, id: unknown, ack: unknown', '_e, projectId: unknown, id: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, preset: unknown', '_e, projectId: unknown, id: unknown, service: unknown, allow: unknown', '_e, projectId: unknown, id: unknown, edits: unknown', '_e, projectId: unknown, id: unknown, choice: unknown, note: unknown', '_e, projectId: unknown, id: unknown, kind: unknown, key: unknown, decision: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, decision: unknown', '_e, projectId: unknown, id: unknown, newRequest: unknown', '_e, projectId: unknown, id: unknown, target: unknown, message: unknown', '_e, projectId: unknown, id: unknown, target: unknown'];
+    const MAIN_SHAPES = ['', '_e', '_e, id: unknown', '_e, mode: unknown', '_e, input: unknown', '_e, chief: unknown, reviewer: unknown', '_e, projectId: unknown', '_e, projectId: unknown, brief: unknown', '_e, projectId: unknown, patch: unknown', '_e, projectId: unknown, input: unknown', '_e, projectId: unknown, mode: unknown, chief: unknown, reviewer: unknown', '_e, projectId: unknown, mode: unknown, id: unknown', '_e, consent: unknown', '_e, projectId: unknown, request: unknown', '_e, projectId: unknown, id: unknown', '_e, projectId: unknown, id: unknown, executorId: unknown', '_e, projectId: unknown, id: unknown, feedback: unknown', '_e, projectId: unknown, id: unknown, plan: unknown', '_e, projectId: unknown, id: unknown, key: unknown', '_e, projectId: unknown, id: unknown, ack: unknown', '_e, projectId: unknown, id: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, preset: unknown', '_e, projectId: unknown, id: unknown, service: unknown, allow: unknown', '_e, projectId: unknown, id: unknown, edits: unknown', '_e, projectId: unknown, id: unknown, choice: unknown, note: unknown', '_e, projectId: unknown, id: unknown, kind: unknown, key: unknown, decision: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, decision: unknown', '_e, projectId: unknown, id: unknown, newRequest: unknown', '_e, projectId: unknown, id: unknown, target: unknown, message: unknown', '_e, projectId: unknown, id: unknown, target: unknown'];
     for (const m of main.matchAll(/ipcMain\.handle\('[^']+',\s*(?:async\s*)?\(([^)]*)\)/g)) {
       expect(MAIN_SHAPES, m[1]).toContain(m[1]);
     }
@@ -522,6 +534,13 @@ describe('安全基线（防回归）', () => {
         getRequirementDraft: 'projectId: string',
         saveRequirementDraft: 'projectId: string, patch: RequirementDraftPatchInput',
         freezeRequirementSpec: 'projectId: string',
+        demoGetState: 'projectId: string',
+        demoBootstrap: 'projectId: string, input?: DemoBootstrapInput',
+        demoStartPreview: 'projectId: string',
+        demoStopPreview: 'projectId: string',
+        demoSubmitAnnotation: 'projectId: string, input: DemoAnnotationInput',
+        demoRunAcceptance: 'projectId: string, input?: DemoAcceptanceInput',
+        demoRevertSnapshot: 'projectId: string, id: string',
         listOpenProjects: '',
         getAiSettings: '',
         saveAiRoles: 'chief: string, reviewer: string',
@@ -680,6 +699,7 @@ describe('安全基线（防回归）', () => {
         'src/core/app/prefs.ts',
         'src/core/app/recent.ts',
         'src/core/app/task-controller.ts',
+        'src/core/novice/demo-store.ts',
         'src/core/novice/requirements-store.ts',
         'src/core/task/runner.ts',
         'src/core/task/store.ts',
@@ -709,7 +729,7 @@ describe('安全基线（防回归）', () => {
         const imps = importsOf(stripComments(s));
         if (!inPersistence(f)) {
           expect(imps.filter((i) => /^(?:write-file-atomic|proper-lockfile)$/.test(i)), f).toEqual([]);
-          if (!['src/core/task/store.ts', 'src/core/app/app-store.ts', 'src/core/novice/requirements-schema.ts'].includes(rel(f))) expect(imps.filter((i) => i === 'zod'), f).toEqual([]);
+          if (!['src/core/task/store.ts', 'src/core/app/app-store.ts', 'src/core/novice/requirements-schema.ts', 'src/core/novice/demo-state.ts'].includes(rel(f))) expect(imps.filter((i) => i === 'zod'), f).toEqual([]);
         }
       }
     });
@@ -918,8 +938,8 @@ describe('安全基线（防回归）', () => {
     it('每个接收 projectId 的 IPC 处理函数都先校验 projectId 在已打开项目表中', () => {
       const handlerPattern = /ipcMain\.handle\('([^']+)',\s*\(([^)]*)\)\s*=>\s*([^\n]+)\);/g;
       const guarded = [...main.matchAll(handlerPattern)].filter((m) => /\bprojectId\b/.test(m[2]!));
-      // 1 个 projects:close + 8 个 project:* + 3 个 novice:*（N2A 需求向导） + 16 个 tasks:* + 10 个 discussion:* + 15 个 acceptance:*（A1 新增 confirm-scope-change）= 53 个带 projectId 的处理函数
-      expect(guarded).toHaveLength(53);
+      // 1 个 projects:close + 8 个 project:* + 10 个 novice:*（N2A 3 项 + N3A 7 项） + 16 个 tasks:* + 10 个 discussion:* + 15 个 acceptance:*（A1 新增 confirm-scope-change）= 60 个带 projectId 的处理函数
+      expect(guarded).toHaveLength(60);
       const validBody = /^(?:controllerFor\(projectId\)\.\w+\(|projectStatus\(projectId\)|openProjects\.close\(projectId\))/;
       for (const m of guarded) {
         expect(m[3], `handler ${m[1]} 必须首先通过 openProjects 校验 projectId`).toMatch(validBody);
@@ -1357,6 +1377,111 @@ describe('安全基线（防回归）', () => {
       const factorySrc = stripComments(read('src/core/executor/sandbox/index.ts'));
       expect(factorySrc).toMatch(/platform !== 'darwin'/);
       expect(factorySrc).toMatch(/available:\s*false/);
+    });
+  });
+
+  describe('AISS-N3A：三级 Demo 预览防逃逸、零路径参数与密钥防泄漏基线（只增不减）', () => {
+    it('DemoPreviewServer 仅监听 127.0.0.1:0、仅允许 GET/HEAD，并实时拦截 ..、%2e%2e、隐藏目录、非白名单工程文件与符号链接逃逸', async () => {
+      const os = await import('node:os');
+      const http = await import('node:http');
+      const { DemoPreviewServer } = await import('../src/core/novice/demo-preview-server.js');
+
+      const previewSrvCode = stripComments(read('src/core/novice/demo-preview-server.ts'));
+      expect(previewSrvCode).toContain("const LOOPBACK_HOST = '127.0.0.1';");
+      expect(previewSrvCode).toContain('srv.listen(0, LOOPBACK_HOST);');
+      expect(previewSrvCode).not.toMatch(/0\.0\.0\.0/);
+
+      const siteDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'studio-sec-n3a-site-')));
+      const outsideDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'studio-sec-n3a-out-')));
+      const srv = new DemoPreviewServer(siteDir);
+      try {
+        fs.writeFileSync(path.join(siteDir, 'index.html'), '<!doctype html><html lang="zh-CN"><body><h1>Safe Demo</h1></body></html>');
+        fs.mkdirSync(path.join(siteDir, '.git'));
+        fs.writeFileSync(path.join(siteDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+        fs.mkdirSync(path.join(siteDir, '.studio'));
+        fs.writeFileSync(path.join(siteDir, '.studio', 'secret.json'), '{"secret":true}');
+        fs.writeFileSync(path.join(siteDir, 'package.json'), '{"private":true}');
+        fs.writeFileSync(path.join(outsideDir, 'outside.html'), '<h1>OUTSIDE_SECRET_DATA</h1>');
+        fs.symlinkSync(path.join(outsideDir, 'outside.html'), path.join(siteDir, 'escape.html'));
+        fs.symlinkSync(outsideDir, path.join(siteDir, 'linked-dir'));
+
+        const info = await srv.start();
+        expect(info.active).toBe(true);
+        expect(info.previewOrigin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+        const rawReq = (method: string, rawPath: string) =>
+          new Promise<{ status: number; body: string }>((resolve, reject) => {
+            const req = http.request(
+              { host: '127.0.0.1', port: info.port!, method, path: rawPath },
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on('data', (c) => chunks.push(c as Buffer));
+                res.on('end', () =>
+                  resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+                );
+              },
+            );
+            req.on('error', reject);
+            req.end();
+          });
+
+        const okHome = await rawReq('GET', '/');
+        expect(okHome.status).toBe(200);
+        expect(okHome.body).toContain('Safe Demo');
+
+        for (const badMethod of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+          const res = await rawReq(badMethod, '/index.html');
+          expect(res.status, badMethod).toBe(405);
+        }
+
+        for (const attackPath of [
+          '/../outside.html',
+          '/%2e%2e/outside.html',
+          '/..%5coutside.html',
+          '/.git/HEAD',
+          '/.GIT/HEAD',
+          '/.studio/secret.json',
+          '/package.json',
+          '/escape.html',
+          '/linked-dir/outside.html',
+        ]) {
+          const res = await rawReq('GET', attackPath);
+          expect(res.status, attackPath).toBe(403);
+          expect(res.body, attackPath).not.toContain('OUTSIDE_SECRET_DATA');
+          expect(res.body, attackPath).not.toContain('refs/heads/main');
+          expect(res.body, attackPath).not.toContain(siteDir);
+          expect(res.body, attackPath).not.toContain(outsideDir);
+        }
+      } finally {
+        await srv.stop();
+        fs.rmSync(siteDir, { recursive: true, force: true });
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+
+    it('站点产物硬编码 API Key / 私钥扫描必须拦截发布且诊断文案严禁回显密钥明文', async () => {
+      const { scanContentForSecrets, translateFailureToPlainLanguage } = await import(
+        '../src/core/novice/demo-state.js'
+      );
+      const fakeSk = ['sk-live', '9876543210abcdefghijklmnopQRST'].join('-');
+      const fakeAws = ['AKIA', '1234567890ABCDEF'].join('');
+      const sampleJs = `const clientConfig = { endpoint: "https://api.example.com", token: "${fakeSk}", aws: "${fakeAws}" };`;
+
+      const findings = scanContentForSecrets(sampleJs, 'app.js');
+      expect(findings.length).toBeGreaterThanOrEqual(2);
+      expect(JSON.stringify(findings)).not.toContain(fakeSk);
+      expect(JSON.stringify(findings)).not.toContain(fakeAws);
+
+      for (const f of findings) {
+        const diag = translateFailureToPlainLanguage({
+          category: 'security',
+          code: f.code,
+          fileHint: f.file,
+        });
+        expect(JSON.stringify(diag)).not.toContain(fakeSk);
+        expect(JSON.stringify(diag)).not.toContain(fakeAws);
+        expect(diag.plainReason).toContain('app.js');
+      }
     });
   });
 });

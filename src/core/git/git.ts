@@ -792,6 +792,51 @@ export async function changedFilesInCommit(repo: string, sha: string): Promise<s
   return [...new Set(out.split('\0').filter(Boolean))];
 }
 
+export interface CommitPathsResult {
+  committed: boolean;
+  beforeSha: string;
+  afterSha: string;
+  changedFiles: string[];
+}
+
+/**
+ * 将指定受控相对路径列表暂存并提交为新保存点（用于新手建站受控脚手架与阶段切换）：
+ * 先检测外部驱动并确保 .studio/ 被忽略，仅暂存显式白名单路径，无差异时不产生空提交。
+ */
+export async function commitPaths(
+  repo: string,
+  relPaths: readonly string[],
+  message: string,
+): Promise<CommitPathsResult> {
+  if (relPaths.length === 0) {
+    const sha = await headSha(repo);
+    return { committed: false, beforeSha: sha, afterSha: sha, changedFiles: [] };
+  }
+  for (const rel of relPaths) {
+    if (!rel || path.isAbsolute(rel) || rel.startsWith('-') || rel.split(/[\\/]/).includes('..')) {
+      throw new Error(`非法的受控提交相对路径：${rel}`);
+    }
+  }
+  const drivers = await detectExternalDrivers(repo);
+  if (!drivers.supported) {
+    throw new Error(`${EXTERNAL_DRIVER_MESSAGE}（${drivers.drivers.join('；')}）`);
+  }
+  await ensureIdentity(repo);
+  await ensureStudioIgnored(repo);
+  const beforeSha = await headSha(repo);
+  await git(repo, ['add', '-A', '--', ...relPaths]);
+  const staged = (await git(repo, ['diff', '--cached', '--name-only', '-z', '--', ...relPaths]))
+    .split('\0')
+    .filter(Boolean);
+  if (staged.length === 0) {
+    return { committed: false, beforeSha, afterSha: beforeSha, changedFiles: [] };
+  }
+  await git(repo, ['commit', '-m', message, '--', ...relPaths]);
+  const afterSha = await headSha(repo);
+  const changedFiles = await changedFilesBetween(repo, beforeSha, afterSha);
+  return { committed: true, beforeSha, afterSha, changedFiles };
+}
+
 export type WorktreeRedoResult =
   | { ok: true; mainHead: string }
   | { ok: false; conflictFiles: string[]; detail: string };

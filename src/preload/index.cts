@@ -10,6 +10,13 @@ const api = {
   getRequirementDraft: (projectId: string) => ipcRenderer.invoke('novice:getRequirementDraft', projectId),
   saveRequirementDraft: (projectId: string, patch: RequirementDraftPatchInput) => ipcRenderer.invoke('novice:saveRequirementDraft', projectId, patch),
   freezeRequirementSpec: (projectId: string) => ipcRenderer.invoke('novice:freezeRequirementSpec', projectId),
+  demoGetState: (projectId: string) => ipcRenderer.invoke('novice:demoGetState', projectId),
+  demoBootstrap: (projectId: string, input?: DemoBootstrapInput) => ipcRenderer.invoke('novice:demoBootstrap', projectId, input),
+  demoStartPreview: (projectId: string) => ipcRenderer.invoke('novice:demoStartPreview', projectId),
+  demoStopPreview: (projectId: string) => ipcRenderer.invoke('novice:demoStopPreview', projectId),
+  demoSubmitAnnotation: (projectId: string, input: DemoAnnotationInput) => ipcRenderer.invoke('novice:demoSubmitAnnotation', projectId, input),
+  demoRunAcceptance: (projectId: string, input?: DemoAcceptanceInput) => ipcRenderer.invoke('novice:demoRunAcceptance', projectId, input),
+  demoRevertSnapshot: (projectId: string, id: string) => ipcRenderer.invoke('novice:demoRevertSnapshot', projectId, id),
   getBudgetGuard: () => ipcRenderer.invoke('budget:get'),
   saveBudgetGuard: (input: BudgetGuardPatchInput) => ipcRenderer.invoke('budget:save', input),
   chooseProject: () => ipcRenderer.invoke('project:choose'),
@@ -209,6 +216,38 @@ interface RequirementDraftPatchInput {
     openQuestions?: RequirementOpenQuestionInput[];
     assumptions?: RequirementAssumptionInput[];
   };
+}
+
+interface DemoBootstrapInput {
+  stage?: 'demo_1_visual' | 'demo_2_interactive' | 'demo_3_candidate';
+}
+
+interface DemoAnnotationBoundingBoxInput {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface DemoAnnotationInput {
+  demoStage?: 'demo_1_visual' | 'demo_2_interactive' | 'demo_3_candidate';
+  route?: string;
+  selector: string;
+  elementText?: string;
+  boundingBox: DemoAnnotationBoundingBoxInput;
+  comment: string;
+}
+
+interface DemoUserConfirmationsInput {
+  layoutResponsive?: boolean;
+  coreFlow?: boolean;
+  copyAndAssets?: boolean;
+  annotationsResolved?: boolean;
+}
+
+interface DemoAcceptanceInput {
+  userConfirmations?: DemoUserConfirmationsInput;
+  rejectedReason?: string | null;
 }
 
 interface SaveProgressEvent {

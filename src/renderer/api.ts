@@ -149,6 +149,34 @@ export type {
   Step6SummaryAndFreeze,
 } from '../core/novice/requirements-schema.js';
 export type { FreezeRequirementResult, RequirementDraftView } from '../core/novice/requirements-store.js';
+export type {
+  AnnotationBoundingBox,
+  DemoAcceptanceInput,
+  DemoAnnotationInput,
+  DemoBootstrapInput,
+  DemoDiffSnapshot,
+  DemoFormBehavior,
+  DemoStage,
+  DemoStageHonestyMeta,
+  DualTrackAcceptance,
+  MachineCheckCategory,
+  MachineCheckItem,
+  MachineCheckItemStatus,
+  MachineTrackAcceptance,
+  MachineTrackStatus,
+  PlainLanguageDiagnostic,
+  UserExperienceConfirmations,
+  UserTrackAcceptance,
+  UserTrackStatus,
+  VisualAnnotation,
+  VisualAnnotationInput,
+} from '../core/novice/demo-state.js';
+export type {
+  DemoPreviewView,
+  NoviceDemoStateView,
+  RevertDemoSnapshotResult,
+  SubmitDemoAnnotationResult,
+} from '../core/novice/demo-store.js';
 export type { SubscriptionCliId } from '../core/executor/cli/subscriptions.js';
 export type {
   SubscriptionCliView,
@@ -196,6 +224,17 @@ import type { EntryMode } from '../core/novice/entry-mode.js';
 import type { NoviceTemplate } from '../core/novice/template-catalog.js';
 import type { RequirementDraftPatch } from '../core/novice/requirements-schema.js';
 import type { FreezeRequirementResult, RequirementDraftView } from '../core/novice/requirements-store.js';
+import type {
+  DemoAcceptanceInput,
+  DemoAnnotationInput,
+  DemoBootstrapInput,
+} from '../core/novice/demo-state.js';
+import type {
+  DemoPreviewView,
+  NoviceDemoStateView,
+  RevertDemoSnapshotResult,
+  SubmitDemoAnnotationResult,
+} from '../core/novice/demo-store.js';
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
 export interface RequirementEditInput { id?: string; text: string }
@@ -255,6 +294,13 @@ interface StudioApi {
   getRequirementDraft(projectId: string): Promise<RequirementDraftView>;
   saveRequirementDraft(projectId: string, patch: RequirementDraftPatch): Promise<RequirementDraftView>;
   freezeRequirementSpec(projectId: string): Promise<FreezeRequirementResult>;
+  demoGetState(projectId: string): Promise<NoviceDemoStateView>;
+  demoBootstrap(projectId: string, input?: DemoBootstrapInput): Promise<NoviceDemoStateView>;
+  demoStartPreview(projectId: string): Promise<DemoPreviewView>;
+  demoStopPreview(projectId: string): Promise<DemoPreviewView>;
+  demoSubmitAnnotation(projectId: string, input: DemoAnnotationInput): Promise<SubmitDemoAnnotationResult>;
+  demoRunAcceptance(projectId: string, input?: DemoAcceptanceInput): Promise<NoviceDemoStateView>;
+  demoRevertSnapshot(projectId: string, id: string): Promise<RevertDemoSnapshotResult>;
   getBudgetGuard(): Promise<BudgetGuardStatus>;
   saveBudgetGuard(input: BudgetGuardPatch): Promise<BudgetGuardStatus>;
   chooseProject(): Promise<OpenResult>;

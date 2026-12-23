@@ -10,6 +10,8 @@ export type QuitCleanupState = 'idle' | 'cleaning' | 'done';
 
 export interface WillQuitHandlerOptions {
   closeAll: () => Promise<void>;
+  /** 退出前关闭所有项目级本地预览服务器端口，防止残留孤儿监听进程。 */
+  stopPreviewServers?: () => Promise<void>;
   quit: () => void;
   timeoutMs?: number;
   /** 将最终退出调度到下一轮宏任务，避免 Electron 45 原生 will-quit 派发微任务期间丢失第二次 quit()。 */
@@ -43,7 +45,13 @@ export function createWillQuitHandler(opts: WillQuitHandlerOptions): WillQuitCon
     let timer: ReturnType<typeof setTimeout> | undefined;
     let closePromise: Promise<void>;
     try {
-      closePromise = Promise.resolve(opts.closeAll()).catch(() => undefined);
+      const storeClose = Promise.resolve(opts.closeAll()).catch(() => undefined);
+      if (opts.stopPreviewServers) {
+        const previewClose = Promise.resolve(opts.stopPreviewServers()).catch(() => undefined);
+        closePromise = Promise.all([previewClose, storeClose]).then(() => undefined);
+      } else {
+        closePromise = storeClose;
+      }
     } catch {
       closePromise = Promise.resolve();
     }

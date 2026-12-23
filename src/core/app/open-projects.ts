@@ -165,6 +165,7 @@ export class OpenProjectManager<TStore extends ClosableStore = ClosableStore> {
     if (this.activeProjectId === entry.id) {
       this.activeProjectId = this.entries.keys().next().value ?? null;
     }
+    await entry.controller.disposeProjectResources().catch(() => undefined);
     await entry.recordStore.close();
     return { ok: true };
   }
