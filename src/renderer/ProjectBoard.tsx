@@ -31,6 +31,7 @@ interface ProjectBoardProps {
   onHistoryChanged?: () => void;
   onOpenWizard?: () => void;
   onOpenDemoStudio?: () => void;
+  onOpenPublishStudio?: () => void;
   onRevealProject: () => void;
   onCloseProject: () => void;
   onOpenDisclosure: () => void;
@@ -55,6 +56,7 @@ export function ProjectBoard({
   onHistoryChanged,
   onOpenWizard,
   onOpenDemoStudio,
+  onOpenPublishStudio,
   onRevealProject,
   onCloseProject,
   onOpenDisclosure,
@@ -154,6 +156,11 @@ export function ProjectBoard({
           {onOpenDemoStudio && (
             <button type="button" className="secondary" data-testid="project-open-demo" onClick={onOpenDemoStudio}>
               站点 Demo 预览
+            </button>
+          )}
+          {onOpenPublishStudio && (
+            <button type="button" className="secondary" data-testid="project-open-publish" onClick={onOpenPublishStudio}>
+              受控发布上线
             </button>
           )}
           <button type="button" className="secondary" data-testid="reveal-project" onClick={onRevealProject}>

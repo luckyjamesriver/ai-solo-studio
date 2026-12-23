@@ -18,6 +18,7 @@ interface WorkbenchProps {
   onEnterNoviceMode?: () => void;
   onOpenWizard?: () => void;
   onOpenDemoStudio?: () => void;
+  onOpenPublishStudio?: () => void;
 }
 
 /**
@@ -41,6 +42,7 @@ export function Workbench({
   onEnterNoviceMode,
   onOpenWizard,
   onOpenDemoStudio,
+  onOpenPublishStudio,
 }: WorkbenchProps) {
   const matchesFilter = (item: WorkbenchEntry) =>
     filterProjectId === 'all' || item.projectId === null || item.projectId === filterProjectId;
@@ -134,6 +136,16 @@ export function Workbench({
                   onClick={onOpenDemoStudio}
                 >
                   站点 Demo 预览
+                </button>
+              )}
+              {onOpenPublishStudio && (
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid="workbench-open-publish"
+                  onClick={onOpenPublishStudio}
+                >
+                  受控发布上线
                 </button>
               )}
             </div>

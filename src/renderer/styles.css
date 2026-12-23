@@ -1540,3 +1540,116 @@ blockquote { margin: 6px 0; padding-left: 10px; border-left: 3px solid var(--col
 .demo-publish-bar {
   margin-top: 4px;
 }
+
+/* ---------- AISS-N4B：新手受控发布工作台样式（100% 复用 tokens.css 变量） ---------- */
+.publish-meta-strip {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.publish-preflight-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-lane);
+}
+@media (max-width: 860px) {
+  .publish-preflight-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.publish-check-item {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  background: var(--color-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.publish-compliance-grid,
+.publish-channels-grid,
+.publish-taxonomy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-grid);
+}
+@media (max-width: 900px) {
+  .publish-compliance-grid,
+  .publish-channels-grid,
+  .publish-taxonomy-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.publish-route-card,
+.publish-channel-panel,
+.publish-taxonomy-item {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-card-y) var(--space-card-x);
+  background: var(--color-surface-subtle);
+}
+.publish-route-card h3,
+.publish-channel-panel h3,
+.publish-taxonomy-item h3 {
+  margin: 0;
+  font-size: var(--text-heading);
+}
+.publish-deploy-box {
+  padding-top: 10px;
+  border-top: 1px solid var(--color-row-divider);
+}
+.publish-domain-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.publish-domain-actions {
+  flex-shrink: 0;
+}
+.publish-table-wrap {
+  overflow-x: auto;
+}
+.publish-dns-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-body);
+}
+.publish-dns-table th,
+.publish-dns-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-row-divider);
+  vertical-align: top;
+}
+.publish-dns-table th {
+  font-size: var(--text-muted);
+  color: var(--color-muted);
+  background: var(--color-surface-subtle);
+}
+.publish-dns-probe-bar {
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-row-divider);
+}
+.publish-dns-result {
+  background: var(--color-surface-subtle);
+}
+.publish-dns-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-muted);
+}
+.publish-inline-code {
+  margin-right: 6px;
+}
+.publish-release-row {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  background: var(--color-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

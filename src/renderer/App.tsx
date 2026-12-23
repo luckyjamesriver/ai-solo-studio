@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EnvOnboarding } from './EnvOnboarding.js';
 import { NoviceDemoPage } from './NoviceDemoPage.js';
+import { NovicePublishPage } from './NovicePublishPage.js';
 import { NoviceSetupPage } from './NoviceSetupPage.js';
 import { NoviceWizardPage, type WizardStepNumber } from './NoviceWizardPage.js';
 import { ProjectBoard, type ProjectBoardTab } from './ProjectBoard.js';
@@ -40,6 +41,7 @@ export type AppScreen =
   | { kind: 'novice_setup' }
   | { kind: 'novice_wizard'; projectId: string | null; initialStep?: WizardStepNumber }
   | { kind: 'novice_demo'; projectId: string | null }
+  | { kind: 'novice_publish'; projectId: string | null }
   | { kind: 'workbench' }
   | { kind: 'project'; projectId: string; tab: ProjectBoardTab }
   | { kind: 'task'; projectId: string; taskId: string }
@@ -251,7 +253,9 @@ export function App() {
   const activeProjectId =
     screen.kind === 'project' || screen.kind === 'task'
       ? screen.projectId
-      : screen.kind === 'novice_wizard' || screen.kind === 'novice_demo'
+      : screen.kind === 'novice_wizard' ||
+          screen.kind === 'novice_demo' ||
+          screen.kind === 'novice_publish'
         ? screen.projectId
         : null;
   const activeTaskList = activeProjectId ? tasksByProject[activeProjectId]?.tasks ?? [] : [];
@@ -287,7 +291,10 @@ export function App() {
     return () => clearInterval(timer);
   }, [shouldPoll, activeProjectId, refreshProjectTasks, refreshWorkbench]);
 
-  const handleOpenResult = (p: Promise<OpenResult>, opts?: { openInWizard?: boolean; openInDemo?: boolean }) =>
+  const handleOpenResult = (
+    p: Promise<OpenResult>,
+    opts?: { openInWizard?: boolean; openInDemo?: boolean; openInPublish?: boolean },
+  ) =>
     p.then((r) => {
       setError(null);
       setNotice(null);
@@ -295,7 +302,9 @@ export function App() {
         userNavigatedRef.current = true;
         setPendingInit(null);
         setProjectsById((prev) => ({ ...prev, [r.status.id]: r.status }));
-        if (opts?.openInDemo) {
+        if (opts?.openInPublish) {
+          setScreen({ kind: 'novice_publish', projectId: r.status.id });
+        } else if (opts?.openInDemo) {
           setScreen({ kind: 'novice_demo', projectId: r.status.id });
         } else if (opts?.openInWizard) {
           setScreen({ kind: 'novice_wizard', projectId: r.status.id });
@@ -417,6 +426,14 @@ export function App() {
     (preferredProjectId?: string | null) => {
       const targetId = preferredProjectId ?? activeProjectId ?? workbench.projects[0]?.id ?? null;
       navigate({ kind: 'novice_demo', projectId: targetId });
+    },
+    [activeProjectId, workbench.projects, navigate],
+  );
+
+  const openNovicePublish = useCallback(
+    (preferredProjectId?: string | null) => {
+      const targetId = preferredProjectId ?? activeProjectId ?? workbench.projects[0]?.id ?? null;
+      navigate({ kind: 'novice_publish', projectId: targetId });
     },
     [activeProjectId, workbench.projects, navigate],
   );
@@ -555,7 +572,9 @@ export function App() {
               ? { kind: 'novice_wizard' }
               : screen.kind === 'novice_demo'
                 ? { kind: 'novice_demo' }
-                : { kind: 'workbench' };
+                : screen.kind === 'novice_publish'
+                  ? { kind: 'novice_publish' }
+                  : { kind: 'workbench' };
 
   const currentProjectStatus =
     activeProjectId
@@ -584,6 +603,7 @@ export function App() {
         }}
         onSelectNoviceWizard={() => openNoviceWizard()}
         onSelectNoviceDemo={() => openNoviceDemo()}
+        onSelectNovicePublish={() => openNovicePublish()}
         onSelectProject={(id) => selectProject(id, 'tasks')}
         onOpenProject={() => handleOpenResult(studio().chooseProject())}
         onSelectSettings={() => {
@@ -688,10 +708,25 @@ export function App() {
             onJumpToWizardStep6={(pid) => openNoviceWizard(pid, 6)}
             onOpenTask={(pid, tid) => openTaskPage(pid, tid)}
             onOpenProjectBoard={(pid) => selectProject(pid, 'tasks')}
+            onOpenPublishStudio={(pid) => openNovicePublish(pid)}
             onTasksChanged={(pid) => {
               refreshProjectTasks(pid);
               refreshWorkbench();
             }}
+          />
+        )}
+
+        {screen.kind === 'novice_publish' && (
+          <NovicePublishPage
+            key={screen.projectId ?? workbench.projects[0]?.id ?? 'none'}
+            projectId={screen.projectId}
+            projects={workbench.projects}
+            disclosureAccepted={Boolean(disc?.accepted)}
+            onSelectProject={(pid) => navigate({ kind: 'novice_publish', projectId: pid })}
+            onChooseProject={() => handleOpenResult(studio().chooseProject(), { openInPublish: true })}
+            onBackToDemo={(pid) => openNoviceDemo(pid)}
+            onOpenDisclosure={() => setShowDisc(true)}
+            onOpenProjectBoard={(pid) => selectProject(pid, 'tasks')}
           />
         )}
 
@@ -713,6 +748,7 @@ export function App() {
             onEnterNoviceMode={() => navigate({ kind: 'novice_setup' })}
             onOpenWizard={() => openNoviceWizard()}
             onOpenDemoStudio={() => openNoviceDemo()}
+            onOpenPublishStudio={() => openNovicePublish()}
           />
         )}
 
@@ -738,6 +774,7 @@ export function App() {
             }}
             onOpenWizard={() => openNoviceWizard(screen.projectId)}
             onOpenDemoStudio={() => openNoviceDemo(screen.projectId)}
+            onOpenPublishStudio={() => openNovicePublish(screen.projectId)}
             onRevealProject={() => studio().revealProject().catch((e: Error) => setError(e.message))}
             onCloseProject={() => closeProject(screen.projectId)}
             onOpenDisclosure={() => setShowDisc(true)}
