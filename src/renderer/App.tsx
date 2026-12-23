@@ -680,6 +680,7 @@ export function App() {
 
         {screen.kind === 'novice_demo' && (
           <NoviceDemoPage
+            key={screen.projectId ?? 'none'}
             projectId={screen.projectId}
             projects={workbench.projects}
             onSelectProject={(pid) => navigate({ kind: 'novice_demo', projectId: pid })}

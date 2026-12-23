@@ -51,9 +51,12 @@ describe('视觉规范与随包字体（UI v2.1 第 10 节）', () => {
         }
       } else if (f === 'index.html') {
         // index.html 仅允许 CSP 中精确收敛的本地回环预览指令 `frame-src http://127.0.0.1:*`，严禁任何其他 http/https 网址或通配协议
+        const frameDirectives = [...content.matchAll(/\bframe-src\s+([^;"']+)/gi)].map((m) => m[1]!.trim());
+        expect(frameDirectives, `${f} 必须且只能声明单一精确收敛的 frame-src http://127.0.0.1:*`).toEqual([
+          'http://127.0.0.1:*',
+        ]);
         const withoutLoopbackCsp = content.replace(/frame-src http:\/\/127\.0\.0\.1:\*/g, '');
         expect(withoutLoopbackCsp, `${f} 除受控本地回环 CSP 外不得包含任何 http/https 网址`).not.toMatch(/https?:\/\//);
-        expect(content, `${f} 的 frame-src 不得放宽为通配符或外网协议`).not.toMatch(/frame-src[^;"']*(?:\s\*|https?:\/\/(?!127\.0\.0\.1:\*))/);
       } else {
         expect(content, `${f} 不得包含硬编码外部网址（外部服务须在 externalServices.ts 统一定义）`).not.toMatch(/https?:\/\//);
       }

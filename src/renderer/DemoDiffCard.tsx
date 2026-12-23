@@ -100,13 +100,13 @@ export function DemoDiffCard({
     if (!selectedId || !ordered.some((s) => s.id === selectedId)) {
       setSelectedId(ordered[0]!.id);
     }
-  }, [latestId, ordered.length, selectedId]);
+  }, [snapshots, latestId, selectedId]);
 
   const selected = ordered.find((s) => s.id === selectedId) ?? ordered[0] ?? null;
   const isConfirmOpen = selected !== null && confirmingId === selected.id;
   const actionDisabled = busy || reverting;
 
-  const beforeWeight = Math.max(20, Math.min(80, 100 - sliderRatio));
+  const beforeWeight = Math.max(20, Math.min(80, sliderRatio));
   const afterWeight = 100 - beforeWeight;
 
   const handleConfirmRevert = async () => {
@@ -160,15 +160,14 @@ export function DemoDiffCard({
         </div>
       ) : (
         <>
-          <div className="demo-diff-list" role="listbox" aria-label="历史快照列表" data-testid="demo-diff-list">
+          <div className="demo-diff-list" role="group" aria-label="历史快照列表" data-testid="demo-diff-list">
             {ordered.map((snap) => {
               const isSelected = selected?.id === snap.id;
               return (
                 <button
                   key={snap.id}
                   type="button"
-                  role="option"
-                  aria-selected={isSelected}
+                  aria-pressed={isSelected}
                   className={`demo-diff-item${isSelected ? ' is-selected' : ''}`}
                   data-testid={`demo-snapshot-item-${snap.id}`}
                   data-selected={isSelected}

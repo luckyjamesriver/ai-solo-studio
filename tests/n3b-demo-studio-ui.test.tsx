@@ -255,16 +255,17 @@ describe('AISS-N3B 模块 1：NoviceDemoPage 空态、未冻结引导、三级�
     const busyRef = { current: false };
     const seqRef = { current: 0 };
     const mountedRef = { current: true };
+    const busyHistory: boolean[] = [];
 
     let releaseFirst!: (v: string) => void;
     let calls = 0;
-    let applied: string[] = [];
+    const applied: string[] = [];
 
     const first = runGuardedDemoAction<string>({
       busyRef,
       seqRef,
       mountedRef,
-      setBusy: () => undefined,
+      setBusy: (v) => busyHistory.push(v),
       setError: () => undefined,
       run: () =>
         new Promise<string>((resolve) => {
@@ -273,13 +274,14 @@ describe('AISS-N3B 模块 1：NoviceDemoPage 空态、未冻结引导、三级�
         }),
       onSuccess: (v) => applied.push(v),
     });
+    expect(busyHistory).toEqual([true]);
 
     // 并行重入立即拦截
     const second = await runGuardedDemoAction<string>({
       busyRef,
       seqRef,
       mountedRef,
-      setBusy: () => undefined,
+      setBusy: (v) => busyHistory.push(v),
       setError: () => undefined,
       run: async () => {
         calls += 1;
@@ -290,20 +292,43 @@ describe('AISS-N3B 模块 1：NoviceDemoPage 空态、未冻结引导、三级�
     expect(second).toBeNull();
     expect(calls).toBe(1);
 
-    // 模拟切换项目导致 seqRef 前进，过期回调绝不覆盖新态
+    // 模拟切换项目：外部递增 seqRef 并重置新项目的 busyRef；随后新项目发起新请求
     seqRef.current += 1;
+    busyRef.current = false;
+    let releaseNewProject!: (v: string) => void;
+    const newProjectRun = runGuardedDemoAction<string>({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy: (v) => busyHistory.push(v),
+      setError: () => undefined,
+      run: () =>
+        new Promise<string>((resolve) => {
+          releaseNewProject = resolve;
+        }),
+      onSuccess: (v) => applied.push(v),
+    });
+
+    // 被取代的旧项目请求先结算：不得覆盖新态，也不得误清正在运行的新项目 busyRef 锁
     releaseFirst('stale-result');
     expect(await first).toBeNull();
     expect(applied).toEqual([]);
-    expect(busyRef.current).toBe(false);
+    expect(busyRef.current).toBe(true);
 
-    // 卸载后结果也不回写
+    // 新项目请求结算：正常应用结果并释放锁
+    releaseNewProject('fresh-project-result');
+    expect(await newProjectRun).toBe('fresh-project-result');
+    expect(applied).toEqual(['fresh-project-result']);
+    expect(busyRef.current).toBe(false);
+    expect(busyHistory[busyHistory.length - 1]).toBe(false);
+
+    // 卸载后结果也不回写，但同序列 busyRef 正常释放
     let releaseUnmount!: (v: string) => void;
     const third = runGuardedDemoAction<string>({
       busyRef,
       seqRef,
       mountedRef,
-      setBusy: () => undefined,
+      setBusy: (v) => busyHistory.push(v),
       setError: () => undefined,
       run: () =>
         new Promise<string>((resolve) => {
@@ -314,7 +339,7 @@ describe('AISS-N3B 模块 1：NoviceDemoPage 空态、未冻结引导、三级�
     mountedRef.current = false;
     releaseUnmount('after-unmount');
     expect(await third).toBeNull();
-    expect(applied).toEqual([]);
+    expect(applied).toEqual(['fresh-project-result']);
     expect(busyRef.current).toBe(false);
   });
 });
@@ -335,6 +360,7 @@ describe('AISS-N3B 模块 2：回环预览 URL 校验、iframe 最小权限与�
       'http://127.0.0.1:8080/index.html',
       'http://127.0.0.1:8080/?q=1',
       'http://127.0.0.1:0',
+      'http://127.0.0.1:08080',
       'http://127.0.0.1:70000',
       'file:///etc/passwd',
       'javascript:alert(1)',
@@ -600,24 +626,45 @@ describe('AISS-N3B 模块 4：DualTrackAcceptanceCard 双轨白话诊断、表�
     expect(html).not.toMatch(/at Object\.|TypeError:|SyntaxError:|node:internal/);
   });
 
-  it('双轨全通过时解锁「进入发布准备（N4）」按钮且不展示阻断列表', () => {
+  it('双轨全通过且处于 Demo 3 时解锁发布；Demo 1 / Demo 2 即使双轨全过仍按诚实阶段边界强锁发布', () => {
     const passed = makePassedAcceptance(false);
     expect(passed.publishUnlocked).toBe(true);
-    expect(collectPublishBlockers(passed, 0)).toEqual([]);
+    expect(collectPublishBlockers(passed, 0, true)).toEqual([]);
 
-    const html = renderToStaticMarkup(
+    const htmlUnlocked = renderToStaticMarkup(
       createElement(DualTrackAcceptanceCard, {
         acceptance: passed,
         pendingAnnotationCount: 0,
+        allowsPublishAttempt: true,
         onRunMachineAcceptance: () => undefined,
         onUpdateUserConfirmations: () => undefined,
       }),
     );
 
-    expect(html).toContain('data-unlocked="true"');
-    expect(html).not.toContain('data-testid="demo-publish-blockers"');
-    expect(html).not.toContain('data-testid="demo-contact-honesty-reminder"');
-    expect(html).not.toMatch(/data-testid="demo-publish-btn"[^>]*disabled/);
+    expect(htmlUnlocked).toContain('data-unlocked="true"');
+    expect(htmlUnlocked).not.toContain('data-testid="demo-publish-blockers"');
+    expect(htmlUnlocked).not.toContain('data-testid="demo-contact-honesty-reminder"');
+    expect(htmlUnlocked).not.toMatch(/data-testid="demo-publish-btn"[^>]*disabled/);
+
+    // Demo 1 / Demo 2（allowsPublishAttempt=false）即使双轨均 passed 仍必须锁定发布并给出阶段阻断原因
+    const stageBlockers = collectPublishBlockers(passed, 0, false);
+    expect(stageBlockers.some((b) => b.includes('Demo 3'))).toBe(true);
+    const htmlStageLocked = renderToStaticMarkup(
+      createElement(NoviceDemoPage, {
+        projectId: SAMPLE_PROJECT.id,
+        projects: [SAMPLE_PROJECT],
+        initialState: makeDemoState({
+          currentStage: 'demo_2_interactive',
+          acceptance: passed,
+        }),
+        onSelectProject: () => undefined,
+        onChooseProject: () => undefined,
+        onJumpToWizardStep6: () => undefined,
+        onOpenTask: () => undefined,
+      }),
+    );
+    expect(htmlStageLocked).toContain('data-testid="demo-publish-blockers"');
+    expect(htmlStageLocked).toMatch(/data-testid="demo-publish-btn"[^>]*disabled/);
   });
 });
 

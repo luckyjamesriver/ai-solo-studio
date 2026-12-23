@@ -16,11 +16,21 @@ import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
 
 export type PreviewViewportMode = 'desktop' | 'mobile';
 
+export type DemoActiveAction =
+  | 'idle'
+  | 'bootstrap'
+  | 'start_preview'
+  | 'stop_preview'
+  | 'annotate'
+  | 'machine_acceptance'
+  | 'user_acceptance'
+  | 'revert';
+
 /**
  * 预览 iframe src 前端二次安全校验正则：
- * 严格仅允许本机回环 IPv4（127.0.0.1）与数字端口，拒绝外网域名、https、localhost、路径或查询参数。
+ * 严格仅允许本机回环 IPv4（127.0.0.1）与非前导零数字端口，拒绝外网域名、https、localhost、路径或查询参数。
  */
-export const LOOPBACK_PREVIEW_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/?$/;
+export const LOOPBACK_PREVIEW_URL_RE = /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/?$/;
 
 export function isSafeLoopbackPreviewUrl(url: string | null | undefined): url is string {
   if (typeof url !== 'string' || !LOOPBACK_PREVIEW_URL_RE.test(url)) {
@@ -85,10 +95,12 @@ export interface GuardedDemoActionContext<T> {
   setError: (v: string | null) => void;
   run: () => Promise<T>;
   onSuccess: (result: T) => void;
+  onSettled?: () => void;
 }
 
 /**
  * 同步防连点锁（busyRef）+ 单调序列防过期覆盖（seqRef）+ 卸载保护（mountedRef）。
+ * 当外部切换项目使 seqRef 前进时，被取代的旧异步请求结算后不会误清新项目的 busyRef 与 UI 态。
  */
 export async function runGuardedDemoAction<T>(
   ctx: GuardedDemoActionContext<T>,
@@ -109,9 +121,12 @@ export async function runGuardedDemoAction<T>(
     }
     return null;
   } finally {
-    ctx.busyRef.current = false;
-    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
-      ctx.setBusy(false);
+    if (ctx.seqRef.current === seq) {
+      ctx.busyRef.current = false;
+      if (ctx.mountedRef.current) {
+        ctx.setBusy(false);
+        ctx.onSettled?.();
+      }
     }
   }
 }
@@ -165,8 +180,7 @@ export function NoviceDemoPage({
   const [state, setState] = useState<NoviceDemoStateView | null>(initialState);
   const [loading, setLoading] = useState<boolean>(Boolean(effectiveProjectId && !initialState));
   const [busy, setBusy] = useState(false);
-  const [runningMachine, setRunningMachine] = useState(false);
-  const [reverting, setReverting] = useState(false);
+  const [activeAction, setActiveAction] = useState<DemoActiveAction>('idle');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [publishNotice, setPublishNotice] = useState<string | null>(null);
@@ -228,35 +242,38 @@ export function NoviceDemoPage({
 
   useEffect(() => {
     if (initialState) {
+      busyRef.current = false;
+      setBusy(false);
+      setActiveAction('idle');
       setState(initialState);
       setLoading(false);
       return;
     }
-    if (!effectiveProjectId) {
-      seqRef.current += 1;
-      setState(null);
-      setLoading(false);
-      setError(null);
-      setNotice(null);
-      setCreatedTaskBanner(null);
-      setLastRevertNotice(null);
-      setPinPoint(null);
-      setPinMode(false);
-      return;
-    }
-    setState(null);
+    seqRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    setActiveAction('idle');
+    setError(null);
+    setNotice(null);
     setCreatedTaskBanner(null);
     setLastRevertNotice(null);
     setPinPoint(null);
     setPinMode(false);
     setPublishNotice(null);
+    if (!effectiveProjectId) {
+      setState(null);
+      setLoading(false);
+      return;
+    }
+    setState(null);
     void loadState(effectiveProjectId);
   }, [effectiveProjectId, initialState, loadState]);
 
   const handleBootstrapStage = async (targetStage: DemoStage) => {
-    if (!effectiveProjectId) return;
+    if (!effectiveProjectId || busyRef.current) return;
     setNotice(null);
     setPublishNotice(null);
+    setActiveAction('bootstrap');
     await runGuardedDemoAction({
       busyRef,
       seqRef,
@@ -266,6 +283,8 @@ export function NoviceDemoPage({
       run: () => studio().demoBootstrap(effectiveProjectId, { stage: targetStage }),
       onSuccess: (next) => {
         setState(next);
+        setPinMode(false);
+        setPinPoint(null);
         setPreviewReloadKey((k) => k + 1);
         setNotice(
           next.honestyMeta
@@ -273,12 +292,14 @@ export function NoviceDemoPage({
             : '站点 Demo 阶段已更新。',
         );
       },
+      onSettled: () => setActiveAction('idle'),
     });
   };
 
   const handleStartPreview = async () => {
-    if (!effectiveProjectId) return;
+    if (!effectiveProjectId || busyRef.current) return;
     setNotice(null);
+    setActiveAction('start_preview');
     await runGuardedDemoAction({
       busyRef,
       seqRef,
@@ -291,12 +312,14 @@ export function NoviceDemoPage({
         setPreviewReloadKey((k) => k + 1);
         setNotice('本地回环预览服务已启动，可在下方切换桌面端与手机端检查效果。');
       },
+      onSettled: () => setActiveAction('idle'),
     });
   };
 
   const handleStopPreview = async () => {
-    if (!effectiveProjectId) return;
+    if (!effectiveProjectId || busyRef.current) return;
     setNotice(null);
+    setActiveAction('stop_preview');
     await runGuardedDemoAction({
       busyRef,
       seqRef,
@@ -310,6 +333,7 @@ export function NoviceDemoPage({
         setPinPoint(null);
         setNotice('本地回环预览服务已停止并释放端口。');
       },
+      onSettled: () => setActiveAction('idle'),
     });
   };
 
@@ -332,7 +356,7 @@ export function NoviceDemoPage({
   };
 
   const handleSubmitAnnotation = async () => {
-    if (!effectiveProjectId || !state?.currentStage || !pinPoint) return;
+    if (!effectiveProjectId || !state?.currentStage || !pinPoint || busyRef.current) return;
     const selector = selectorInput.trim();
     const comment = commentInput.trim();
     if (!selector) {
@@ -352,6 +376,7 @@ export function NoviceDemoPage({
       comment,
     };
     setNotice(null);
+    setActiveAction('annotate');
     await runGuardedDemoAction({
       busyRef,
       seqRef,
@@ -369,6 +394,7 @@ export function NoviceDemoPage({
         setNotice(`批注已提交并生成标准施工任务（${res.task.id}）。`);
         onTasksChanged?.(effectiveProjectId);
       },
+      onSettled: () => setActiveAction('idle'),
     });
   };
 
@@ -376,36 +402,34 @@ export function NoviceDemoPage({
     if (!effectiveProjectId || !state || busyRef.current) return;
     setNotice(null);
     setPublishNotice(null);
-    setRunningMachine(true);
-    try {
-      await runGuardedDemoAction({
-        busyRef,
-        seqRef,
-        mountedRef,
-        setBusy,
-        setError,
-        run: () =>
-          studio().demoRunAcceptance(effectiveProjectId, {
-            userConfirmations: state.acceptance.userTrack.confirmations,
-          }),
-        onSuccess: (next) => {
-          setState(next);
-          setNotice(
-            next.acceptance.machineTrack.status === 'passed'
-              ? '机器自动化验收全部通过。'
-              : '机器自动化验收已完成，请按下方白话诊断逐项处理。',
-          );
-        },
-      });
-    } finally {
-      if (mountedRef.current) setRunningMachine(false);
-    }
+    setActiveAction('machine_acceptance');
+    await runGuardedDemoAction({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy,
+      setError,
+      run: () =>
+        studio().demoRunAcceptance(effectiveProjectId, {
+          userConfirmations: state.acceptance.userTrack.confirmations,
+        }),
+      onSuccess: (next) => {
+        setState(next);
+        setNotice(
+          next.acceptance.machineTrack.status === 'passed'
+            ? '机器自动化验收全部通过。'
+            : '机器自动化验收已完成，请按下方白话诊断逐项处理。',
+        );
+      },
+      onSettled: () => setActiveAction('idle'),
+    });
   };
 
   const handleUpdateUserConfirmations = async (nextConfirmations: UserExperienceConfirmations) => {
-    if (!effectiveProjectId) return;
+    if (!effectiveProjectId || busyRef.current) return;
     setNotice(null);
     setPublishNotice(null);
+    setActiveAction('user_acceptance');
     await runGuardedDemoAction({
       busyRef,
       seqRef,
@@ -419,6 +443,7 @@ export function NoviceDemoPage({
       onSuccess: (next) => {
         setState(next);
       },
+      onSettled: () => setActiveAction('idle'),
     });
   };
 
@@ -426,31 +451,30 @@ export function NoviceDemoPage({
     if (!effectiveProjectId || busyRef.current) return;
     setNotice(null);
     setPublishNotice(null);
-    setReverting(true);
-    try {
-      await runGuardedDemoAction<RevertDemoSnapshotResult>({
-        busyRef,
-        seqRef,
-        mountedRef,
-        setBusy,
-        setError,
-        run: () => studio().demoRevertSnapshot(effectiveProjectId, snapshotId),
-        onSuccess: (res) => {
-          setState(res.state);
-          setPreviewReloadKey((k) => k + 1);
-          setLastRevertNotice({
-            targetSnapshotId: res.targetSnapshotId,
-            revertedToBeforeSha: res.revertedToBeforeSha,
-            newHeadCommitSha: res.newHeadCommitSha,
-          });
-          setNotice(
-            `已无损恢复上一版，生成新保存点 ${formatShortSha(res.newHeadCommitSha)}。`,
-          );
-        },
-      });
-    } finally {
-      if (mountedRef.current) setReverting(false);
-    }
+    setActiveAction('revert');
+    await runGuardedDemoAction<RevertDemoSnapshotResult>({
+      busyRef,
+      seqRef,
+      mountedRef,
+      setBusy,
+      setError,
+      run: () => studio().demoRevertSnapshot(effectiveProjectId, snapshotId),
+      onSuccess: (res) => {
+        setState(res.state);
+        setPinMode(false);
+        setPinPoint(null);
+        setPreviewReloadKey((k) => k + 1);
+        setLastRevertNotice({
+          targetSnapshotId: res.targetSnapshotId,
+          revertedToBeforeSha: res.revertedToBeforeSha,
+          newHeadCommitSha: res.newHeadCommitSha,
+        });
+        setNotice(
+          `已无损恢复上一版，生成新保存点 ${formatShortSha(res.newHeadCommitSha)}。`,
+        );
+      },
+      onSettled: () => setActiveAction('idle'),
+    });
   };
 
   const currentProjectName =
@@ -463,8 +487,9 @@ export function NoviceDemoPage({
 
   const nextAdvance = state ? resolveNextAdvanceStage(state.currentStage) : null;
   const pendingAnnotationCount =
-    state?.annotations.filter((a) => a.linkedTaskId !== null && a.resolvedCommitSha === null)
-      .length ?? 0;
+    state?.annotations.filter((a) => a.resolvedCommitSha === null).length ?? 0;
+  const runningMachine = activeAction === 'machine_acceptance';
+  const reverting = activeAction === 'revert';
 
   return (
     <main className="main" data-testid="novice-demo-page" aria-label="新手站点 Demo 工作台">
@@ -593,7 +618,7 @@ export function NoviceDemoPage({
                     disabled={busy}
                     onClick={() => void handleBootstrapStage('demo_1_visual')}
                   >
-                    {busy ? '正在初始化 Demo 1…' : '初始化 Demo 1'}
+                    {activeAction === 'bootstrap' ? '正在初始化 Demo 1…' : '初始化 Demo 1'}
                   </button>
                 ) : nextAdvance ? (
                   <button
@@ -602,7 +627,7 @@ export function NoviceDemoPage({
                     disabled={busy}
                     onClick={() => void handleBootstrapStage(nextAdvance.targetStage)}
                   >
-                    {busy ? '正在切换阶段…' : nextAdvance.buttonLabel}
+                    {activeAction === 'bootstrap' ? '正在切换阶段…' : nextAdvance.buttonLabel}
                   </button>
                 ) : (
                   <span className="tag ok" data-testid="demo-stage-max-badge">
@@ -670,7 +695,7 @@ export function NoviceDemoPage({
                       disabled={busy}
                       onClick={() => void handleStartPreview()}
                     >
-                      {busy ? '正在启动预览…' : '启动本地预览'}
+                      {activeAction === 'start_preview' ? '正在启动预览…' : '启动本地预览'}
                     </button>
                   ) : (
                     <>
@@ -776,6 +801,7 @@ export function NoviceDemoPage({
                           aria-label="在预览画面任意位置点击放置批注图钉"
                           onClick={handleOverlayClick}
                           onKeyDown={(e) => {
+                            if (busy) return;
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
                               const rect = e.currentTarget.getBoundingClientRect();
@@ -886,7 +912,7 @@ export function NoviceDemoPage({
                       disabled={busy || !commentInput.trim() || !selectorInput.trim()}
                       onClick={() => void handleSubmitAnnotation()}
                     >
-                      {busy ? '正在提交并生成任务…' : '提交批注并生成修改任务'}
+                      {activeAction === 'annotate' ? '正在提交并生成任务…' : '提交批注并生成修改任务'}
                     </button>
                     <button
                       type="button"
@@ -999,6 +1025,7 @@ export function NoviceDemoPage({
             <DualTrackAcceptanceCard
               acceptance={state.acceptance}
               pendingAnnotationCount={pendingAnnotationCount}
+              allowsPublishAttempt={Boolean(state.honestyMeta?.allowsPublishAttempt)}
               busy={busy}
               runningMachine={runningMachine}
               publishNotice={publishNotice}

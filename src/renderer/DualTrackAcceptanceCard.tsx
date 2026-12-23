@@ -9,6 +9,7 @@ import type {
 export interface DualTrackAcceptanceCardProps {
   acceptance: DualTrackAcceptance;
   pendingAnnotationCount: number;
+  allowsPublishAttempt?: boolean;
   busy?: boolean;
   runningMachine?: boolean;
   publishNotice?: string | null;
@@ -71,9 +72,14 @@ function userStatusTag(status: DualTrackAcceptance['userTrack']['status']): { te
 export function collectPublishBlockers(
   acceptance: DualTrackAcceptance,
   pendingAnnotationCount: number,
+  allowsPublishAttempt = true,
 ): string[] {
-  if (acceptance.publishUnlocked) return [];
+  const effectiveUnlocked = acceptance.publishUnlocked && allowsPublishAttempt;
+  if (effectiveUnlocked) return [];
   const reasons: string[] = [];
+  if (!allowsPublishAttempt) {
+    reasons.push('阶段边界 · 当前仍处于演示草稿阶段，请先推进至「Demo 3：全功能发布候选稿」后再解锁发布。');
+  }
   if (acceptance.lockReason) {
     reasons.push(acceptance.lockReason);
   }
@@ -85,6 +91,9 @@ export function collectPublishBlockers(
     }
   }
   if (acceptance.userTrack.status !== 'passed') {
+    if (acceptance.userTrack.rejectedReason) {
+      reasons.push(`体验轨道 · 存在未处理退回项：${acceptance.userTrack.rejectedReason}`);
+    }
     const c = acceptance.userTrack.confirmations;
     if (!c.layoutResponsive) reasons.push('体验轨道 · 尚未勾选「桌面端与手机竖屏排版美观」');
     if (!c.coreFlow) reasons.push('体验轨道 · 尚未勾选「关键路径顺畅无卡顿」');
@@ -97,7 +106,11 @@ export function collectPublishBlockers(
       );
     }
   }
-  return [...new Set(reasons)];
+  const unique = [...new Set(reasons)];
+  if (unique.length === 0) {
+    unique.push('双轨验收尚未全部满足解锁条件，发布按钮已锁定。');
+  }
+  return unique;
 }
 
 /**
@@ -109,6 +122,7 @@ export function collectPublishBlockers(
 export function DualTrackAcceptanceCard({
   acceptance,
   pendingAnnotationCount,
+  allowsPublishAttempt = true,
   busy = false,
   runningMachine = false,
   publishNotice = null,
@@ -117,9 +131,10 @@ export function DualTrackAcceptanceCard({
   onProceedToPublish,
 }: DualTrackAcceptanceCardProps) {
   const { machineTrack, userTrack, publishUnlocked } = acceptance;
+  const effectivePublishUnlocked = publishUnlocked && allowsPublishAttempt;
   const machineBadge = machineStatusTag(machineTrack.status);
   const userBadge = userStatusTag(userTrack.status);
-  const blockers = collectPublishBlockers(acceptance, pendingAnnotationCount);
+  const blockers = collectPublishBlockers(acceptance, pendingAnnotationCount, allowsPublishAttempt);
   const controlsDisabled = busy || runningMachine;
   const [confirmationsDraft, setConfirmationsDraft] = useState<UserExperienceConfirmations>(
     userTrack.confirmations,
@@ -152,11 +167,11 @@ export function DualTrackAcceptanceCard({
           </p>
         </div>
         <span
-          className={publishUnlocked ? 'tag ok' : 'tag warn'}
+          className={effectivePublishUnlocked ? 'tag ok' : 'tag warn'}
           data-testid="demo-publish-status-badge"
-          data-unlocked={publishUnlocked}
+          data-unlocked={effectivePublishUnlocked}
         >
-          {publishUnlocked ? '双轨通过 · 已解锁发布' : '发布已锁定'}
+          {effectivePublishUnlocked ? '双轨通过 · 已解锁发布' : '发布已锁定'}
         </span>
       </div>
 
@@ -293,18 +308,18 @@ export function DualTrackAcceptanceCard({
 
       {/* 发布解锁栏 */}
       <div
-        className={`box demo-publish-bar${publishUnlocked ? ' novice-banner-ready' : ' wbox'}`}
+        className={`box demo-publish-bar${effectivePublishUnlocked ? ' novice-banner-ready' : ' wbox'}`}
         data-testid="demo-publish-unlock-bar"
-        data-unlocked={publishUnlocked}
+        data-unlocked={effectivePublishUnlocked}
       >
         <div className="row sb">
           <div className="grow">
             <strong>
-              {publishUnlocked
+              {effectivePublishUnlocked
                 ? '双轨验收全部通过，已解锁发布准备（N4）'
                 : '发布准备（N4）当前处于锁定状态'}
             </strong>
-            {publishUnlocked ? (
+            {effectivePublishUnlocked ? (
               <p className="muted">
                 机器自动化检查与业务体验确认均已达标，可以进入下一阶段受控发布流程。
               </p>
@@ -319,7 +334,7 @@ export function DualTrackAcceptanceCard({
           <button
             type="button"
             data-testid="demo-publish-btn"
-            disabled={!publishUnlocked || controlsDisabled}
+            disabled={!effectivePublishUnlocked || controlsDisabled}
             onClick={() => onProceedToPublish?.()}
           >
             进入发布准备（N4）

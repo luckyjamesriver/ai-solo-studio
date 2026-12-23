@@ -1491,8 +1491,8 @@ describe('安全基线（防回归）', () => {
   describe('AISS-N3B：站点 Demo 工作台 CSP 收敛与受控 iframe 沙箱安全基线（只增不减）', () => {
     it('renderer index.html CSP 仅精确放行 frame-src http://127.0.0.1:*，严禁通配或外网协议', () => {
       const html = read('src/renderer/index.html');
-      expect(html).toContain('frame-src http://127.0.0.1:*');
-      expect(html).not.toMatch(/frame-src[^"']*(?:\s\*|https?:\/\/(?!127\.0\.0\.1:\*)|file:|data:)/i);
+      const frameDirectives = [...html.matchAll(/\bframe-src\s+([^;"']+)/gi)].map((m) => m[1]!.trim());
+      expect(frameDirectives).toEqual(['http://127.0.0.1:*']);
     });
 
     it('NoviceDemoPage 预览 iframe 强制前端回环 URL 校验与最小权限配置，零 dangerouslySetInnerHTML', () => {
@@ -1508,7 +1508,7 @@ describe('安全基线（防回归）', () => {
       const demoPage = stripComments(read('src/renderer/NoviceDemoPage.tsx'));
       expect(demoPage).toContain('sandbox="allow-scripts allow-forms"');
       expect(demoPage).toContain('isSafeLoopbackPreviewUrl(');
-      expect(demoPage).toContain('/^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/?$/');
+      expect(demoPage).toContain('/^http:\\/\\/127\\.0\\.0\\.1:[1-9]\\d{0,4}\\/?$/');
     });
   });
 });

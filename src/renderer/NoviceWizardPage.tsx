@@ -228,6 +228,8 @@ export function NoviceWizardPage({
   const [privacyAndDataNote, setPrivacyAndDataNote] = useState('');
 
   const mountedRef = useRef(true);
+  const initialStepRef = useRef<WizardStepNumber | undefined>(initialStep);
+  initialStepRef.current = initialStep;
   const draftSeqRef = useRef(0);
   const templatesSeqRef = useRef(0);
   const savingRef = useRef(false);
@@ -324,7 +326,7 @@ export function NoviceWizardPage({
       .then((loaded) => {
         if (!mountedRef.current || draftSeqRef.current !== seq) return;
         setView(loaded);
-        setStep(initialStep ?? clampStep(loaded.draft.currentStep));
+        setStep(initialStepRef.current ?? clampStep(loaded.draft.currentStep));
         syncFormFromDraft(loaded.draft);
       })
       .catch((e: Error) => {
@@ -333,7 +335,7 @@ export function NoviceWizardPage({
       .finally(() => {
         if (mountedRef.current && draftSeqRef.current === seq) setLoading(false);
       });
-  }, [effectiveProjectId, initialStep, initialView, syncFormFromDraft]);
+  }, [effectiveProjectId, initialView, syncFormFromDraft]);
 
   const draft = view?.draft ?? null;
   const isFrozen = draft?.step6.status === 'approved';
