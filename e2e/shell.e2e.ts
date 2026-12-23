@@ -4272,3 +4272,223 @@ describe('阶段 N3B：新手站点 Demo 工作台、点选批注、对比回滚
     );
   }, 120_000);
 });
+
+describe('阶段 N4B：新手受控发布工作台、Pre-flight、静态 ZIP 导出、release Tag 与 code_tag 回退（E2E）', () => {
+  it('冻结规格 → Demo 3 双轨验收解锁 → 直达受控发布工作台 → Pre-flight 全绿 → 域名解析指引 → 静态 ZIP 导出与 release-v1.0-1 Tag → code_tag 无损回退重锁发布', async () => {
+    const data = mk('data-n4b');
+    const zipOutDir = mk('n4b-zip-out');
+    const zipTargetPath = path.join(zipOutDir, 'photo-studio-release-v1.0-1.zip');
+
+    const { createDefaultRequirementDraft, applyRequirementDraftPatch, validateRequirementDraftPatch, renderFrozenSpec } =
+      await import('../src/core/novice/requirements-schema.js');
+    const { findNoviceTemplate } = await import('../src/core/novice/template-catalog.js');
+    const now = new Date('2026-12-24T01:20:00.000Z');
+    const draft = applyRequirementDraftPatch(
+      createDefaultRequirementDraft(now),
+      validateRequirementDraftPatch({
+        currentStep: 6,
+        step1: {
+          siteName: '星辰纪实摄影馆',
+          oneLinePositioning: '为都市独立客户呈现极简纪实摄影作品集与清晰档期预约咨询',
+          siteType: 'portfolio',
+          coreGoals: ['展示精选人像与婚礼作品集', '提供透明价目与留言咨询入口'],
+          targetVisitors: '计划预约写真或婚礼纪实拍摄的客户',
+          successCriteria: '手机与桌面访问顺畅，访客可成功浏览并发送咨询',
+        },
+        step2: {
+          visitorRoles: ['普通访客', '预约咨询客户'],
+          primaryDevices: ['mobile', 'desktop'],
+          coreUserJourney: '首页浏览精选画廊 → 查看拍摄套餐 → 填写留言表单咨询档期',
+          contactFormEnabled: true,
+          contactFormDelivery: '通过 Formspree 转发至 studio@example.com',
+          involvesTransactionsOrAdmin: false,
+        },
+        step3: {
+          pages: ['首页画廊', '作品详情', '拍摄套餐', '联系咨询'],
+          mustHaveFeatures: ['自适应大图作品网格', '透明拍摄套餐说明', '留言咨询表单'],
+          outOfScope: ['在线支付与购物车'],
+          acceptanceChecklist: ['双端自适应无遮挡', '保留开源 LICENSE'],
+        },
+        step4: {
+          visualStyle: '暗黑极简画廊风',
+          colorTone: 'dark',
+          templateId: 'astro-portfolio-minimal',
+          copyAssetsStatus: 'ready',
+          imageAssetsStatus: 'partial',
+        },
+        step5: {
+          deployPlatform: 'cloudflare_pages',
+          staticZipFallback: true,
+          customDomainPlan: 'have_domain',
+          customDomainName: 'www.star-photo.example',
+          mainlandChinaAccessConcern: true,
+          privacyAndDataNote: '本站仅在访客主动提交档期留言时处理联系信息',
+        },
+        step6: {
+          assumptions: [
+            { id: 'A1', statement: '首期交付纯静态展示站与外部表单转发', confirmed: true },
+            { id: 'A2', statement: '默认 Cloudflare Pages + 纯静态 ZIP 导出保底', confirmed: true },
+          ],
+        },
+      }),
+      now,
+    );
+    const tpl = findNoviceTemplate('astro-portfolio-minimal')!;
+    const renderedSpec = renderFrozenSpec(draft, tpl, {
+      version: 'v1.0',
+      frozenAt: now.toISOString(),
+    });
+
+    const proj = gitProject('n4b-photo-studio', {
+      'README.md': '# Star Photo Studio\n',
+      'docs/requirements/spec.v1.0.json': renderedSpec.jsonText,
+      'docs/requirements/spec.v1.0.md': renderedSpec.mdText,
+    });
+
+    const a = await launch(data);
+    // 先同意首次外发说明，再进入工作台
+    await a.page.getByRole('button', { name: '我了解了，同意' }).click();
+    await a.page.getByTestId('env-onboarding').waitFor();
+    await a.page.getByTestId('onboarding-continue').click();
+    await a.page.getByTestId('workbench').waitFor();
+
+    // 1. 进入站点 Demo 工作台打开项目，直接推进至 Demo 3 发布候选稿
+    await a.page.getByTestId('nav-novice-demo').click();
+    await a.page.getByTestId('demo-no-project').waitFor();
+    await stubDialog(a.app, proj);
+    await a.page.getByTestId('demo-choose-project').click();
+    await a.page.getByTestId('demo-bootstrap-btn').waitFor();
+
+    await a.page.getByTestId('demo-bootstrap-btn').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-honesty-header"]')
+          ?.getAttribute('data-stage') === 'demo_1_visual',
+    );
+    await a.page.getByTestId('demo-advance-stage-btn').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-honesty-header"]')
+          ?.getAttribute('data-stage') === 'demo_2_interactive',
+    );
+    await a.page.getByTestId('demo-advance-stage-btn').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-honesty-header"]')
+          ?.getAttribute('data-stage') === 'demo_3_candidate',
+    );
+
+    // 2. 运行双轨阶段验收（机器轨通过 + 勾选全部 4 项业务体验确认）解锁发布
+    await a.page.getByTestId('demo-run-machine-acceptance').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-machine-status"]')
+          ?.getAttribute('data-status') === 'passed',
+      undefined,
+      { timeout: 30_000 },
+    );
+    for (const key of ['layoutResponsive', 'coreFlow', 'copyAndAssets', 'annotationsResolved']) {
+      const box = a.page.getByTestId(`demo-user-check-${key}`);
+      await a.page.waitForFunction(
+        (tid) => !(document.querySelector(`[data-testid="${tid}"]`) as HTMLInputElement | null)?.disabled,
+        `demo-user-check-${key}`,
+      );
+      await box.check();
+    }
+    await a.page.waitForFunction(
+      () => !(document.querySelector('[data-testid="demo-publish-btn"]') as HTMLButtonElement | null)?.disabled,
+    );
+
+    // 3. 点击「进入发布准备（N4）」直达受控发布工作台
+    await a.page.getByTestId('demo-publish-btn').click();
+    await a.page.getByTestId('novice-publish-page').waitFor();
+    await a.page.getByTestId('publish-gate-unlocked').waitFor();
+
+    // 4. 运行 Pre-flight 预检全绿，校验表单上线实测提醒、合规分流指引与四维回退渲染
+    await a.page.getByTestId('publish-run-preflight').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="publish-preflight-status"]')
+          ?.getAttribute('data-status') === 'ready',
+      undefined,
+      { timeout: 20_000 },
+    );
+    await a.page.getByTestId('publish-postlaunch-email-note').waitFor();
+    await a.page.getByTestId('publish-compliance-route-overseas_edge').waitFor();
+    await a.page.getByTestId('publish-compliance-route-mainland_china_hosting').waitFor();
+    for (const dim of ['code_tag', 'edge_deployment', 'data_backup', 'external_irreversible']) {
+      await a.page.getByTestId(`publish-revert-dim-${dim}`).waitFor();
+    }
+
+    // 5. 填写 Pages 项目名与自定义域名，保存并验证 CNAME 解析指引表且零虚假 <progress>
+    await a.page.getByTestId('publish-cf-project-input').fill('star-photo-site');
+    await a.page.getByTestId('publish-domain-input').fill('www.star-photo.example');
+    await a.page.getByTestId('publish-save-domain-btn').click();
+    await a.page.getByTestId('publish-dns-guide-table').waitFor();
+    expect(await a.page.getByTestId('publish-dns-guide-table').innerText()).toContain(
+      'star-photo-site.pages.dev',
+    );
+    expect(await a.page.locator('[data-testid="publish-dns-card"] progress').count()).toBe(0);
+
+    // 6. 桩接主进程 dialog.showSaveDialog 导出纯静态 ZIP 至项目外临时目录，验证磁盘 .zip 与 release-v1.0-1 Git Tag
+    await a.app.evaluate(({ dialog }, targetPath) => {
+      dialog.showSaveDialog = (async () => ({
+        canceled: false,
+        filePath: targetPath,
+      })) as unknown as typeof dialog.showSaveDialog;
+    }, zipTargetPath);
+
+    const releaseHeadSha = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
+    const indexAtRelease = fs.readFileSync(path.join(proj, 'index.html'), 'utf8');
+
+    await a.page.getByTestId('publish-export-zip-btn').click();
+    await a.page.getByTestId('publish-zip-result').waitFor({ timeout: 20_000 });
+    expect((await a.page.getByTestId('publish-zip-archive-name').innerText()).trim()).toBe(
+      'photo-studio-release-v1.0-1.zip',
+    );
+    expect((await a.page.getByTestId('publish-zip-release-tag').innerText()).trim()).toBe(
+      'release-v1.0-1',
+    );
+    // 严格核验零宿主绝对路径暴露在 ZIP 导出回执中
+    expect(await a.page.getByTestId('publish-zip-result').innerText()).not.toContain(zipOutDir);
+    // 核验真实磁盘 ZIP 产物存在且为合法 PKZIP
+    expect(fs.existsSync(zipTargetPath)).toBe(true);
+    const zipHeadBytes = fs.readFileSync(zipTargetPath).subarray(0, 2).toString('ascii');
+    expect(zipHeadBytes).toBe('PK');
+    // 核验项目仓库新增 release-v1.0-1 Git Tag 指向 releaseHeadSha
+    expect(git(proj, 'tag', '--list', 'release-v*').toString('utf8').trim()).toBe('release-v1.0-1');
+    expect(git(proj, 'rev-parse', 'release-v1.0-1^{commit}').toString('utf8').trim()).toBe(
+      releaseHeadSha,
+    );
+
+    // 7. 向项目仓库提交一处新改动，再经 code_tag 二次确认无损回退至 release-v1.0-1，验证恢复且发布门禁重锁
+    const editedIndex = indexAtRelease.replace('星辰纪实摄影馆', '星辰纪实摄影馆 · 临时改动版');
+    fs.writeFileSync(path.join(proj, 'index.html'), editedIndex, 'utf8');
+    git(proj, 'add', 'index.html');
+    git(proj, 'commit', '-m', 'post-release edit before rollback');
+    const headAfterEdit = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
+    expect(headAfterEdit).not.toBe(releaseHeadSha);
+
+    await a.page.getByTestId('publish-rollback-code-trigger-release-v1.0-1').click();
+    await a.page.getByTestId('publish-rollback-confirm-panel').waitFor();
+    expect(await a.page.getByTestId('publish-rollback-confirm-btn').isDisabled()).toBe(true);
+    await a.page.getByTestId('publish-rollback-confirm-checkbox').check();
+    await a.page.getByTestId('publish-rollback-confirm-btn').click();
+
+    await a.page.getByTestId('publish-rollback-result').waitFor({ timeout: 20_000 });
+    const headAfterRollback = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
+    expect(headAfterRollback).not.toBe(headAfterEdit);
+    expect((await a.page.getByTestId('publish-rollback-new-sha').innerText()).trim()).toBe(
+      headAfterRollback.slice(0, 7),
+    );
+    expect(fs.readFileSync(path.join(proj, 'index.html'), 'utf8')).toBe(indexAtRelease);
+    // 回退后机器验收自动重置，发布门禁重新锁定
+    await a.page.getByTestId('publish-gate-locked').waitFor();
+    expect(await a.page.getByTestId('publish-export-zip-btn').isDisabled()).toBe(true);
+  }, 150_000);
+});

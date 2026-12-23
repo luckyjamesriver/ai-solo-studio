@@ -1,10 +1,11 @@
 # AI Solo Studio — 当前工程基线 (CURRENT_BASELINE)
 
-**更新时间：** 2026-12-22
+**更新时间：** 2026-12-24
 **权威基线分支：** `rebuild` (`origin/rebuild`)
-**产品代码交付基线 (Product Code Merge SHA)：** `24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`，PR #12 Merged）
-**当前任务基线（Reference HEAD，本文件更新时点）：** `e49f7e57d8bd9e5c88aeeea9bc07ed40e1d74e2b`（PR #14 Merged，G3 Node 26 LTS 升级与治理终审收口；N0 架构裁决落盘与文档入干提交会再推进动态主干 HEAD，产品代码交付基线仍以 `24d67ec` 为准）
-**工程状态声明：** `AISS_GOV_G0_TO_G3_GOVERNANCE_COMPLETE` ｜ `N0_LOCKED_READY_FOR_N1`（`APPROVED_BY_OWNER_2026_12_22`）
+**底座治理代码基线 (Governance Product Baseline SHA)：** `24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`，PR #12 Merged）
+**当前新手建站模式主干合入基线 (Reference HEAD，N4A 已合入 / N4B 待审合入前)：** `f954b029542a62060439d60834daf6ada52c6d3a`（PR #23 Merged，N1A–N4A 全部核心与 N1B–N3B 界面已入干；本 PR 交付 N4B 受控发布界面并完成首期 N1–N4 展示型建站闭环）
+**工程状态声明：** `AISS_GOV_G0_TO_G3_GOVERNANCE_COMPLETE` ｜ `NOVICE_WEBSITE_MODE_N1_TO_N4_SLICE_DELIVERED`（待 PR 审阅合入 `rebuild`）
+**IPC 表面基线：** `window.studio` 精确收敛为 **98 键**（`preload` 97 项 invoke 方法 + `onSaveProgress`；`guarded` `projectId` 校验处理器 67 项，全部零路径/零 URL 参数）。
 **运行时与类型基线：** 开发与 CI 运行时锁定 **Node 26 LTS**（`.nvmrc` = `26`，`engines.node` = `">=26.0.0 <27"`）；`@types/node` 锁定 **`24.19.4`**（精确对齐 Electron `45.0.0` 内置 Node `v24.22.0`，防止编译期误用 Electron 运行时不具备的 Node 26 专属 API）。
 **基线解耦与治理原则：** 严格区分三类 SHA，禁止自引用循环（`AGENTS.md` §3）：
 1. **产品代码合入 SHA**：`24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（PR #12 合并提交，Tree SHA `c878d30b428d6a7f651fb52e76c4d535649a07e7`，静态唯一准绳）；
@@ -17,8 +18,8 @@
 
 | 层次划分 | 覆盖范围与分支路径 | 当前真实状态与事实边界 |
 |---|---|---|
-| **第一层：主线已合并 (Mainline Merged)** | 分支：`origin/rebuild`<br>产品代码基线: `24d67ec`（Tree `c878d30`）<br>(动态 HEAD 随文档与工程治理推进) | • **M0 / M1 / M2 / M3-BASE** 基础架构稳固。<br>• **PR #1–#6 (Merged)**：CI 最小恢复、ADR 0005 语义修复、P0-2 ChatGPT 安全伴侣视界（`9aecd45`）、7 字段交付标准、代码地图与 CRG 索引规范。<br>• **PR #7 / #8 / #9 (Merged)**：AISS-A1 可信证据链 R1–R4 与合入前门禁收尾（`1c65aed`）及 A1 基线文档闭环（`ce04628`、`9e460ae`）。<br>• **G0（唯一主仓收敛）**：收敛至单一独立本地 APFS 主仓 `/Volumes/AISS-Dev/ai-solo-studio`，升级 `AGENTS.md` 治理权威，旧目录归档至只读目录 `/Volumes/AISS-Dev/archive/`。<br>• **PR #10 (Merged，G1A)**：治理基线、Smoke 门禁与核心稳定性收口（MERGE_SHA `1a1fd35`）。<br>• **PR #11 (Merged，G1B)**：执行体物理路径守卫、ACP 生命周期与原子工作树写入硬化（MERGE_SHA `5144c66`）。<br>• **PR #12 (Merged，G2A)**：CI 硬化、双平台测试竞态清零、Seatbelt 永久红线与 G1 登记项闭环（MERGE_SHA `24d67ec`，Tree SHA `c878d30`）。此层代码为目前正式交付产品基线。<br>• **PR #13 (Merged，G2B)**：基线文档、代码地图与项目指令入口同步 + 本地 CRG 索引重建（MERGE_SHA `6f96677`，纯文档零源码改动）。<br>• **PR #14 (Merged，G3)**：宿主 Node `v26.15.1` 冷装与 6/6 本地门禁实测全过；`.nvmrc` / `package.json` / CI 升级至 Node 26 LTS，`@types/node` 锁定 `24.19.4` 对齐 Electron 45.0.0 内置 Node `v24.22.0`（MERGE_SHA `e49f7e5`）；工程治理阶段（G0–G3）全部闭环。<br>• **N0（Novice Website Mode 架构裁决锁定与文档入干）**：无损移植 6 份 v0.2 设计文档至 `rebuild`，写入 Owner 于 2026-12-22 正式批准的 5 项架构裁决（`APPROVED_BY_OWNER_2026_12_22`）与 N0 退出确认，状态迁至 `N0_LOCKED_READY_FOR_N1`（纯文档零源码改动）。 |
-| **第二层：独立 PR 待审 (Open PRs Pending Review)** | 当前无产品代码 OPEN PR | • PR #10 / #11 / #12 / #13 / #14 均已合入；Novice Website Mode 6 份 v0.2 设计文档与 5 项已批准架构裁决已移植并合入主干 `rebuild`（`origin/docs/novice-website-mode` 仅保留为历史设计提交只读参考分支）。 |
+| **第一层：主线已合并 (Mainline Merged)** | 分支：`origin/rebuild`<br>底座治理基线: `24d67ec`（Tree `c878d30`）<br>新手模式主干基线: `f954b02`（PR #23 Merged） | • **M0 / M1 / M2 / M3-BASE** 基础架构稳固。<br>• **PR #1–#6 (Merged)**：CI 最小恢复、ADR 0005 语义修复、P0-2 ChatGPT 安全伴侣视界（`9aecd45`）、7 字段交付标准、代码地图与 CRG 索引规范。<br>• **PR #7 / #8 / #9 (Merged)**：AISS-A1 可信证据链 R1–R4 与合入前门禁收尾（`1c65aed`）及 A1 基线文档闭环（`ce04628`、`9e460ae`）。<br>• **G0（唯一主仓收敛）**：收敛至单一独立本地 APFS 主仓 `/Volumes/AISS-Dev/ai-solo-studio`，升级 `AGENTS.md` 治理权威，旧目录归档至只读目录 `/Volumes/AISS-Dev/archive/`。<br>• **PR #10 (Merged，G1A)**：治理基线、Smoke 门禁与核心稳定性收口（MERGE_SHA `1a1fd35`）。<br>• **PR #11 (Merged，G1B)**：执行体物理路径守卫、ACP 生命周期与原子工作树写入硬化（MERGE_SHA `5144c66`）。<br>• **PR #12 (Merged，G2A)**：CI 硬化、双平台测试竞态清零、Seatbelt 永久红线与 G1 登记项闭环（MERGE_SHA `24d67ec`，Tree SHA `c878d30`）。<br>• **PR #13 (Merged，G2B)**：基线文档、代码地图与项目指令入口同步 + 本地 CRG 索引重建（MERGE_SHA `6f96677`，纯文档零源码改动）。<br>• **PR #14 (Merged，G3)**：宿主 Node `v26.15.1` 冷装与 6/6 本地门禁实测全过；`.nvmrc` / `package.json` / CI 升级至 Node 26 LTS，`@types/node` 锁定 `24.19.4` 对齐 Electron 45.0.0 内置 Node `v24.22.0`（MERGE_SHA `e49f7e5`）；工程治理阶段（G0–G3）全部闭环。<br>• **N0（Novice Website Mode 架构裁决锁定与文档入干）**：无损移植 6 份 v0.2 设计文档至 `rebuild`，写入 Owner 于 2026-12-22 正式批准的 5 项架构裁决（`APPROVED_BY_OWNER_2026_12_22`）与 N0 退出确认。<br>• **PR #15–#23 (Merged，N1A–N4A)**：交付极简接入与本地预算保护（N1A/N1B）、六步需求向导与开源模板画廊（N2A/N2B）、三级 Demo 与双轨验收（N3A/N3B）、受控发布核心流水线（N4A，MERGE_SHA `f954b02`，`window.studio` 精确 98 键）。 |
+| **第二层：独立 PR 待审 (Open PRs Pending Review)** | 分支：`feat/aiss-n4b-publish-studio-ui`（指向 `rebuild`） | • **AISS-N4B（受控发布工作台界面）**：交付 `NovicePublishPage` 与三张子卡片、主壳与 N3B 解锁直达路由、渲染与 E2E 全链路测试，零新增 IPC（维持 98 键），完成后收官首期 N1–N4 展示站闭环。 |
 | **第三层：本地工作区状态 (Local Workspace)** | 唯一合法主仓：`/Volumes/AISS-Dev/ai-solo-studio`<br>隔离任务工作树：`.worktrees/<TASK_ID>`（结单即删） | • 主仓干净跟踪 `origin/rebuild`，不再存在已在 G0 归档删除的旧工作区目录。<br>• 历史一次性归档包仅存于 `/Volumes/AISS-Dev/archive/`（只读留底，严禁引用为主线源码）。<br>• 严禁在主仓外新建兄弟目录或副本；执行过程报告落盘至 `.review/<TASK_ID>/`（被 `.gitignore` 忽略）。 |
 
 ---
@@ -64,6 +65,15 @@
 - **阶段跃迁**：N0 正式闭环，下一阶段正式进入 **N1（极简接入与自包含环境）**。
 - **规范文档**：`docs/requirements/DECISIONS_FOR_OWNER_REVIEW_v0.2.md`、`docs/requirements/PRD_NOVICE_WEBSITE_MODE_v0.2.md`、`docs/plans/2026-11-23-novice-website-mode-n0-n7.md`、`docs/requirements/MATRIX_REQUIREMENTS_TO_FEATURES_v0.2.md`、`docs/requirements/TECHNICAL_CHALLENGES_AND_SOLUTIONS_v0.2.md`、`docs/requirements/REVISION_CHANGELOG_R1_v0.2.md`。
 
+### 2.5 新手建站模式首期垂直切片交付台账（N1–N4 展示型站点闭环）
+
+| 阶段 | 核心能力与真实交付范围 | 架构与安全基线 |
+| :-- | :-- | :-- |
+| **N1A / N1B（极简接入与本地预算保护）** | 三类运行环境体检（便携运行时 / 受控 CLI / DeepSeek 主选云端 API）、本地防穿透月度预算拦截与诚实账单边界声明、统一 AI 通道池接入与新手引导页（`NoviceSetupPage`）。 | 凭证仅存系统 `safeStorage` 钥匙串；本地预算如实声明仅做客户端拦截，不代表第三方账单。 |
+| **N2A / N2B（六步需求向导与开源模板画廊）** | 6 步互动式需求向导（`.studio/records/requirements/` CAS 持久化）、MIT/Apache-2.0 预审模板画廊（`TemplateGallery`）、业务方案卡阻断项清零与版本冻结导出 `docs/requirements/spec.v1.0.{json,md}`、右上角 `novice` / `pro` 入口模式持久化切换。 | 零平行状态机；模板严格限定 MIT/Apache-2.0 并保留原作者版权署名。 |
+| **N3A / N3B（三级 Demo、点选批注与双轨验收）** | 受控站点脚手架与三级诚实标签（Demo 1 视觉稿 / Demo 2 交互稿 / Demo 3 发布候选稿）、`127.0.0.1:0` 零逃逸预览服务与受限 `iframe` 沙箱、透明覆盖层点选批注（100% 复用 `TaskController.createTask`）、绑定真实 Git SHA 的前后对比无损回滚与双轨阶段验收（`DualTrackAcceptanceCard`）。 | `index.html` CSP 仅放行 `frame-src http://127.0.0.1:*`；硬编码密钥扫描与白话诊断零堆栈/零路径泄露。 |
+| **N4A / N4B（受控发布、真实 DNS 探测与多维回退）** | **N4A（PR #23 Merged，SHA `f954b02`）**：离线 Pre-flight 8 项核验、深度冻结合规分流指引与四维回退模型、纯 Node 确定性 PKZIP 导出与 `writeWorktreeBinaryFile`、连接级 IP 钉死防 SSRF 的真实三态 DNS/HTTPS 探测、Cloudflare Pages 加密凭证与官方 5 步 Direct Upload/回滚、`release-v*` Git Tag 与同锁 `PublishStore`（`window.studio` 精确 **98 键**）。<br>**N4B（本阶段交付）**：`NovicePublishPage`、`PublishPreflightCard`、`DnsProbeCard`、`RevertTaxonomyCard`、主壳与 N3B 解锁直达路由（零新增 IPC、零协议字面量、零硬编码色值、零虚假百分比进度条）。 | 生产发布与本地保存严格正交；外网部署/探测/回滚统一强制过 `DisclosureStore.requireAccepted()` 与显式二次确认；ZIP 导出仅由主进程 `dialog.showSaveDialog` 选路且物理阻断 `.studio/`/`.git/`/项目工作区。 |
+
 **已接受风险（沿用既有登记 + G2A 豁免项）**
 
 1. 检查报告目录为保守保留：同一任务副本内按检查次数增长、不设上限（随副本回收）。
@@ -78,7 +88,8 @@
 - Windows 未验证（门禁为 macOS 本地 + Ubuntu/macOS CI）。
 - Graphify 语义索引：`NOT_VERIFIED`（仅 AST 抽取，0 条语义边；未配置 LLM）。
 - ChatGPT 伴侣视界真实登录态：`LIVE_LOGIN_NOT_VERIFIED`（P0-2 既有）。
-- **A2–A6 能力均未实现**：本文件不预注册、不承诺、不描述其存在；任何后续能力须在其实现并有真实源码/测试证据后另行登记。
+- **未验证外部真网能力（N4）**：Cloudflare Pages 真实账号公网部署与真实域名外网表单收信为 `NOT_VERIFIED`（核心与 UI 均使用离线官方协议 mock 与本地临时目录实测，未接触真实账号凭证或消耗外部付费额度）。
+- **A2–A6 与 N5–N7 能力均未实现**：本文件不预注册、不承诺、不描述其存在；任何后续能力须在其实现并有真实源码/测试证据后另行登记。
 
 ---
 
@@ -100,9 +111,9 @@
 
 - **`build_sha`**：`24d67ec28db20464fa5318c5e0aab1f3ee8d7f51`（= G2A 产品合入 SHA；本机 `code-review-graph 2.4.0` 在唯一主仓 `/Volumes/AISS-Dev/ai-solo-studio` `rebuild` 分支干净检出上重建，`status` 自报 `Built at commit: 24d67ec28db2`）。
 - **索引规模**：**3915 节点 / 61826 边 / 280 文件**（`2026-12-22T11:14:41` 更新）。
-- **`source_equivalence`**：`true`（构建后至本文件所在 HEAD 的改动仅涉及文档与 G3 运行时/CI/类型定义版本配置；`git diff --name-only 24d67ec..<本文件 HEAD> -- src tests e2e scripts vitest*.ts` 为空）。
-- **`exact_head_match`**：`false`（G2B 文档同步提交会推进动态 HEAD）——构建时点匹配，登记时点不再 exact。
-- **索引注册状态**：`SOURCE_EQUIVALENT`（仅可用于源码等价前提下的符号/引用检索辅助；**不得**作为 exact-HEAD 的 PR 审查、验收或发布证据）。按 `docs/engineering/INDEX_PILOT_EVALUATION.md` 原则 1，涉及精确 HEAD 的结论一律降级为 Git / Ripgrep 原生检索。
+- **`source_equivalence`**：`false`（N1A–N4B 已在 `24d67ec` 之后新增并修改了 `src/`、`tests/` 与 `e2e/` 源码，本地 CRG 索引已落后于当前主干）。
+- **`exact_head_match`**：`false`（动态主干已推进至 `f954b02` / N4B 分支）。
+- **索引注册状态**：`STALE_NEEDS_REBUILD`（在重建索引前，所有 N1–N4 审查、验收与源码检索一律按 `docs/engineering/INDEX_PILOT_EVALUATION.md` 原则 1 降级为 Git / Ripgrep 原生检索，不得采信过期图谱）。
 - **实际可用性核验（本次真实执行）**：`code-review-graph search "withTaskOp"` → 命中 1 个节点：`src/core/app/task-controller.ts:297-311`（`TaskController.withTaskOp`，Function）。
 - **索引位置**：主仓内 `.code-review-graph/`（被 `.gitignore` 排除，严禁入库）。
 - **失效降级策略**：`exact_head_match: false` 时开发代理立即降级为 Git / Ripgrep 原生源码检索，严禁阻塞开发。
@@ -124,5 +135,6 @@
 | `AISS-GOV-G2B` | `COMPLETE`（PR #13 Merged，SHA `6f96677`） | 基线文档、代码地图与项目指令入口同步 + 本地 CRG 索引重建（纯文档，零源码改动）。 |
 | `AISS-GOV-G3` | `COMPLETE`（PR #14 Merged，SHA `e49f7e5`） | Node 22 EOL 迁移升级至 **Node 26 LTS**（`@types/node` 锁定 `24.19.4` 对齐 Electron 45.0.0 内置 Node `v24.22.0`），全量本地门禁与双平台 CI 核验；`G0 → G1A → G1B → G2A → G2B → G3` 工程治理全部收口。 |
 | `AISS-N0-CLOSEOUT`（新手建站模式 N0） | `COMPLETE`（`N0_LOCKED_READY_FOR_N1`） | 6 份 v0.2 设计文档无损入干 `rebuild`，Owner 2026-12-22 批准锁定全部 5 项架构裁决（`APPROVED_BY_OWNER_2026_12_22`），登记 N0 退出确认，正式进入 N1。 |
-| Novice Website Mode N1–N4 | 下一阶段正式启动（**N1 极简接入与自包含环境**） | 按已锁定的 5 项架构裁决推进首期展示型建站业务闭环（N1–N4）；N5–N7 保留为后续阶段。 |
-| A2–A6 | **未实现 / 未登记** | 不预注册、不承诺；不得在文档或界面中描述为已存在能力。 |
+| `AISS-N1A` – `AISS-N4A`（新手建站首期核心与 N1B–N3B 界面） | `COMPLETE`（合入 `origin/rebuild` 至 `f954b02`，PR #23 Merged） | 已交付极简接入、六步需求向导、三级 Demo 与双轨验收、受控发布核心流水线（`window.studio` 精确 98 键）。 |
+| `AISS-N4B-PUBLISH-STUDIO-UI`（受控发布工作台界面） | `READY_FOR_REVIEW`（首期 N1–N4 垂直闭环收官） | 零新增 IPC 交付 `NovicePublishPage` 与三张子卡片、N3B 解锁直达路由、渲染单测与 E2E 全链路闭环；N5–N7 保留为后续阶段。 |
+| A2–A6 / N5–N7 | **未实现 / 未登记** | 不预注册、不承诺；不得在文档或界面中描述为已存在能力。 |

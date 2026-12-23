@@ -6,6 +6,7 @@ export type SidebarActive =
   | { kind: 'novice_setup' }
   | { kind: 'novice_wizard' }
   | { kind: 'novice_demo' }
+  | { kind: 'novice_publish' }
   | { kind: 'project'; projectId: string }
   | { kind: 'settings' }
   | { kind: 'onboarding' };
@@ -21,6 +22,7 @@ interface SidebarProps {
   onSelectNoviceSetup?: () => void;
   onSelectNoviceWizard?: () => void;
   onSelectNoviceDemo?: () => void;
+  onSelectNovicePublish?: () => void;
   onSelectProject: (projectId: string) => void;
   onOpenProject: () => void;
   onSelectSettings: () => void;
@@ -43,6 +45,7 @@ export function Sidebar({
   onSelectNoviceSetup,
   onSelectNoviceWizard,
   onSelectNoviceDemo,
+  onSelectNovicePublish,
   onSelectProject,
   onOpenProject,
   onSelectSettings,
@@ -110,6 +113,19 @@ export function Sidebar({
           onClick={onSelectNoviceDemo}
         >
           <span className="nav-label">{collapsed ? '演' : '站点 Demo 预览'}</span>
+        </button>
+      )}
+
+      {onSelectNovicePublish && (
+        <button
+          type="button"
+          className={`nav${active.kind === 'novice_publish' ? ' on' : ''}`}
+          data-testid="nav-novice-publish"
+          aria-label="受控发布上线"
+          title="受控发布上线"
+          onClick={onSelectNovicePublish}
+        >
+          <span className="nav-label">{collapsed ? '发' : '受控发布上线'}</span>
         </button>
       )}
 

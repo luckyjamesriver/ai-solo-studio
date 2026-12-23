@@ -156,6 +156,7 @@ export interface NoviceDemoPageProps {
   onJumpToWizardStep6: (projectId: string) => void;
   onOpenTask: (projectId: string, taskId: string) => void;
   onOpenProjectBoard?: (projectId: string) => void;
+  onOpenPublishStudio?: (projectId: string) => void;
   onTasksChanged?: (projectId: string) => void;
 }
 
@@ -173,6 +174,7 @@ export function NoviceDemoPage({
   onJumpToWizardStep6,
   onOpenTask,
   onOpenProjectBoard,
+  onOpenPublishStudio,
   onTasksChanged,
 }: NoviceDemoPageProps) {
   const effectiveProjectId = projectId ?? projects[0]?.id ?? null;
@@ -1031,9 +1033,13 @@ export function NoviceDemoPage({
               publishNotice={publishNotice}
               onRunMachineAcceptance={handleRunMachineAcceptance}
               onUpdateUserConfirmations={handleUpdateUserConfirmations}
-              onProceedToPublish={() =>
-                setPublishNotice('双轨验收已通过并解锁！受控边缘发布与域名探测向导将在下一阶段（N4）接入。')
-              }
+              onProceedToPublish={() => {
+                if (onOpenPublishStudio) {
+                  onOpenPublishStudio(effectiveProjectId);
+                } else {
+                  setPublishNotice('双轨验收已通过并解锁！请前往「受控发布上线」页面完成上线准备。');
+                }
+              }}
             />
           )}
         </div>
