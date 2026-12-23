@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EnvOnboarding } from './EnvOnboarding.js';
 import { NoviceSetupPage } from './NoviceSetupPage.js';
+import { NoviceWizardPage } from './NoviceWizardPage.js';
 import { ProjectBoard, type ProjectBoardTab } from './ProjectBoard.js';
 import { Disclosure, SettingsPage, type SettingsTab } from './SettingsPage.js';
 import { Sidebar, type SidebarActive } from './Sidebar.js';
@@ -11,6 +12,7 @@ import {
   type BudgetGuardPatch,
   type BudgetGuardStatus,
   type DisclosureState,
+  type EntryMode,
   type GlobalAiSettingsView,
   type HealthReport,
   type NoviceEnvSummary,
@@ -35,6 +37,7 @@ const EMPTY_WORKBENCH: WorkbenchView = {
 export type AppScreen =
   | { kind: 'onboarding' }
   | { kind: 'novice_setup' }
+  | { kind: 'novice_wizard'; projectId: string | null }
   | { kind: 'workbench' }
   | { kind: 'project'; projectId: string; tab: ProjectBoardTab }
   | { kind: 'task'; projectId: string; taskId: string }
@@ -58,12 +61,16 @@ export function App() {
   const [noviceEnv, setNoviceEnv] = useState<NoviceEnvSummary | null>(null);
   const [noviceRefreshing, setNoviceRefreshing] = useState(false);
   const [budgetGuard, setBudgetGuard] = useState<BudgetGuardStatus | null>(null);
+  const [entryMode, setEntryMode] = useState<EntryMode>('novice');
+  const [entryModeBusy, setEntryModeBusy] = useState(false);
 
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef<Record<string, number>>({});
   const aiSettingsSeqRef = useRef(0);
   const noviceEnvSeqRef = useRef(0);
   const budgetSeqRef = useRef(0);
+  const entryModeSeqRef = useRef(0);
+  const entryModeBusyRef = useRef(false);
   const userNavigatedRef = useRef(false);
 
   const navigate = useCallback((next: AppScreen) => {
@@ -213,6 +220,17 @@ export function App() {
     refreshRecent();
     refreshWorkbench();
     refreshAiSettings();
+    if (typeof studio().getEntryMode === 'function') {
+      const modeSeq = ++entryModeSeqRef.current;
+      studio()
+        .getEntryMode()
+        .then((m) => {
+          if (mountedRef.current && entryModeSeqRef.current === modeSeq) {
+            setEntryMode(m);
+          }
+        })
+        .catch(() => undefined);
+    }
     studio()
       .getDisclosure()
       .then((d) => {
@@ -228,7 +246,12 @@ export function App() {
     };
   }, [refreshEnv, refreshRecent, refreshWorkbench, refreshAiSettings]);
 
-  const activeProjectId = screen.kind === 'project' || screen.kind === 'task' ? screen.projectId : null;
+  const activeProjectId =
+    screen.kind === 'project' || screen.kind === 'task'
+      ? screen.projectId
+      : screen.kind === 'novice_wizard'
+        ? screen.projectId
+        : null;
   const activeTaskList = activeProjectId ? tasksByProject[activeProjectId]?.tasks ?? [] : [];
   const activeTask = screen.kind === 'task' ? activeTaskList.find((t) => t.id === screen.taskId) ?? null : null;
 
@@ -262,7 +285,7 @@ export function App() {
     return () => clearInterval(timer);
   }, [shouldPoll, activeProjectId, refreshProjectTasks, refreshWorkbench]);
 
-  const handleOpenResult = (p: Promise<OpenResult>) =>
+  const handleOpenResult = (p: Promise<OpenResult>, opts?: { openInWizard?: boolean }) =>
     p.then((r) => {
       setError(null);
       setNotice(null);
@@ -270,7 +293,11 @@ export function App() {
         userNavigatedRef.current = true;
         setPendingInit(null);
         setProjectsById((prev) => ({ ...prev, [r.status.id]: r.status }));
-        setScreen({ kind: 'project', projectId: r.status.id, tab: 'tasks' });
+        if (opts?.openInWizard) {
+          setScreen({ kind: 'novice_wizard', projectId: r.status.id });
+        } else {
+          setScreen({ kind: 'project', projectId: r.status.id, tab: 'tasks' });
+        }
         refreshProjectTasks(r.status.id);
         refreshRecent();
         refreshEnv();
@@ -370,6 +397,48 @@ export function App() {
     savedId?: string;
   }) => studio().fetchProviderModels(input);
 
+  const openNoviceWizard = useCallback(
+    (preferredProjectId?: string | null) => {
+      const targetId = preferredProjectId ?? activeProjectId ?? workbench.projects[0]?.id ?? null;
+      navigate({ kind: 'novice_wizard', projectId: targetId });
+    },
+    [activeProjectId, workbench.projects, navigate],
+  );
+
+  const handleSwitchEntryMode = useCallback(
+    async (nextMode: EntryMode) => {
+      if (entryModeBusyRef.current) return;
+      entryModeBusyRef.current = true;
+      const seq = ++entryModeSeqRef.current;
+      setEntryModeBusy(true);
+      setError(null);
+      try {
+        const persisted =
+          typeof studio().setEntryMode === 'function'
+            ? await studio().setEntryMode(nextMode)
+            : nextMode;
+        if (!mountedRef.current || entryModeSeqRef.current !== seq) return;
+        setEntryMode(persisted);
+        if (persisted === 'novice') {
+          openNoviceWizard();
+        } else {
+          navigate({ kind: 'workbench' });
+          refreshWorkbench();
+        }
+      } catch (e) {
+        if (mountedRef.current && entryModeSeqRef.current === seq) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        entryModeBusyRef.current = false;
+        if (mountedRef.current && entryModeSeqRef.current === seq) {
+          setEntryModeBusy(false);
+        }
+      }
+    },
+    [navigate, openNoviceWizard, refreshWorkbench],
+  );
+
   const acceptDisclosure = () =>
     studio()
       .acceptDisclosure()
@@ -466,7 +535,9 @@ export function App() {
           ? { kind: 'onboarding' }
           : screen.kind === 'novice_setup'
             ? { kind: 'novice_setup' }
-            : { kind: 'workbench' };
+            : screen.kind === 'novice_wizard'
+              ? { kind: 'novice_wizard' }
+              : { kind: 'workbench' };
 
   const currentProjectStatus =
     activeProjectId
@@ -493,6 +564,7 @@ export function App() {
         onSelectNoviceSetup={() => {
           navigate({ kind: 'novice_setup' });
         }}
+        onSelectNoviceWizard={() => openNoviceWizard()}
         onSelectProject={(id) => selectProject(id, 'tasks')}
         onOpenProject={() => handleOpenResult(studio().chooseProject())}
         onSelectSettings={() => {
@@ -503,6 +575,42 @@ export function App() {
       />
 
       <div className="main-scroll">
+        <header className="app-topbar" data-testid="app-topbar" aria-label="界面模式切换">
+          <div className="app-topbar-inner">
+            <span className="muted">
+              当前模式：<strong>{entryMode === 'novice' ? '新手建站模式' : '专业工作台'}</strong>
+            </span>
+            <div
+              className="mode-switcher"
+              role="group"
+              aria-label="切换新手模式或专业工作台"
+              data-testid="entry-mode-switcher"
+              data-mode={entryMode}
+            >
+              <button
+                type="button"
+                className={`mode-switch-btn${entryMode === 'novice' ? ' on' : ' secondary'}`}
+                data-testid="entry-mode-novice"
+                aria-pressed={entryMode === 'novice'}
+                disabled={entryModeBusy}
+                onClick={() => void handleSwitchEntryMode('novice')}
+              >
+                新手模式
+              </button>
+              <button
+                type="button"
+                className={`mode-switch-btn${entryMode === 'pro' ? ' on' : ' secondary'}`}
+                data-testid="entry-mode-pro"
+                aria-pressed={entryMode === 'pro'}
+                disabled={entryModeBusy}
+                onClick={() => void handleSwitchEntryMode('pro')}
+              >
+                专业工作台
+              </button>
+            </div>
+          </div>
+        </header>
+
         {screen.kind === 'onboarding' && (
           <EnvOnboarding
             env={env}
@@ -523,9 +631,9 @@ export function App() {
             error={error}
             notice={notice}
             onRefresh={refreshNoviceAll}
+            onStartWizard={() => openNoviceWizard()}
             onSwitchToPro={() => {
-              navigate({ kind: 'workbench' });
-              refreshWorkbench();
+              void handleSwitchEntryMode('pro');
             }}
             onOpenAdvancedSettings={() => {
               navigate({ kind: 'settings', tab: 'ai' });
@@ -538,11 +646,23 @@ export function App() {
           />
         )}
 
+        {screen.kind === 'novice_wizard' && (
+          <NoviceWizardPage
+            projectId={screen.projectId}
+            projects={workbench.projects}
+            onSelectProject={(pid) => navigate({ kind: 'novice_wizard', projectId: pid })}
+            onChooseProject={() => handleOpenResult(studio().chooseProject(), { openInWizard: true })}
+            onOpenProjectBoard={(pid) => selectProject(pid, 'tasks')}
+            onBackToSetup={() => navigate({ kind: 'novice_setup' })}
+          />
+        )}
+
         {screen.kind === 'workbench' && (
           <Workbench
             workbench={workbench}
             recent={recent}
             filterProjectId={filterProjectId}
+            entryMode={entryMode}
             notice={notice}
             error={error}
             pendingInit={pendingInit}
@@ -553,6 +673,7 @@ export function App() {
             onNewTask={(pid) => selectProject(pid, 'tasks')}
             onInitConsent={(consent) => handleOpenResult(studio().initProject(consent))}
             onEnterNoviceMode={() => navigate({ kind: 'novice_setup' })}
+            onOpenWizard={() => openNoviceWizard()}
           />
         )}
 
@@ -576,6 +697,7 @@ export function App() {
               loadProjectData(screen.projectId);
               refreshWorkbench();
             }}
+            onOpenWizard={() => openNoviceWizard(screen.projectId)}
             onRevealProject={() => studio().revealProject().catch((e: Error) => setError(e.message))}
             onCloseProject={() => closeProject(screen.projectId)}
             onOpenDisclosure={() => setShowDisc(true)}

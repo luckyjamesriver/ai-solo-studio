@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { _electron as electron, type ElectronApplication, type Page } from 'playwright-core';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
+import nodeCrypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -3897,5 +3898,167 @@ describe('阶段 N1B：新手模式接入向导、DeepSeek 三步连通与本地
     await a.page.getByTestId('novice-setup-page').waitFor();
     await a.page.getByTestId('novice-switch-pro').click();
     await a.page.getByTestId('workbench').waitFor();
+  });
+});
+
+describe('阶段 N2B：6 步建站需求向导、开源模板画廊与默认入口切换（E2E）', () => {
+  it('右上角 novice / pro 入口模式双向切换并在重启应用后持久化生效', async () => {
+    const data = mk('n2b-entry-mode-e2e');
+
+    // 1. 首次启动默认模式为 novice，切换至 pro 并持久化
+    const a = await launch(data);
+    await a.page.getByRole('button', { name: '暂不同意，先看看' }).click();
+    await a.page.getByTestId('env-onboarding').waitFor();
+    await a.page.getByTestId('onboarding-continue').click();
+    await a.page.getByTestId('workbench').waitFor();
+
+    expect(await a.page.getByTestId('entry-mode-switcher').getAttribute('data-mode')).toBe('novice');
+    expect(await a.page.getByTestId('workbench-novice-entry').isVisible()).toBe(true);
+
+    await a.page.getByTestId('entry-mode-pro').click();
+    await a.page.waitForFunction(
+      () => document.querySelector('[data-testid="entry-mode-switcher"]')?.getAttribute('data-mode') === 'pro',
+    );
+    expect(await a.page.getByTestId('workbench-novice-entry').count()).toBe(0);
+    await a.app.close();
+
+    // 2. 重启后保持 pro，再切回 novice 进入需求向导并验证再次重启保持 novice
+    const b = await launch(data);
+    await b.page.getByRole('button', { name: '暂不同意，先看看' }).click();
+    await b.page.getByTestId('workbench').waitFor();
+    await b.page.waitForFunction(
+      () => document.querySelector('[data-testid="entry-mode-switcher"]')?.getAttribute('data-mode') === 'pro',
+    );
+
+    await b.page.getByTestId('entry-mode-novice').click();
+    await b.page.getByTestId('novice-wizard-page').waitFor();
+    expect(await b.page.getByTestId('entry-mode-switcher').getAttribute('data-mode')).toBe('novice');
+    await b.app.close();
+
+    const c = await launch(data);
+    await c.page.getByRole('button', { name: '暂不同意，先看看' }).click();
+    await c.page.getByTestId('workbench').waitFor();
+    await c.page.waitForFunction(
+      () => document.querySelector('[data-testid="entry-mode-switcher"]')?.getAttribute('data-mode') === 'novice',
+    );
+    expect(await c.page.getByTestId('workbench-novice-entry').isVisible()).toBe(true);
+  });
+
+  it('6 步需求向导全流程：选项目 → 填 Step 1–5 + 模板画廊双端预览选 MIT 模板 → Step 6 清零阻断并冻结落盘 spec.v1.0.{json,md}', async () => {
+    const data = mk('n2b-wizard-e2e');
+    const proj = gitProject('n2b-photo-studio', { 'README.md': '# Photo Studio\n' });
+
+    const a = await launch(data);
+    await a.page.getByRole('button', { name: '暂不同意，先看看' }).click();
+    await a.page.getByTestId('env-onboarding').waitFor();
+    await a.page.getByTestId('onboarding-continue').click();
+    await a.page.getByTestId('workbench').waitFor();
+
+    // 通过侧栏进入需求向导，无项目时展示友好引导（无手填路径框），通过系统对话框选项目
+    await a.page.getByTestId('nav-novice-wizard').click();
+    await a.page.getByTestId('wizard-no-project').waitFor();
+    await stubDialog(a.app, proj);
+    await a.page.getByTestId('wizard-choose-project').click();
+    await a.page.getByTestId('wizard-panel-1').waitFor();
+
+    // Step 1：初衷与定位
+    await a.page.getByTestId('step1-site-name').fill('光影瞬间摄影馆');
+    await a.page.getByTestId('step1-site-type').selectOption('portfolio');
+    await a.page.getByTestId('step1-positioning').fill('面向城市独立人像客户的极简摄影作品集与预约咨询官网');
+    await a.page.getByTestId('step1-core-goals').fill('展示精选摄影作品\n收集潜在客户拍摄咨询');
+    await a.page.getByTestId('step1-target-visitors').fill('有个人写真与商业人像需求的客户');
+    await a.page.getByTestId('wizard-next').click();
+    await a.page.getByTestId('wizard-panel-2').waitFor();
+
+    // Step 2：角色与流程
+    await a.page.getByTestId('step2-visitor-roles').fill('潜在拍摄客户\n品牌合作方');
+    await a.page.getByTestId('step2-core-journey').fill('首页浏览精选画廊 → 查看价格与简介 → 进入联系页提交预约咨询');
+    await a.page.getByTestId('step2-contact-enabled').check();
+    await a.page.getByTestId('step2-contact-delivery').fill('通过 Formspree 表单网关转发至摄影师邮箱');
+    await a.page.getByTestId('step2-transactions-admin').check();
+    await a.page.getByTestId('step2-scope-reminder').waitFor();
+    await a.page.getByTestId('wizard-next').click();
+    await a.page.getByTestId('wizard-panel-3').waitFor();
+
+    // Step 3：页面与功能边界
+    await a.page.getByTestId('step3-pages').fill('首页画廊\n作品详情\n关于摄影师\n预约与联系');
+    await a.page.getByTestId('step3-must-have').fill('自适应大图作品画廊\n拍摄套餐价格说明\n留言咨询表单');
+    await a.page.getByTestId('step3-out-of-scope').fill('在线支付与购物车\n会员登录后台');
+    await a.page.getByTestId('wizard-next').click();
+    await a.page.getByTestId('wizard-panel-4').waitFor();
+
+    // Step 4：视觉风格 + 合规开源模板画廊（筛选 + 桌面/手机预览切换 + 选用 MIT 模板）
+    await a.page.getByTestId('step4-visual-style').fill('暗黑极简杂志画廊风格');
+    await a.page.getByTestId('step4-color-tone').selectOption('dark');
+    await a.page.getByTestId('template-gallery').waitFor();
+    await a.page.getByTestId('template-filter-portfolio').click();
+    await a.page.getByTestId('template-card-astro-portfolio-minimal').waitFor();
+    expect(await a.page.getByTestId('template-license-astro-portfolio-minimal').innerText()).toBe('MIT');
+
+    await a.page.getByTestId('preview-mode-mobile').click();
+    expect(await a.page.getByTestId('template-preview-frame').getAttribute('data-viewport')).toBe('mobile');
+    await a.page.getByTestId('preview-nav-mobile').waitFor();
+
+    await a.page.getByTestId('preview-mode-desktop').click();
+    expect(await a.page.getByTestId('template-preview-frame').getAttribute('data-viewport')).toBe('desktop');
+    await a.page.getByTestId('preview-nav-desktop').waitFor();
+
+    await a.page.getByTestId('template-select-astro-portfolio-minimal').click();
+    await a.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="template-card-astro-portfolio-minimal"]')
+          ?.getAttribute('data-selected') === 'true',
+    );
+    await a.page.getByTestId('wizard-next').click();
+    await a.page.getByTestId('wizard-panel-5').waitFor();
+
+    // Step 5：上线偏好
+    await a.page.getByTestId('step5-mainland-concern').check();
+    await a.page.getByTestId('wizard-next').click();
+    await a.page.getByTestId('wizard-panel-6').waitFor();
+
+    // Step 6：业务方案卡 — 未确认假设时冻结按钮禁用，确认全部假设后解锁并成功冻结落盘
+    await a.page.getByTestId('business-plan-card').waitFor();
+    await a.page.getByTestId('plan-blocking-issues').waitFor();
+    expect(await a.page.getByTestId('freeze-spec-button').isDisabled()).toBe(true);
+    const risksText = await a.page.getByTestId('plan-risks-boundaries').innerText();
+    expect(risksText).toContain('N1–N4');
+    expect(risksText).toContain('Formspree');
+    expect(risksText).toContain('ICP 备案');
+
+    await a.page.getByTestId('assumption-check-A1').check();
+    await a.page.waitForFunction(
+      () => !(document.querySelector('[data-testid="assumption-check-A2"]') as HTMLInputElement | null)?.disabled,
+    );
+    await a.page.getByTestId('assumption-check-A2').check();
+    await a.page.waitForFunction(
+      () => !(document.querySelector('[data-testid="freeze-spec-button"]') as HTMLButtonElement | null)?.disabled,
+    );
+
+    await a.page.getByTestId('freeze-spec-button').click();
+    await a.page.getByTestId('plan-frozen-summary').waitFor();
+    expect(await a.page.getByTestId('frozen-version').innerText()).toBe('v1.0');
+    expect(await a.page.getByTestId('frozen-json-rel').innerText()).toBe('docs/requirements/spec.v1.0.json');
+    expect(await a.page.getByTestId('frozen-md-rel').innerText()).toBe('docs/requirements/spec.v1.0.md');
+
+    const uiJsonSha = (await a.page.getByTestId('frozen-json-sha').innerText()).trim();
+    const uiMdSha = (await a.page.getByTestId('frozen-md-sha').innerText()).trim();
+    const diskJsonPath = path.join(proj, 'docs', 'requirements', 'spec.v1.0.json');
+    const diskMdPath = path.join(proj, 'docs', 'requirements', 'spec.v1.0.md');
+    expect(fs.existsSync(diskJsonPath)).toBe(true);
+    expect(fs.existsSync(diskMdPath)).toBe(true);
+
+    const diskJsonSha = nodeCrypto.createHash('sha256').update(fs.readFileSync(diskJsonPath)).digest('hex');
+    const diskMdSha = nodeCrypto.createHash('sha256').update(fs.readFileSync(diskMdPath)).digest('hex');
+    expect(diskJsonSha).toBe(uiJsonSha);
+    expect(diskMdSha).toBe(uiMdSha);
+    expect(fs.readFileSync(diskMdPath, 'utf8')).toContain('光影瞬间摄影馆');
+    expect(fs.readFileSync(diskMdPath, 'utf8')).toContain('The Astro Contributors');
+
+    // 验证「开启修订模式」解锁回草稿且不破坏已冻结的 v1.0 文件
+    await a.page.getByTestId('reopen-revision-button').click();
+    await a.page.getByTestId('freeze-spec-button').waitFor();
+    expect(nodeCrypto.createHash('sha256').update(fs.readFileSync(diskJsonPath)).digest('hex')).toBe(diskJsonSha);
   });
 });

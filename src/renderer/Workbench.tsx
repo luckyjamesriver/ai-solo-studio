@@ -1,10 +1,11 @@
-import type { RecentProject, WorkbenchEntry, WorkbenchView } from './api.js';
+import type { EntryMode, RecentProject, WorkbenchEntry, WorkbenchView } from './api.js';
 import { COPY } from './copy.js';
 
 interface WorkbenchProps {
   workbench: WorkbenchView;
   recent: RecentProject[];
   filterProjectId: string;
+  entryMode?: EntryMode;
   notice: string | null;
   error: string | null;
   pendingInit: { name: string; path: string } | null;
@@ -15,6 +16,7 @@ interface WorkbenchProps {
   onNewTask: (projectId: string) => void;
   onInitConsent: (consent: boolean) => void;
   onEnterNoviceMode?: () => void;
+  onOpenWizard?: () => void;
 }
 
 /**
@@ -25,6 +27,7 @@ export function Workbench({
   workbench,
   recent,
   filterProjectId,
+  entryMode = 'novice',
   notice,
   error,
   pendingInit,
@@ -35,6 +38,7 @@ export function Workbench({
   onNewTask,
   onInitConsent,
   onEnterNoviceMode,
+  onOpenWizard,
 }: WorkbenchProps) {
   const matchesFilter = (item: WorkbenchEntry) =>
     filterProjectId === 'all' || item.projectId === null || item.projectId === filterProjectId;
@@ -103,6 +107,25 @@ export function Workbench({
 
       {error && <p role="alert" className="error" data-testid="app-error">{error}</p>}
       {notice && <p role="status" className="notice" data-testid="notice">{notice}</p>}
+
+      {entryMode === 'novice' && onOpenWizard && !pendingInit && (
+        <section className="box novice-entry-card" data-testid="workbench-novice-entry">
+          <div className="row sb">
+            <div className="grow">
+              <strong>当前处于新手建站模式</strong>
+              <p className="muted">通过 6 步大白话向导整理网站需求、挑选开源模板并冻结规格，随时可在右上角切换至专业工作台。</p>
+            </div>
+            <button
+              type="button"
+              className="secondary"
+              data-testid="workbench-open-wizard"
+              onClick={onOpenWizard}
+            >
+              打开建站需求向导
+            </button>
+          </div>
+        </section>
+      )}
 
       {pendingInit && (
         <div className="consent" data-testid="init-consent">

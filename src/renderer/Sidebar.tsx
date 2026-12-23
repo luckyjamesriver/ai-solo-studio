@@ -4,6 +4,7 @@ import { COPY } from './copy.js';
 export type SidebarActive =
   | { kind: 'workbench' }
   | { kind: 'novice_setup' }
+  | { kind: 'novice_wizard' }
   | { kind: 'project'; projectId: string }
   | { kind: 'settings' }
   | { kind: 'onboarding' };
@@ -17,6 +18,7 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onSelectWorkbench: () => void;
   onSelectNoviceSetup?: () => void;
+  onSelectNoviceWizard?: () => void;
   onSelectProject: (projectId: string) => void;
   onOpenProject: () => void;
   onSelectSettings: () => void;
@@ -37,6 +39,7 @@ export function Sidebar({
   onToggleCollapse,
   onSelectWorkbench,
   onSelectNoviceSetup,
+  onSelectNoviceWizard,
   onSelectProject,
   onOpenProject,
   onSelectSettings,
@@ -78,6 +81,19 @@ export function Sidebar({
           onClick={onSelectNoviceSetup}
         >
           <span className="nav-label">{collapsed ? '新' : '新手建站引导'}</span>
+        </button>
+      )}
+
+      {onSelectNoviceWizard && (
+        <button
+          type="button"
+          className={`nav${active.kind === 'novice_wizard' ? ' on' : ''}`}
+          data-testid="nav-novice-wizard"
+          aria-label="建站需求向导"
+          title="建站需求向导"
+          onClick={onSelectNoviceWizard}
+        >
+          <span className="nav-label">{collapsed ? '需' : '建站需求向导'}</span>
         </button>
       )}
 
