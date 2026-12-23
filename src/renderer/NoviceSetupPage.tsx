@@ -33,6 +33,7 @@ export interface NoviceSetupPageProps {
   error?: string | null;
   notice?: string | null;
   onRefresh: () => Promise<void> | void;
+  onStartWizard?: () => void;
   onSwitchToPro: () => void;
   onOpenAdvancedSettings: () => void;
   onSaveAndTestProvider: (input: {
@@ -163,6 +164,7 @@ export function NoviceSetupPage({
   error = null,
   notice = null,
   onRefresh,
+  onStartWizard,
   onSwitchToPro,
   onOpenAdvancedSettings,
   onSaveAndTestProvider,
@@ -289,6 +291,15 @@ export function NoviceSetupPage({
                   : '还需完成以下准备'}
             </strong>
           </div>
+          {onStartWizard && (
+            <button
+              type="button"
+              data-testid="novice-start-wizard"
+              onClick={onStartWizard}
+            >
+              下一步：开始填写建站需求
+            </button>
+          )}
         </div>
         {summary && summary.guidance.length > 0 && (
           <ul className="novice-guidance-list">

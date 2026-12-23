@@ -29,6 +29,7 @@ interface ProjectBoardProps {
   onCreateTask: (request: string) => Promise<void>;
   onOpenTask: (taskId: string) => void;
   onHistoryChanged?: () => void;
+  onOpenWizard?: () => void;
   onRevealProject: () => void;
   onCloseProject: () => void;
   onOpenDisclosure: () => void;
@@ -51,6 +52,7 @@ export function ProjectBoard({
   onCreateTask,
   onOpenTask,
   onHistoryChanged,
+  onOpenWizard,
   onRevealProject,
   onCloseProject,
   onOpenDisclosure,
@@ -142,6 +144,11 @@ export function ProjectBoard({
           <div className="muted">{project.path}</div>
         </div>
         <div className="row">
+          {onOpenWizard && (
+            <button type="button" className="secondary" data-testid="project-open-wizard" onClick={onOpenWizard}>
+              建站需求向导
+            </button>
+          )}
           <button type="button" className="secondary" data-testid="reveal-project" onClick={onRevealProject}>
             {COPY.revealProject}
           </button>
