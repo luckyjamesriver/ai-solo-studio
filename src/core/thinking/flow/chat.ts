@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { normalizePathForCompare } from '../../executor/path-guard.js';
 import type { ContextItem, OutputSchema, ThinkRequest, ThinkResult, Thinker } from '../types.js';
 import { atomicWrite, ThreadStore } from './store.js';
 import { formatItems, planBody } from './steps.js';
@@ -67,7 +68,8 @@ async function withThreadChatLock<T>(
   threadId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const key = `${path.resolve(projectRoot)}::${threadId}`;
+  const realRoot = await fs.realpath(projectRoot).catch(() => path.resolve(projectRoot));
+  const key = `${normalizePathForCompare(realRoot)}::${threadId}`;
   const prev = threadChatLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const cur = new Promise<void>((resolve) => {

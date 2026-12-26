@@ -68,6 +68,13 @@ export const NOVICE_DEMO_COLLECTION: CollectionDef<NoviceDemoRecord> = {
 
 export const DEFAULT_NOVICE_DEMO_RECORD_ID = 'site-demo';
 const DEMO_STORE_RUN_ID = 'novice-demo';
+const MAX_DEMO_SNAPSHOTS = 500;
+
+function boundSnapshots(snapshots: readonly DemoDiffSnapshot[]): DemoDiffSnapshot[] {
+  return snapshots.length > MAX_DEMO_SNAPSHOTS
+    ? snapshots.slice(-MAX_DEMO_SNAPSHOTS)
+    : [...snapshots];
+}
 
 export class DemoRevertForbiddenError extends Error {
   constructor(message: string) {
@@ -414,15 +421,16 @@ export class DemoStore {
       const machineDrifted =
         nextAcceptance.machineTrack.checkedCommitSha !== null &&
         nextAcceptance.machineTrack.checkedCommitSha !== liveHead;
-      const userDrifted =
-        nextAcceptance.userTrack.confirmedCommitSha !== null &&
-        nextAcceptance.userTrack.confirmedCommitSha !== liveHead;
-      const userStageDrifted =
-        nextAcceptance.userTrack.confirmedStage !== null &&
-        nextAcceptance.userTrack.confirmedStage !== cur.currentStage;
       const userHasConfirm =
         nextAcceptance.userTrack.status !== 'pending' ||
         Object.values(nextAcceptance.userTrack.confirmations).some(Boolean);
+      const userDrifted =
+        (nextAcceptance.userTrack.confirmedCommitSha !== null &&
+          nextAcceptance.userTrack.confirmedCommitSha !== liveHead) ||
+        (userHasConfirm && nextAcceptance.userTrack.confirmedCommitSha === null);
+      const userStageDrifted =
+        nextAcceptance.userTrack.confirmedStage !== null &&
+        nextAcceptance.userTrack.confirmedStage !== cur.currentStage;
       const shouldResetMachine =
         (machineDrifted || !workspaceClean) && nextAcceptance.machineTrack.status !== 'not_run';
       const shouldResetUser =
@@ -447,7 +455,7 @@ export class DemoStore {
       ...cur,
       currentCommitSha: nextCurrentSha,
       annotations: nextAnnotations,
-      snapshots: nextSnapshots,
+      snapshots: boundSnapshots(nextSnapshots),
       acceptance: nextAcceptance,
       updatedAt: now.toISOString(),
     };
@@ -623,7 +631,7 @@ export class DemoStore {
           scaffoldScriptsDigest: scaffolded.scaffoldScriptsDigest,
           baselineCommitSha: current.baselineCommitSha ?? scaffolded.afterCommitSha,
           currentCommitSha: scaffolded.afterCommitSha,
-          snapshots: nextSnapshots,
+          snapshots: boundSnapshots(nextSnapshots),
           acceptance: nextAcceptance,
           updatedAt: iso,
         };
@@ -699,7 +707,8 @@ export class DemoStore {
     rawInput: unknown,
     now: Date = new Date(),
   ): Promise<SubmitDemoAnnotationResult> {
-    return this.withGate(async () => {
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const reconciled = await this.reconcileLocked(store, stored, now);
       const cur = reconciled.value;
@@ -784,7 +793,8 @@ export class DemoStore {
         annotation: { ...annotation, boundingBox: { ...annotation.boundingBox } },
         task: createdTask,
       };
-    });
+      }),
+    );
   }
 
   /**
@@ -801,7 +811,8 @@ export class DemoStore {
     },
     now: Date = new Date(),
   ): Promise<DemoDiffSnapshot> {
-    return this.withGate(async () => {
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const cur = stored.value;
       if (!cur.initialized || !cur.currentStage) {
@@ -843,12 +854,13 @@ export class DemoStore {
         ...cur,
         currentCommitSha: resolvedAfter,
         annotations: nextAnnotations,
-        snapshots: [...cur.snapshots, snap],
+        snapshots: boundSnapshots([...cur.snapshots, snap]),
         updatedAt: now.toISOString(),
       };
       await this.commitRecordLocked(store, stored.revision, nextRecord, 'novice_demo_record_snapshot');
       return snap;
-    });
+      }),
+    );
   }
 
   async runAcceptance(
@@ -872,6 +884,10 @@ export class DemoStore {
         ]);
         const effectiveCommitSha = workspaceClean ? headSha : null;
         const hasPending = this.hasPendingAnnotations(cur.annotations);
+
+        if (mode === 'user_only' && !workspaceClean) {
+          throw new Error('站点目录存在未保存改动，请先保存或清理改动后再完成人工体验确认。');
+        }
 
         let machineTrack = cur.acceptance.machineTrack;
         if (mode === 'user_only') {
@@ -917,8 +933,7 @@ export class DemoStore {
         }
 
         const baseUserTrack =
-          cur.acceptance.userTrack.confirmedCommitSha !== null &&
-          cur.acceptance.userTrack.confirmedCommitSha !== effectiveCommitSha
+          !workspaceClean || cur.acceptance.userTrack.confirmedCommitSha !== effectiveCommitSha
             ? createInitialUserTrack(cur.contactFormEnabled)
             : cur.acceptance.userTrack;
 
@@ -971,8 +986,9 @@ export class DemoStore {
       throw new DemoRevertForbiddenError('无效的快照标识格式。');
     }
 
-    return this.withGate(async () => {
-      await this.assertProjectReadyForWrite();
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
+        await this.assertProjectReadyForWrite();
       const { store, stored } = await this.loadOrCreateLocked(now);
       const reconciled = await this.reconcileLocked(store, stored, now);
       const cur = reconciled.value;
@@ -1068,26 +1084,25 @@ export class DemoStore {
         }
       }
 
-      // 回滚后无论是否回到建站前，均同时重置机器轨道与人工确认，杜绝沿用旧版本人工验收通过状态
+      // 回滚后无论是否回到建站前，均同时重置机器轨道与人工确认，杜绝沿用旧版本人工验收通过状态；
+      // 保留 bootstrap 固化的 authorizedScriptsDigest（不盲目重签 package.json，防止篡改脚本借回滚绕过授权）。
       const nextAcceptance = revertedBeforeInit
         ? createInitialDualTrackAcceptance(false)
         : buildDualTrackAcceptance(
             createInitialMachineTrack(),
             createInitialUserTrack(cur.contactFormEnabled),
           );
-      const refreshedDigest = revertedBeforeInit
-        ? null
-        : (await scriptsDigest(this.projectRoot).catch(() => null)) ?? null;
+      const preservedDigest = revertedBeforeInit ? null : cur.authorizedScriptsDigest;
 
       const nextRecord: NoviceDemoRecord = {
         ...cur,
         initialized: !revertedBeforeInit,
         currentStage: nextStage,
         baselineCommitSha: revertedBeforeInit ? null : cur.baselineCommitSha,
-        authorizedScriptsDigest: refreshedDigest,
+        authorizedScriptsDigest: preservedDigest,
         scaffoldScriptsDigest: revertedBeforeInit ? null : cur.scaffoldScriptsDigest,
         currentCommitSha: newHeadCommitSha,
-        snapshots: nextSnapshots,
+        snapshots: boundSnapshots(nextSnapshots),
         acceptance: nextAcceptance,
         updatedAt: iso,
       };
@@ -1112,6 +1127,7 @@ export class DemoStore {
         revertedToBeforeSha: resolvedBefore,
         newHeadCommitSha,
       };
-    });
+      }),
+    );
   }
 }

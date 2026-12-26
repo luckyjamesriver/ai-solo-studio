@@ -633,7 +633,7 @@ export class CloudflarePagesClient {
       throw new Error('无效的 Cloudflare Pages 部署编号。');
     }
 
-    const res = await this.requestJson<{ id?: string; url?: string }>(
+    const res = await this.requestJson<CloudflareDeploymentPayload>(
       `/accounts/${creds.accountId}/pages/projects/${creds.projectName}/deployments/${cleanId}/rollback`,
       creds.apiToken,
       { method: 'POST' },
@@ -648,6 +648,20 @@ export class CloudflarePagesClient {
     }
 
     const activeId = res.data.result?.id?.trim() || cleanId;
+    if (!CLOUDFLARE_DEPLOYMENT_ID_RE.test(activeId)) {
+      throw new Error('Cloudflare Pages 回滚响应包含非法的部署编号。');
+    }
+    if (res.data.result) {
+      const evaluation = evaluateDeploymentPayload(res.data.result);
+      if (evaluation.outcome === 'failed') {
+        throw new CloudflareDeploymentFailedError(
+          `Cloudflare Pages 部署回滚失败（部署编号 ${activeId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}）。`,
+          activeId,
+          evaluation.stageName,
+          evaluation.stageStatus,
+        );
+      }
+    }
     const deploymentDomain = extractSafeHostname(
       res.data.result?.url,
       `${creds.projectName}.pages.dev`,

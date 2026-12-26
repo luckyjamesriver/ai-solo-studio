@@ -127,6 +127,8 @@ export function DemoDiffCard({
     }
   };
 
+  const normalizedOrigin = safePreviewOrigin ? safePreviewOrigin.replace(/\/+$/, '') : null;
+
   return (
     <section className="box stack-tight" data-testid="demo-diff-card" aria-label="前后真实对比卡与无损回滚">
       <div className="row sb">
@@ -230,10 +232,10 @@ export function DemoDiffCard({
                     <span className="tag">修改前（Before）</span>
                     <code data-testid="demo-diff-before-sha">{formatShortSha(selected.beforeCommitSha)}</code>
                   </div>
-                  {safePreviewOrigin ? (
+                  {normalizedOrigin ? (
                     <iframe
                       title={`修改前页面预览 ${formatShortSha(selected.beforeCommitSha)}`}
-                      src={`${safePreviewOrigin}/__studio_rev/${selected.beforeCommitSha}/index.html`}
+                      src={`${normalizedOrigin}/__studio_rev/${selected.beforeCommitSha}/index.html`}
                       sandbox="allow-scripts allow-forms"
                       className="demo-diff-preview-frame"
                       data-testid="demo-diff-before-iframe"
@@ -260,10 +262,10 @@ export function DemoDiffCard({
                     <span className="tag ok">修改后（After）</span>
                     <code data-testid="demo-diff-after-sha">{formatShortSha(selected.afterCommitSha)}</code>
                   </div>
-                  {safePreviewOrigin && (
+                  {normalizedOrigin && (
                     <iframe
                       title={`修改后页面预览 ${formatShortSha(selected.afterCommitSha)}`}
-                      src={`${safePreviewOrigin}/__studio_rev/${selected.afterCommitSha}/index.html`}
+                      src={`${normalizedOrigin}/__studio_rev/${selected.afterCommitSha}/index.html`}
                       sandbox="allow-scripts allow-forms"
                       className="demo-diff-preview-frame"
                       data-testid="demo-diff-after-iframe"

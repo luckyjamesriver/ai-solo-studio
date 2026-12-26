@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { hostEnv } from '../env/host-env.js';
 
 /** 进程的真实结束方式。只有 exited && code === 0 才算正常成功。 */
@@ -13,6 +14,8 @@ export interface ProcResult {
   outcome: ProcOutcome;
   stdout: string;
   stderr: string;
+  /** 仅当 captureStdoutBuffer 为 true 时填充，保留原始 stdout 字节流（绝不经 UTF-8 解码损坏二进制） */
+  stdoutBuffer?: Buffer;
   durationMs: number;
   /** stdout 是否超出 maxOutputBytes 被截断 */
   stdoutTruncated?: boolean;
@@ -32,6 +35,8 @@ export interface RunOptions {
   /** 每级信号之间的等待时间（SIGINT → SIGTERM → SIGKILL） */
   killGraceMs?: number;
   maxOutputBytes?: number;
+  /** 为 true 时在 ProcResult.stdoutBuffer 返回无损原始字节，用于二进制输出读取 */
+  captureStdoutBuffer?: boolean;
 }
 
 export interface RunningProc {
@@ -78,6 +83,8 @@ export function runProcess(command: string, args: readonly string[], opts: RunOp
   const maxBytes = Math.max(0, opts.maxOutputBytes ?? 2_000_000);
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
+  const stdoutStreamDecoder = opts.onStdout ? new StringDecoder('utf8') : null;
+  const stderrStreamDecoder = opts.onStderr ? new StringDecoder('utf8') : null;
   let stdoutBytes = 0;
   let stderrBytes = 0;
   let stdoutTruncated = false;
@@ -104,12 +111,22 @@ export function runProcess(command: string, args: readonly string[], opts: RunOp
       if (settled) return;
       settled = true;
       timers.forEach(clearTimeout);
-      const stdout = decodeUtf8WithinBudget(stdoutChunks);
+      if (stdoutStreamDecoder && opts.onStdout) {
+        const tail = stdoutStreamDecoder.end();
+        if (tail) opts.onStdout(tail);
+      }
+      if (stderrStreamDecoder && opts.onStderr) {
+        const tail = stderrStreamDecoder.end();
+        if (tail) opts.onStderr(tail);
+      }
+      const stdoutBuffer = opts.captureStdoutBuffer ? Buffer.concat(stdoutChunks) : undefined;
+      const stdout = opts.captureStdoutBuffer ? '' : decodeUtf8WithinBudget(stdoutChunks);
       const stderr = decodeUtf8WithinBudget(stderrChunks);
       resolve({
         outcome,
         stdout,
         stderr,
+        ...(stdoutBuffer !== undefined ? { stdoutBuffer } : {}),
         durationMs: Date.now() - started,
         stdoutTruncated,
         stderrTruncated,
@@ -145,7 +162,10 @@ export function runProcess(command: string, args: readonly string[], opts: RunOp
           stdoutTruncated = true;
         }
       }
-      if (opts.onStdout) opts.onStdout(buf.toString('utf8'));
+      if (stdoutStreamDecoder && opts.onStdout) {
+        const decoded = stdoutStreamDecoder.write(buf);
+        if (decoded) opts.onStdout(decoded);
+      }
     });
     child.stderr?.on('data', (raw: Buffer | string) => {
       const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8');
@@ -164,7 +184,10 @@ export function runProcess(command: string, args: readonly string[], opts: RunOp
           stderrTruncated = true;
         }
       }
-      if (opts.onStderr) opts.onStderr(buf.toString('utf8'));
+      if (stderrStreamDecoder && opts.onStderr) {
+        const decoded = stderrStreamDecoder.write(buf);
+        if (decoded) opts.onStderr(decoded);
+      }
     });
     child.on('close', (code, signal) => {
       if (reason) return finish({ kind: reason });

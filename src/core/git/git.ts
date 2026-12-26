@@ -7,7 +7,11 @@ import { hostEnv } from '../env/host-env.js';
 import { atomicWrite, ensureLine, makeDir, removeFile } from '../persistence/files.js';
 
 export class GitError extends Error {
-  constructor(message: string, public readonly stderr: string) {
+  constructor(
+    message: string,
+    public readonly stderr: string,
+    public readonly truncated = false,
+  ) {
     super(message);
   }
 }
@@ -105,9 +109,30 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
     throw new GitError(
       `git ${args[0]} 输出超出上限被截断，已中止操作以防止文件清单或差异核对不完整`,
       r.stderr,
+      true,
     );
   }
   return r.stdout;
+}
+
+async function gitBuffer(cwd: string, args: string[], opts: GitOptions = {}): Promise<Buffer> {
+  const r = await run('git', ['--literal-pathspecs', ...SAFE_GIT_CONFIG, ...decorate(args)], {
+    cwd,
+    env: hostGitEnv(opts.env),
+    timeoutMs: 60_000,
+    maxOutputBytes: opts.maxOutputBytes ?? DEFAULT_GIT_MAX_OUTPUT_BYTES,
+    captureStdoutBuffer: true,
+    ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
+  });
+  if (!isSuccess(r)) throw new GitError(`git ${args[0]} 失败`, r.stderr);
+  if (r.stdoutTruncated && !opts.allowTruncated) {
+    throw new GitError(
+      `git ${args[0]} 输出超出上限被截断，已中止操作以防止二进制数据不完整`,
+      r.stderr,
+      true,
+    );
+  }
+  return r.stdoutBuffer ?? Buffer.alloc(0);
 }
 
 async function gitOk(cwd: string, args: string[]): Promise<boolean> {
@@ -530,9 +555,86 @@ export async function diffTreePaths(dir: string, fromRev: string, toRev: string,
   return out.split('\0').filter(Boolean);
 }
 
+/** 二进制安全读取某个提交/tree 里的普通文件 blob：先核验 ls-tree mode 严格为 100644/100755，拒绝 120000 符号链接与 040000 目录，并按原始 Buffer 返回，不经过 UTF-8 解码。 */
+export type RegularBlobBufferRead =
+  | { kind: 'missing' }
+  | { kind: 'forbidden_entry'; mode: string }
+  | { kind: 'too_large'; size: number }
+  | { kind: 'ok'; size: number; data: Buffer };
+
+export async function readRegularBlobBuffer(
+  dir: string,
+  rev: string,
+  filePath: string,
+  maxBytes: number,
+): Promise<RegularBlobBufferRead> {
+  if (!/^[0-9a-f]{40}$/.test(rev)) throw new Error('无效的版本。');
+  const norm = filePath.split(path.sep).join('/');
+  if (!norm || norm.includes('\0') || norm.startsWith('/') || norm.split('/').includes('..')) {
+    return { kind: 'missing' };
+  }
+
+  const listed = await git(dir, ['ls-tree', '-z', rev, '--', norm]).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
+  const entries = listed.split('\0').filter(Boolean);
+  let matchedMode: string | null = null;
+  let matchedType: string | null = null;
+  let matchedObject: string | null = null;
+
+  for (const entry of entries) {
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx === -1) continue;
+    const entryPath = entry.slice(tabIdx + 1);
+    if (entryPath !== norm) continue;
+    const [mode, type, objectSha] = entry.slice(0, tabIdx).split(' ');
+    if (mode && type && objectSha) {
+      matchedMode = mode;
+      matchedType = type;
+      matchedObject = objectSha;
+      break;
+    }
+  }
+
+  if (!matchedMode || !matchedType || !matchedObject) {
+    return { kind: 'missing' };
+  }
+  if (matchedType !== 'blob' || (matchedMode !== '100644' && matchedMode !== '100755')) {
+    return { kind: 'forbidden_entry', mode: matchedMode };
+  }
+  if (!/^[0-9a-f]{40}$/.test(matchedObject)) {
+    return { kind: 'missing' };
+  }
+
+  let size: number;
+  try {
+    size = Number((await git(dir, ['cat-file', '-s', matchedObject])).trim());
+  } catch {
+    return { kind: 'missing' };
+  }
+  if (!Number.isFinite(size) || size < 0) return { kind: 'missing' };
+  if (size > maxBytes) return { kind: 'too_large', size };
+
+  try {
+    const data = await gitBuffer(dir, ['cat-file', 'blob', matchedObject], {
+      maxOutputBytes: maxBytes,
+    });
+    if (data.byteLength > maxBytes) {
+      return { kind: 'too_large', size: data.byteLength };
+    }
+    return { kind: 'ok', size: data.byteLength, data };
+  } catch (err) {
+    if (err instanceof GitError && err.truncated) {
+      return { kind: 'too_large', size };
+    }
+    throw err;
+  }
+}
+
 export async function diffText(wt: Worktree, maxBytes = 200_000): Promise<string> {
   await git(wt.path, ['add', '-A', '--intent-to-add']).catch(() => undefined);
-  const out = await git(wt.path, ['diff', '-M', wt.baseSha]);
+  const out = await git(wt.path, ['diff', '-M', wt.baseSha], { allowTruncated: true });
   return out.length > maxBytes ? out.slice(0, maxBytes) + '\n…（差异过长，已截断）' : out;
 }
 
@@ -809,6 +911,9 @@ export async function applyCandidateCommit(
     identicalDirtyFiles?: readonly IdenticalDirtyFile[];
   },
 ): Promise<string> {
+  if (!/^[0-9a-f]{40}$/i.test(candidateSha)) {
+    throw new Error('无效的候选提交版本号。');
+  }
   const curBranch = await currentBranch(repo);
   if (curBranch !== opts.expectedBranch) {
     throw new Error(`主项目分支已变更（当前 ${curBranch}，预期 ${opts.expectedBranch}），已取消应用候选提交。`);
@@ -980,19 +1085,28 @@ export async function hasCustomCommitChecks(dir: string): Promise<boolean> {
 
 /** 当前工作区处于未解决合并冲突（stage 1-3）的文件相对路径列表。 */
 export async function conflictedFiles(dir: string): Promise<string[]> {
-  const out = await git(dir, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
+  const out = await git(dir, ['diff', '--name-only', '--diff-filter=U', '-z']).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
   return [...new Set(out.split('\0').filter(Boolean))].sort();
 }
 
 /** 两个提交 / tree 之间发生变更的文件列表。 */
 export async function changedFilesBetween(repo: string, fromRev: string, toRev: string): Promise<string[]> {
-  const out = await git(repo, ['diff', '--name-only', '-z', fromRev, toRev]).catch(() => '');
+  const out = await git(repo, ['diff', '--name-only', '-z', fromRev, toRev]).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
   return [...new Set(out.split('\0').filter(Boolean))];
 }
 
 /** 单个提交（含 --no-ff 合并提交，相对其第一父提交）改动过的文件列表。 */
 export async function changedFilesInCommit(repo: string, sha: string): Promise<string[]> {
-  const out = await git(repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', '-m', '--first-parent', sha]).catch(() => '');
+  const out = await git(repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', '-m', '--first-parent', sha]).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
   return [...new Set(out.split('\0').filter(Boolean))];
 }
 

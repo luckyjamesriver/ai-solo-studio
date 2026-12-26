@@ -462,6 +462,7 @@ export async function assembleProductionSiteBundle(
   const realRoot = await fsp.realpath(projectRoot);
   const collected: StaticBundleEntry[] = [];
   let totalRawBytes = 0;
+  let synthesizedAppJs = false;
 
   const validatedFormEndpoint =
     opts.contactFormEnabled && opts.contactFormEndpoint
@@ -496,6 +497,7 @@ export async function assembleProductionSiteBundle(
         ...(opts.contactFormDelivery ? { contactFormDelivery: opts.contactFormDelivery } : {}),
       });
       buf = Buffer.from(prodJs, 'utf8');
+      synthesizedAppJs = true;
     }
 
     if (meta.isLicense || TEXT_SCAN_EXTS.has(meta.ext)) {
@@ -623,6 +625,11 @@ export async function assembleProductionSiteBundle(
   const indexEntry = collected.find((e) => e.relativePath === 'index.html');
   if (!indexEntry) {
     throw new StaticBundleSecurityError('站点根目录缺少首页文件 index.html，无法组装发布产物包。');
+  }
+  if (opts.contactFormEnabled && !synthesizedAppJs) {
+    throw new StaticBundleSecurityError(
+      '启用留言表单的站点缺少必需的 app.js 投递脚本，无法保证线上真实投递，已阻断组装发布产物包。',
+    );
   }
 
   let generated404Page = false;

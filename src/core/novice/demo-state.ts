@@ -482,8 +482,11 @@ export function buildDualTrackAcceptance(
 ): DualTrackAcceptance {
   const userSha = userTrack.confirmedCommitSha ?? null;
   const machineSha = machineTrack.checkedCommitSha ?? null;
+  const userHasConfirm =
+    userTrack.status === 'passed' ||
+    Object.values(userTrack.confirmations).some(Boolean);
   const userVersionMismatch =
-    userSha !== null && machineSha !== null && userSha !== machineSha;
+    machineSha !== null && userHasConfirm && userSha !== machineSha;
   const normalizedUserTrack: UserTrackAcceptance = userVersionMismatch
     ? createInitialUserTrack(userTrack.contactFormEnabled)
     : {
@@ -495,6 +498,8 @@ export function buildDualTrackAcceptance(
   const publishUnlocked =
     machineTrack.status === 'passed' &&
     normalizedUserTrack.status === 'passed' &&
+    machineSha !== null &&
+    normalizedUserTrack.confirmedCommitSha === machineSha &&
     !userVersionMismatch;
   let lockReason: string | null = null;
   if (!publishUnlocked) {
@@ -589,7 +594,7 @@ export function applyUserTrackPatch(
 
   const status: UserTrackStatus = rejectedReason
     ? 'failed'
-    : allConfirmed
+    : allConfirmed && nextConfirmedCommitSha !== null
       ? 'passed'
       : 'pending';
 

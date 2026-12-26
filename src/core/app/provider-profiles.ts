@@ -298,7 +298,14 @@ export class ProviderProfileStore {
     return this.withGate(async () => {
       const latestProfiles = await this.readProfilesMap();
       const latestExisting = existingId ? latestProfiles[existingId] : undefined;
-      const id = latestExisting?.id ?? existing?.id ?? `${preset.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+      if (existingId && !latestExisting) {
+        return {
+          ok: false,
+          category: 'invalid_input',
+          message: '该服务商配置在连接测试期间已被删除，已中止写入以防恢复已删除凭据。',
+        };
+      }
+      const id = latestExisting?.id ?? `${preset.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
       const now = new Date().toISOString();
       let hasSecret = false;
       let last4: string | null = null;

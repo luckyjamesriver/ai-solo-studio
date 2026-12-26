@@ -52,6 +52,7 @@ const STUDIO_INSPECTOR_SCRIPT = Buffer.from(
   }
 
   window.addEventListener('message', function (ev) {
+    if (ev.source !== window.parent) return;
     var data = ev && ev.data;
     if (!data || typeof data !== 'object' || data.type !== 'studio:pick_at_point') return;
     var x = Number(data.x);
@@ -93,11 +94,51 @@ function injectInspectorScriptIntoHtml(html: string): Buffer {
   return Buffer.from(`${html}\n${tag}\n`, 'utf8');
 }
 
-function rewriteRelativeAssetsForRev(html: string, sha: string): string {
+function rewriteAssetUrlForRev(rawUrl: string, sha: string, baseDirRel = ''): string {
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('?') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/__studio_') ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    return rawUrl;
+  }
   const prefix = `${STUDIO_REV_PREFIX}${sha}/`;
+  const splitIdx = trimmed.search(/[?#]/);
+  const pathPart = splitIdx === -1 ? trimmed : trimmed.slice(0, splitIdx);
+  const suffix = splitIdx === -1 ? '' : trimmed.slice(splitIdx);
+
+  if (pathPart.startsWith('/')) {
+    const normalizedRoot = path.posix.normalize(pathPart).replace(/^\/+/, '');
+    if (normalizedRoot.startsWith('..')) return rawUrl;
+    return `${prefix}${normalizedRoot}${suffix}`;
+  }
+
+  const joined = path.posix.normalize(path.posix.join(baseDirRel || '.', pathPart));
+  if (joined === '..' || joined.startsWith('../')) return rawUrl;
+  return `${prefix}${joined === '.' ? '' : joined}${suffix}`;
+}
+
+function rewriteRelativeAssetsForRev(html: string, sha: string, baseDirRel = ''): string {
   return html.replace(
-    /(\b(?:href|src)\s*=\s*["'])\.\/([^"'#?][^"']*)(["'])/gi,
-    `$1${prefix}$2$3`,
+    /(\b(?:href|src|poster)\s*=\s*)(["'])([^"']+)\2/gi,
+    (_m, attrPrefix: string, quote: string, value: string) =>
+      `${attrPrefix}${quote}${rewriteAssetUrlForRev(value, sha, baseDirRel)}${quote}`,
+  );
+}
+
+function rewriteCssRootUrlsForRev(css: string, sha: string): string {
+  const prefix = `${STUDIO_REV_PREFIX}${sha}/`;
+  return css.replace(
+    /url\(\s*(["']?)(\/(?!\/|__studio_)[^)"'\s]+)\1\s*\)/gi,
+    (_m, quote: string, value: string) => {
+      const normalized = path.posix.normalize(value).replace(/^\/+/, '');
+      if (normalized.startsWith('..')) return _m;
+      return `url(${quote}${prefix}${normalized}${quote})`;
+    },
   );
 }
 
@@ -428,7 +469,7 @@ export class DemoPreviewServer {
         sendPlainError(res, 403, '目标历史快照不属于当前项目主分支历史，已拒绝访问。', {}, isHead);
         return;
       }
-      const blob = await G.readBlob(
+      const blob = await G.readRegularBlobBuffer(
         pinnedRoot,
         revSha,
         effectiveRevSegs.join('/'),
@@ -438,15 +479,25 @@ export class DemoPreviewServer {
         sendPlainError(res, 404, '该历史快照版本不包含请求的静态页面（可能为初始化前基线）。', {}, isHead);
         return;
       }
+      if (blob.kind === 'forbidden_entry') {
+        sendPlainError(res, 403, '拒绝通过历史快照访问符号链接或非普通文件条目。', {}, isHead);
+        return;
+      }
       if (blob.kind === 'too_large') {
         sendPlainError(res, 413, '历史快照资源体积超出预览上限。', {}, isHead);
         return;
       }
       const isHtmlRev = revMime.startsWith('text/html');
-      const bodyBuf = Buffer.from(
-        isHtmlRev ? rewriteRelativeAssetsForRev(blob.text, revSha) : blob.text,
-        'utf8',
-      );
+      const isCssRev = revMime.startsWith('text/css');
+      const baseDirRel = effectiveRevSegs.slice(0, -1).join('/');
+      const bodyBuf = isHtmlRev
+        ? Buffer.from(
+            rewriteRelativeAssetsForRev(blob.data.toString('utf8'), revSha, baseDirRel),
+            'utf8',
+          )
+        : isCssRev
+          ? Buffer.from(rewriteCssRootUrlsForRev(blob.data.toString('utf8'), revSha), 'utf8')
+          : blob.data;
       res.writeHead(200, {
         ...PREVIEW_SECURITY_HEADERS,
         'Content-Type': revMime,

@@ -490,14 +490,23 @@ export class TaskRunner extends EventEmitter {
     t.denied = [];
     t.deniedAcks = [];
     const liveDenied: DeniedOperation[] = [];
-    const run = activeExecutor.start({
-      cwd: t.worktree.path,
-      prompt: effectivePrompt,
-      timeoutMs: this.opts.timeoutMs ?? 20 * 60_000,
-      capabilities: effectiveCaps,
-      taskId: t.id,
-      fullTrustRecords: this.store,
-    });
+    let run: ExecutorRun;
+    try {
+      run = activeExecutor.start({
+        cwd: t.worktree.path,
+        prompt: effectivePrompt,
+        timeoutMs: this.opts.timeoutMs ?? 20 * 60_000,
+        capabilities: effectiveCaps,
+        taskId: t.id,
+        fullTrustRecords: this.store,
+      });
+    } catch (startErr) {
+      const msg = startErr instanceof Error ? startErr.message : String(startErr);
+      t.exit = { kind: 'spawn_error', message: msg };
+      this.log(t, 'message', `启动执行体失败：${msg}`, 'host');
+      await this.fire(t, 'exec_exit_fail').catch(() => undefined);
+      throw startErr;
+    }
     this.runs.set(t.id, run);
     let superseded = false;
     try {
@@ -545,8 +554,7 @@ export class TaskRunner extends EventEmitter {
             await run.stop().catch(() => undefined);
             return t;
           }
-          // 任何其他写盘失败（磁盘满 ENOSPC、锁丢失等）：立即停止执行体子进程，绝不遗留孤儿进程或忙碌运行态
-          await run.stop().catch(() => undefined);
+          // 任何其他写盘失败（磁盘满 ENOSPC、锁丢失等）：交由外层 catch 统一停掉执行体并抛出
           throw e;
         }
       }
@@ -554,7 +562,9 @@ export class TaskRunner extends EventEmitter {
       await run.stop().catch(() => undefined);
       throw err;
     } finally {
-      this.runs.delete(t.id);
+      if (this.runs.get(t.id) === run) {
+        this.runs.delete(t.id);
+      }
     }
     if (superseded) return t;
 

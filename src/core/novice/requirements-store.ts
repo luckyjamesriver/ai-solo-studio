@@ -1,5 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import * as G from '../git/git.js';
 import {
   RecordStore,
   StateConflictError,
@@ -327,18 +328,30 @@ export class RequirementsStore {
 
       // 写入前双目标预检：
       // - 若任一目标是符号链接、非普通文件或存在硬链接，直接拒绝；
-      // - 若 JSON 与 Markdown 两者都已存在，保守拒绝覆盖历史证据；
-      // - 若仅残留其中一个半成品文件且当前记录仍为未冻结的 draft 态（上次冻结写入中断），安全清理残片后允许重试。
+      // - 若该版本号已登记在 frozenHistory 中或已在 Git 中被跟踪为正式历史规格，拒绝静默覆盖；
+      // - 若当前记录仍为未冻结的 draft 态且磁盘残留的是未入库的冻结中断残片（单个或双文件均未入库），安全清理后允许重试。
       const jsonCheck = await inspectFrozenTarget(leafDir, jsonFileName);
       const mdCheck = await inspectFrozenTarget(leafDir, mdFileName);
-      if (jsonCheck.exists && mdCheck.exists) {
-        throw new RequirementFrozenError(
-          `拒绝静默覆盖已存在的冻结规格文件：docs/requirements/${jsonFileName}。请保留历史冻结证据并通过显式修订生成新版本。`,
-        );
-      }
-      if (jsonCheck.exists !== mdCheck.exists) {
-        const orphanName = jsonCheck.exists ? jsonFileName : mdFileName;
-        await removeOwnedFile(owned, orphanName);
+      const versionInHistory = current.step6.frozenHistory.some((h) => h.version === nextVersion);
+      if (jsonCheck.exists || mdCheck.exists) {
+        let trackedExisting = false;
+        if (jsonCheck.exists && mdCheck.exists) {
+          const isGitRepo = await G.isRepo(realProjectRoot).catch(() => false);
+          if (isGitRepo) {
+            const tracked = new Set(
+              await G.listTrackedPathsAtCommit(realProjectRoot, 'HEAD').catch(() => []),
+            );
+            trackedExisting =
+              tracked.has(specJsonRelativePath) || tracked.has(specMdRelativePath);
+          }
+        }
+        if (versionInHistory || trackedExisting) {
+          throw new RequirementFrozenError(
+            `拒绝静默覆盖已存在的冻结规格文件：docs/requirements/${jsonFileName}。请保留历史冻结证据并通过显式修订生成新版本。`,
+          );
+        }
+        if (jsonCheck.exists) await removeOwnedFile(owned, jsonFileName);
+        if (mdCheck.exists) await removeOwnedFile(owned, mdFileName);
       }
       const jsonTarget = jsonCheck.target;
       const mdTarget = mdCheck.target;

@@ -238,6 +238,8 @@ export function NoviceDemoPage({
       if (
         typeof data.pagePath === 'string' &&
         data.pagePath.startsWith('/') &&
+        !data.pagePath.startsWith('//') &&
+        !data.pagePath.includes('\\') &&
         !data.pagePath.includes('..') &&
         data.pagePath.length <= 120
       ) {
