@@ -164,6 +164,15 @@ export async function dirtyFiles(dir: string): Promise<string[]> {
   return files;
 }
 
+/** 列出指定已提交版本（40 位 SHA 或 HEAD）中全部已跟踪的相对 POSIX 文件路径（零未跟踪、零 .gitignore 文件）。 */
+export async function listTrackedPathsAtCommit(dir: string, rev: string): Promise<string[]> {
+  if (rev !== 'HEAD' && !/^[0-9a-f]{40}$/.test(rev)) {
+    throw new Error(`非法的 Git 提交版本：${rev}`);
+  }
+  const out = await git(dir, ['ls-tree', '-r', '-z', '--name-only', rev]);
+  return out.split('\0').filter(Boolean);
+}
+
 export async function isClean(dir: string): Promise<boolean> {
   return (await dirtyFiles(dir)).length === 0;
 }

@@ -782,13 +782,13 @@ export function NoviceWizardPage({
                   </label>
                   {contactFormEnabled && (
                     <label>
-                      <strong>留言接收方式说明（开启表单时必填）</strong>
+                      <strong>留言接收接口地址（开启表单时须填写完整 HTTPS 表单网关）</strong>
                       <input
                         type="text"
                         data-testid="step2-contact-delivery"
                         disabled={inputsDisabled}
                         value={contactFormDelivery}
-                        placeholder="例如：通过 Formspree 表单网关转发至你的工作邮箱"
+                        placeholder="例如：Formspree 表单接收地址（formspree.io/f/你的表单ID）或 Cloudflare Worker 接收接口"
                         onChange={(e) => setContactFormDelivery(e.target.value)}
                       />
                     </label>

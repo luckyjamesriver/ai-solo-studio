@@ -56,7 +56,7 @@ function makeReadyPreflight(): PreflightReport {
     hasExisting404Page: false,
     willAutoGenerate404Page: true,
     contactFormEnabled: true,
-    contactFormDelivery: 'Formspree 转发至 studio@example.com',
+    contactFormDelivery: 'Formspree 转发至 studio@example.com（https://formspree.io/f/mphotodemo）',
     postLaunchEmailCheckRequired: true,
     postLaunchEmailCheckNote: POST_LAUNCH_EMAIL_VERIFICATION_NOTE,
     items: [

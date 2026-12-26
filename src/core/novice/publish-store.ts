@@ -18,6 +18,7 @@ import {
   writeWorktreeBinaryFile,
 } from '../persistence/worktree-fs.js';
 import {
+  CloudflareDeploymentPendingError,
   CloudflarePagesClient,
   type CloudflareConfigView,
   type CloudflarePagesConfigStore,
@@ -35,6 +36,7 @@ import {
   computeNextReleaseTag,
   createInitialNovicePublishRecord,
   createPublishReleaseId,
+  extractValidContactFormEndpoint,
   NovicePublishRecordSchema,
   runPublishPreflight,
   validatePublishDeployInput,
@@ -217,6 +219,7 @@ export class PublishStore {
   private readonly fetchFn: typeof fetch | undefined;
   private readonly recordId: string;
   private gate: Promise<void> = Promise.resolve();
+  private activeOperations = 0;
 
   constructor(opts: PublishStoreOptions) {
     this.projectRoot = opts.projectRoot;
@@ -234,6 +237,31 @@ export class PublishStore {
     this.dnsResolver = opts.dnsResolver;
     this.fetchFn = opts.fetchFn;
     this.recordId = opts.recordId ?? DEFAULT_NOVICE_PUBLISH_RECORD_ID;
+  }
+
+  /** 是否存在正在进行中的发布导出、云端部署、DNS 探测或发布回滚操作（用于阻断中途关闭项目）。 */
+  hasActiveOperations(): boolean {
+    return this.activeOperations > 0;
+  }
+
+  private trackActiveOperation<T>(fn: () => Promise<T>): Promise<T> {
+    this.activeOperations += 1;
+    return fn().finally(() => {
+      this.activeOperations -= 1;
+    });
+  }
+
+  /** 单一规范解析当前项目的目标 Cloudflare Pages 项目名，保证确认展示、DNS 指引与实际上传目标完全一致。 */
+  private resolveEffectiveProjectName(
+    rec: NovicePublishRecord,
+    cfConfig: CloudflareConfigView,
+    requestedOverride?: string | null,
+  ): string | null {
+    const override = requestedOverride?.trim().toLowerCase() || null;
+    if (override) return override;
+    if (rec.cloudflareProjectName) return rec.cloudflareProjectName.toLowerCase();
+    if (cfConfig.projectName) return cfConfig.projectName.toLowerCase();
+    return null;
   }
 
   private withGate<T>(fn: () => Promise<T>): Promise<T> {
@@ -352,7 +380,7 @@ export class PublishStore {
         : Promise.resolve({ ...EMPTY_CF_CONFIG }),
     ]);
 
-    const effectiveProjectName = rec.cloudflareProjectName || cloudflareConfig.projectName || null;
+    const effectiveProjectName = this.resolveEffectiveProjectName(rec, cloudflareConfig);
     let dnsRecordsGuide: DnsRecordGuide[] = [];
     if (rec.customDomain && effectiveProjectName) {
       try {
@@ -509,213 +537,225 @@ export class PublishStore {
   ): Promise<PublishDnsProbeResult> {
     const parsed = validatePublishDnsProbeInput(rawInput);
 
-    return this.withGate(async () => {
-      await this.assertDisclosureAccepted();
-      const { store, stored } = await this.loadOrCreateLocked(now);
-      const cfView = this.cloudflareConfigStore
-        ? await this.cloudflareConfigStore.getView()
-        : EMPTY_CF_CONFIG;
-      const domainRaw = parsed.customDomain ?? stored.value.customDomain ?? '';
-      if (!domainRaw) {
-        throw new Error('请先输入并保存需要绑定的自定义域名，再执行 DNS 状态探测。');
-      }
-      const projectName =
-        parsed.projectName ??
-        stored.value.cloudflareProjectName ??
-        (cfView.projectName || '');
-      if (!projectName) {
-        throw new Error('请先配置 Cloudflare Pages 项目名，再生成 DNS 解析目标并执行探测。');
-      }
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
+        await this.assertDisclosureAccepted();
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const cfView = this.cloudflareConfigStore
+          ? await this.cloudflareConfigStore.getView()
+          : EMPTY_CF_CONFIG;
+        const domainRaw = parsed.customDomain ?? stored.value.customDomain ?? '';
+        if (!domainRaw) {
+          throw new Error('请先输入并保存需要绑定的自定义域名，再执行 DNS 状态探测。');
+        }
+        const projectName = this.resolveEffectiveProjectName(
+          stored.value,
+          cfView,
+          parsed.projectName,
+        );
+        if (!projectName) {
+          throw new Error('请先配置 Cloudflare Pages 项目名，再生成 DNS 解析目标并执行探测。');
+        }
 
-      const probe = await probeDomainDns({
-        domain: domainRaw,
-        projectName,
-        ...(parsed.checkHttps !== undefined ? { checkHttps: parsed.checkHttps } : {}),
-        ...(this.dnsResolver ? { dnsResolver: this.dnsResolver } : {}),
-        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
-        now,
-      });
+        const probe = await probeDomainDns({
+          domain: domainRaw,
+          projectName,
+          ...(parsed.checkHttps !== undefined ? { checkHttps: parsed.checkHttps } : {}),
+          ...(this.dnsResolver ? { dnsResolver: this.dnsResolver } : {}),
+          ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+          now,
+        });
 
-      // 只更新 lastDnsProbe，绝不因临时探测参数静默覆写已保存的 customDomain / cloudflareProjectName
-      const nextRecord: NovicePublishRecord = {
-        ...stored.value,
-        lastDnsProbe: probe,
-        updatedAt: now.toISOString(),
-      };
-      const saved = await this.commitRecordLocked(
-        store,
-        stored.revision,
-        nextRecord,
-        'novice_publish_dns_probe',
-      );
-      await store.appendEvent('novice_publish_dns_probed', {
-        recordId: this.recordId,
-        domain: probe.domain,
-        state: probe.state,
-        ssrfBlocked: Boolean(probe.ssrfBlockedReason),
-      });
-      return {
-        state: await this.toStateView(saved),
-        probe,
-      };
-    });
+        // 只更新 lastDnsProbe，绝不因临时探测参数静默覆写已保存的 customDomain / cloudflareProjectName
+        const nextRecord: NovicePublishRecord = {
+          ...stored.value,
+          lastDnsProbe: probe,
+          updatedAt: now.toISOString(),
+        };
+        const saved = await this.commitRecordLocked(
+          store,
+          stored.revision,
+          nextRecord,
+          'novice_publish_dns_probe',
+        );
+        await store.appendEvent('novice_publish_dns_probed', {
+          recordId: this.recordId,
+          domain: probe.domain,
+          state: probe.state,
+          ssrfBlocked: Boolean(probe.ssrfBlockedReason),
+        });
+        return {
+          state: await this.toStateView(saved),
+          probe,
+        };
+      }),
+    );
   }
 
   async exportStaticZip(now: Date = new Date()): Promise<PublishExportStaticZipResult> {
-    return this.withGate(async () => {
-      await this.assertProjectReadyForWrite();
-      const { store, stored } = await this.loadOrCreateLocked(now);
-      const { demoState, liveHeadSha, workspaceClean, preflight } =
-        await this.evaluatePreflightLocked(now);
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
+        await this.assertProjectReadyForWrite();
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const { demoState, liveHeadSha, workspaceClean, preflight } =
+          await this.evaluatePreflightLocked(now);
 
-      if (preflight.status !== 'ready' || !liveHeadSha || !workspaceClean) {
-        const nextBlocked: NovicePublishRecord = {
-          ...stored.value,
-          lastPreflight: preflight,
-          updatedAt: now.toISOString(),
+        if (preflight.status !== 'ready' || !liveHeadSha || !workspaceClean) {
+          const nextBlocked: NovicePublishRecord = {
+            ...stored.value,
+            lastPreflight: preflight,
+            updatedAt: now.toISOString(),
+          };
+          await this.commitRecordLocked(
+            store,
+            stored.revision,
+            nextBlocked,
+            'novice_publish_zip_blocked',
+          );
+          throw new PublishForbiddenError(
+            preflight.blockingReasons[0] ?? '发布前检查未通过，已阻断静态 ZIP 导出。',
+          );
+        }
+
+        if (!this.pickZipSaveDestination) {
+          throw new PublishForbiddenError('当前环境未提供系统文件保存对话框，无法导出静态 ZIP 包。');
+        }
+
+        const contactFormEndpoint = preflight.contactFormEnabled
+          ? extractValidContactFormEndpoint(preflight.contactFormDelivery)
+          : null;
+        const bundle = await assembleProductionSiteBundle(this.projectRoot, {
+          siteName: demoState.siteName,
+          commitSha: liveHeadSha,
+          contactFormEnabled: preflight.contactFormEnabled,
+          contactFormEndpoint,
+          contactFormDelivery: preflight.contactFormDelivery,
+        });
+        const zip = buildDeterministicZip(bundle.entries);
+
+        const existingTags = await G.listReleaseTags(this.projectRoot);
+        const previewNextTag = computeNextReleaseTag([
+          ...existingTags,
+          ...stored.value.releases.map((r) => r.releaseTag),
+        ]);
+        const suggestedArchiveName = `${sanitizeArchiveBase(demoState.siteName)}-${previewNextTag}.zip`;
+
+        const targetAbs = await this.pickZipSaveDestination(suggestedArchiveName);
+        if (!targetAbs) {
+          return {
+            cancelled: true,
+            state: await this.toStateView(stored, demoState),
+            release: null,
+            archive: null,
+          };
+        }
+
+        if (!path.isAbsolute(targetAbs) || targetAbs.includes('\0') || !/\.zip$/i.test(targetAbs)) {
+          throw new PublishForbiddenError('导出目标必须是合法的 .zip 文件路径。');
+        }
+
+        // 物理路径边界核验：经 resolveRealOrNearestParent 阻断符号链接绕过 `.studio/`、`.git/` 或污染项目工作区
+        const realProjectRoot = await fsp.realpath(this.projectRoot);
+        let resolvedParent: string;
+        try {
+          resolvedParent = await resolveRealOrNearestParent(path.dirname(targetAbs));
+        } catch {
+          throw new PublishForbiddenError('无法核验导出目标目录的物理路径，已拒绝写入。');
+        }
+        if (
+          containsDotGit(targetAbs) ||
+          containsDotGit(resolvedParent) ||
+          containsStudioSegment(targetAbs) ||
+          containsStudioSegment(resolvedParent)
+        ) {
+          throw new PublishForbiddenError('禁止将静态导出包写入 .git 或 .studio 内部目录。');
+        }
+        if (isInsideRoot(resolvedParent, realProjectRoot)) {
+          throw new PublishForbiddenError(
+            '禁止将静态导出 ZIP 写入当前项目文件夹内部（会污染干净工作区），请选择项目外目录（如桌面或下载文件夹）。',
+          );
+        }
+
+        // 保存对话框返回后再次复核项目状态、需求冻结与工作区/HEAD 零漂移
+        await this.assertProjectReadyForWrite();
+        const [freezeNow, headNow, cleanNow] = await Promise.all([
+          this.queryFreezeSnapshot(),
+          G.headSha(this.projectRoot),
+          G.isClean(this.projectRoot),
+        ]);
+        if (freezeNow.reopenedDraft || !cleanNow || headNow !== liveHeadSha) {
+          throw new PublishForbiddenError('导出过程中检测到项目代码或规格状态发生变动，已中止导出并取消打标。');
+        }
+
+        try {
+          await writeWorktreeBinaryFile(targetAbs, zip.buffer);
+        } catch (err) {
+          if (err instanceof WorktreeSecurityError) {
+            throw new PublishForbiddenError(`导出目标未通过安全校验：${err.message}`);
+          }
+          throw new PublishForbiddenError('写入静态 ZIP 文件失败，请检查目标目录写入权限后重试。');
+        }
+
+        const nextTag = await this.createUniqueReleaseTagWithRetry(
+          liveHeadSha,
+          stored.value.releases.map((r) => r.releaseTag),
+        );
+
+        const archiveName = path.basename(targetAbs);
+        const iso = now.toISOString();
+        const release: PublishReleaseRecord = {
+          releaseId: createPublishReleaseId(),
+          releaseTag: nextTag,
+          commitSha: liveHeadSha,
+          bundleSha256: zip.sha256,
+          bundleFileCount: zip.entryCount,
+          bundleByteSize: zip.byteSize,
+          channel: 'static_zip',
+          cloudflareProjectName: null,
+          cloudflareDeploymentId: null,
+          deploymentDomain: null,
+          customDomain: stored.value.customDomain,
+          exportArchiveName: archiveName,
+          createdAt: iso,
         };
-        await this.commitRecordLocked(
+
+        const nextRecord: NovicePublishRecord = {
+          ...stored.value,
+          releases: [...stored.value.releases, release].slice(-200),
+          lastPreflight: preflight,
+          updatedAt: iso,
+        };
+        const saved = await this.commitRecordLocked(
           store,
           stored.revision,
-          nextBlocked,
-          'novice_publish_zip_blocked',
+          nextRecord,
+          'novice_publish_export_zip',
         );
-        throw new PublishForbiddenError(
-          preflight.blockingReasons[0] ?? '发布前检查未通过，已阻断静态 ZIP 导出。',
-        );
-      }
-
-      if (!this.pickZipSaveDestination) {
-        throw new PublishForbiddenError('当前环境未提供系统文件保存对话框，无法导出静态 ZIP 包。');
-      }
-
-      const bundle = await assembleProductionSiteBundle(this.projectRoot, {
-        siteName: demoState.siteName,
-      });
-      const zip = buildDeterministicZip(bundle.entries);
-
-      const existingTags = await G.listReleaseTags(this.projectRoot);
-      const previewNextTag = computeNextReleaseTag([
-        ...existingTags,
-        ...stored.value.releases.map((r) => r.releaseTag),
-      ]);
-      const suggestedArchiveName = `${sanitizeArchiveBase(demoState.siteName)}-${previewNextTag}.zip`;
-
-      const targetAbs = await this.pickZipSaveDestination(suggestedArchiveName);
-      if (!targetAbs) {
-        return {
-          cancelled: true,
-          state: await this.toStateView(stored, demoState),
-          release: null,
-          archive: null,
-        };
-      }
-
-      if (!path.isAbsolute(targetAbs) || targetAbs.includes('\0') || !/\.zip$/i.test(targetAbs)) {
-        throw new PublishForbiddenError('导出目标必须是合法的 .zip 文件路径。');
-      }
-
-      // 物理路径边界核验：经 resolveRealOrNearestParent 阻断符号链接绕过 `.studio/`、`.git/` 或污染项目工作区
-      const realProjectRoot = await fsp.realpath(this.projectRoot);
-      let resolvedParent: string;
-      try {
-        resolvedParent = await resolveRealOrNearestParent(path.dirname(targetAbs));
-      } catch {
-        throw new PublishForbiddenError('无法核验导出目标目录的物理路径，已拒绝写入。');
-      }
-      if (
-        containsDotGit(targetAbs) ||
-        containsDotGit(resolvedParent) ||
-        containsStudioSegment(targetAbs) ||
-        containsStudioSegment(resolvedParent)
-      ) {
-        throw new PublishForbiddenError('禁止将静态导出包写入 .git 或 .studio 内部目录。');
-      }
-      if (isInsideRoot(resolvedParent, realProjectRoot)) {
-        throw new PublishForbiddenError(
-          '禁止将静态导出 ZIP 写入当前项目文件夹内部（会污染干净工作区），请选择项目外目录（如桌面或下载文件夹）。',
-        );
-      }
-
-      // 保存对话框返回后再次复核项目状态、需求冻结与工作区/HEAD 零漂移
-      await this.assertProjectReadyForWrite();
-      const [freezeNow, headNow, cleanNow] = await Promise.all([
-        this.queryFreezeSnapshot(),
-        G.headSha(this.projectRoot),
-        G.isClean(this.projectRoot),
-      ]);
-      if (freezeNow.reopenedDraft || !cleanNow || headNow !== liveHeadSha) {
-        throw new PublishForbiddenError('导出过程中检测到项目代码或规格状态发生变动，已中止导出并取消打标。');
-      }
-
-      try {
-        await writeWorktreeBinaryFile(targetAbs, zip.buffer);
-      } catch (err) {
-        if (err instanceof WorktreeSecurityError) {
-          throw new PublishForbiddenError(`导出目标未通过安全校验：${err.message}`);
-        }
-        throw new PublishForbiddenError('写入静态 ZIP 文件失败，请检查目标目录写入权限后重试。');
-      }
-
-      const nextTag = await this.createUniqueReleaseTagWithRetry(
-        liveHeadSha,
-        stored.value.releases.map((r) => r.releaseTag),
-      );
-
-      const archiveName = path.basename(targetAbs);
-      const iso = now.toISOString();
-      const release: PublishReleaseRecord = {
-        releaseId: createPublishReleaseId(),
-        releaseTag: nextTag,
-        commitSha: liveHeadSha,
-        bundleSha256: zip.sha256,
-        bundleFileCount: zip.entryCount,
-        bundleByteSize: zip.byteSize,
-        channel: 'static_zip',
-        cloudflareProjectName: null,
-        cloudflareDeploymentId: null,
-        deploymentDomain: null,
-        customDomain: stored.value.customDomain,
-        exportArchiveName: archiveName,
-        createdAt: iso,
-      };
-
-      const nextRecord: NovicePublishRecord = {
-        ...stored.value,
-        releases: [...stored.value.releases, release].slice(-200),
-        lastPreflight: preflight,
-        updatedAt: iso,
-      };
-      const saved = await this.commitRecordLocked(
-        store,
-        stored.revision,
-        nextRecord,
-        'novice_publish_export_zip',
-      );
-      await store.appendEvent('novice_publish_static_zip_exported', {
-        recordId: this.recordId,
-        releaseId: release.releaseId,
-        releaseTag: release.releaseTag,
-        commitSha: release.commitSha,
-        bundleSha256: release.bundleSha256,
-        archiveName,
-        entryCount: zip.entryCount,
-        byteSize: zip.byteSize,
-      });
-
-      return {
-        cancelled: false,
-        state: await this.toStateView(saved, demoState),
-        release,
-        archive: {
+        await store.appendEvent('novice_publish_static_zip_exported', {
+          recordId: this.recordId,
+          releaseId: release.releaseId,
+          releaseTag: release.releaseTag,
+          commitSha: release.commitSha,
+          bundleSha256: release.bundleSha256,
           archiveName,
-          byteSize: zip.byteSize,
-          sha256: zip.sha256,
           entryCount: zip.entryCount,
-          generated404Page: bundle.generated404Page,
-        },
-      };
-    });
+          byteSize: zip.byteSize,
+        });
+
+        return {
+          cancelled: false,
+          state: await this.toStateView(saved, demoState),
+          release,
+          archive: {
+            archiveName,
+            byteSize: zip.byteSize,
+            sha256: zip.sha256,
+            entryCount: zip.entryCount,
+            generated404Page: bundle.generated404Page,
+          },
+        };
+      }),
+    );
   }
 
   async deployCloudflare(
@@ -724,139 +764,196 @@ export class PublishStore {
   ): Promise<PublishDeployCloudflareResult> {
     const parsed = validatePublishDeployInput(rawInput);
 
-    return this.withGate(async () => {
-      await this.assertDisclosureAccepted();
-      await this.assertProjectReadyForWrite();
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
+        await this.assertDisclosureAccepted();
+        await this.assertProjectReadyForWrite();
 
-      const { store, stored } = await this.loadOrCreateLocked(now);
-      const { demoState, liveHeadSha, workspaceClean, preflight } =
-        await this.evaluatePreflightLocked(now);
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const { demoState, liveHeadSha, workspaceClean, preflight } =
+          await this.evaluatePreflightLocked(now);
 
-      if (preflight.status !== 'ready' || !liveHeadSha || !workspaceClean) {
-        const nextBlocked: NovicePublishRecord = {
-          ...stored.value,
-          lastPreflight: preflight,
-          updatedAt: now.toISOString(),
+        if (preflight.status !== 'ready' || !liveHeadSha || !workspaceClean) {
+          const nextBlocked: NovicePublishRecord = {
+            ...stored.value,
+            lastPreflight: preflight,
+            updatedAt: now.toISOString(),
+          };
+          await this.commitRecordLocked(
+            store,
+            stored.revision,
+            nextBlocked,
+            'novice_publish_cf_blocked',
+          );
+          throw new PublishForbiddenError(
+            preflight.blockingReasons[0] ?? '发布前检查未通过，已阻断 Cloudflare Pages 部署。',
+          );
+        }
+
+        if (!this.cloudflareConfigStore) {
+          throw new PublishForbiddenError('尚未初始化 Cloudflare Pages 凭证保险库。');
+        }
+        const cfView = await this.cloudflareConfigStore.getView();
+        const resolvedProjectName = this.resolveEffectiveProjectName(
+          stored.value,
+          cfView,
+          parsed.projectName,
+        );
+        if (!resolvedProjectName) {
+          throw new PublishForbiddenError('尚未配置目标 Cloudflare Pages 项目名，无法执行部署。');
+        }
+        if (
+          parsed.expectedProjectName &&
+          parsed.expectedProjectName !== resolvedProjectName
+        ) {
+          throw new PublishForbiddenError(
+            `部署目标不一致：确认框展示的目标项目为「${parsed.expectedProjectName}」，但后台实际解析的目标为「${resolvedProjectName}」，已阻断部署以防误更新错误站点。`,
+          );
+        }
+
+        const creds = await this.cloudflareConfigStore.getCredentials(resolvedProjectName);
+        if (
+          creds.projectName !== resolvedProjectName ||
+          (parsed.expectedProjectName && creds.projectName !== parsed.expectedProjectName)
+        ) {
+          throw new PublishForbiddenError(
+            `实际凭证目标项目（${creds.projectName}）与用户确认的部署目标不一致，已阻断部署。`,
+          );
+        }
+
+        const contactFormEndpoint = preflight.contactFormEnabled
+          ? extractValidContactFormEndpoint(preflight.contactFormDelivery)
+          : null;
+        const bundle = await assembleProductionSiteBundle(this.projectRoot, {
+          siteName: demoState.siteName,
+          commitSha: liveHeadSha,
+          contactFormEnabled: preflight.contactFormEnabled,
+          contactFormEndpoint,
+          contactFormDelivery: preflight.contactFormDelivery,
+        });
+        const zip = buildDeterministicZip(bundle.entries);
+
+        // 打包后、外网部署前二次复核项目阻塞状态、HEAD 与工作区干净，阻断打包窗口脏代码上公网
+        await this.assertProjectReadyForWrite();
+        const [freezeNow, headNow, cleanNow] = await Promise.all([
+          this.queryFreezeSnapshot(),
+          G.headSha(this.projectRoot),
+          G.isClean(this.projectRoot),
+        ]);
+        if (freezeNow.reopenedDraft || !cleanNow || headNow !== liveHeadSha) {
+          throw new PublishForbiddenError(
+            '外网部署前检测到项目代码或规格发生变动，已中止上传以防未验收内容上线。',
+          );
+        }
+
+        const deployed = await this.cloudflareClient.deployDirectUpload(creds, bundle.entries);
+
+        // 严格区分已受理/处理中与正式上线成功：未确认 deploy 阶段成功前绝不打标或登记为已成功发布版本
+        if (deployed.deploymentOutcome !== 'succeeded') {
+          await store
+            .appendEvent('novice_publish_cloudflare_pending', {
+              recordId: this.recordId,
+              commitSha: liveHeadSha,
+              projectName: creds.projectName,
+              deploymentId: deployed.deploymentId,
+              deploymentDomain: deployed.deploymentDomain,
+              stageName: deployed.stageName,
+              stageStatus: deployed.stageStatus,
+              outcome: deployed.deploymentOutcome,
+            })
+            .catch(() => undefined);
+          throw new CloudflareDeploymentPendingError(
+            `Cloudflare Pages 已受理部署（编号 ${deployed.deploymentId}，当前阶段 ${deployed.stageName}，状态 ${deployed.stageStatus}），但尚未确认正式上线成功；暂未打 release-v* 标签或登记成功版本，请稍后在 Cloudflare 控制台核实结果。`,
+            deployed.deploymentId,
+            deployed.deploymentDomain,
+            deployed.stageName,
+            deployed.stageStatus,
+            deployed.deploymentOutcome,
+          );
+        }
+
+        // 外网部署已确认上线成功：创建唯一发布 Tag 并落盘正式发布记录
+        let nextTag: string;
+        try {
+          nextTag = await this.createUniqueReleaseTagWithRetry(
+            liveHeadSha,
+            stored.value.releases.map((r) => r.releaseTag),
+          );
+        } catch (tagErr) {
+          await store
+            .appendEvent('novice_publish_cloudflare_tag_failed', {
+              recordId: this.recordId,
+              commitSha: liveHeadSha,
+              projectName: creds.projectName,
+              deploymentId: deployed.deploymentId,
+              deploymentDomain: deployed.deploymentDomain,
+            })
+            .catch(() => undefined);
+          const partialRecord: NovicePublishRecord = {
+            ...stored.value,
+            cloudflareProjectName: creds.projectName,
+            latestDeploymentId: deployed.deploymentId,
+            latestDeploymentDomain: deployed.deploymentDomain,
+            updatedAt: now.toISOString(),
+          };
+          await this.commitRecordLocked(
+            store,
+            stored.revision,
+            partialRecord,
+            'novice_publish_cf_tag_failed_recovery',
+          ).catch(() => undefined);
+          throw tagErr;
+        }
+
+        const iso = now.toISOString();
+        const release: PublishReleaseRecord = {
+          releaseId: createPublishReleaseId(),
+          releaseTag: nextTag,
+          commitSha: liveHeadSha,
+          bundleSha256: zip.sha256,
+          bundleFileCount: zip.entryCount,
+          bundleByteSize: zip.byteSize,
+          channel: 'cloudflare_pages',
+          cloudflareProjectName: creds.projectName,
+          cloudflareDeploymentId: deployed.deploymentId,
+          deploymentDomain: deployed.deploymentDomain,
+          customDomain: stored.value.customDomain,
+          exportArchiveName: null,
+          createdAt: iso,
         };
-        await this.commitRecordLocked(
-          store,
-          stored.revision,
-          nextBlocked,
-          'novice_publish_cf_blocked',
-        );
-        throw new PublishForbiddenError(
-          preflight.blockingReasons[0] ?? '发布前检查未通过，已阻断 Cloudflare Pages 部署。',
-        );
-      }
 
-      if (!this.cloudflareConfigStore) {
-        throw new PublishForbiddenError('尚未初始化 Cloudflare Pages 凭证保险库。');
-      }
-      const creds = await this.cloudflareConfigStore.getCredentials(
-        parsed.projectName ?? stored.value.cloudflareProjectName ?? undefined,
-      );
-
-      const bundle = await assembleProductionSiteBundle(this.projectRoot, {
-        siteName: demoState.siteName,
-      });
-      const zip = buildDeterministicZip(bundle.entries);
-
-      // 打包后、外网部署前二次复核项目阻塞状态、HEAD 与工作区干净，阻断打包窗口脏代码上公网
-      await this.assertProjectReadyForWrite();
-      const [freezeNow, headNow, cleanNow] = await Promise.all([
-        this.queryFreezeSnapshot(),
-        G.headSha(this.projectRoot),
-        G.isClean(this.projectRoot),
-      ]);
-      if (freezeNow.reopenedDraft || !cleanNow || headNow !== liveHeadSha) {
-        throw new PublishForbiddenError(
-          '外网部署前检测到项目代码或规格发生变动，已中止上传以防未验收内容上线。',
-        );
-      }
-
-      const deployed = await this.cloudflareClient.deployDirectUpload(creds, bundle.entries);
-
-      // 外网部署已生效：若后续打标竞争则重试计算新 Tag；若极端本地故障仍先记录 deploymentId 防孤儿部署
-      let nextTag: string;
-      try {
-        nextTag = await this.createUniqueReleaseTagWithRetry(
-          liveHeadSha,
-          stored.value.releases.map((r) => r.releaseTag),
-        );
-      } catch (tagErr) {
-        await store
-          .appendEvent('novice_publish_cloudflare_tag_failed', {
-            recordId: this.recordId,
-            commitSha: liveHeadSha,
-            projectName: creds.projectName,
-            deploymentId: deployed.deploymentId,
-            deploymentDomain: deployed.deploymentDomain,
-          })
-          .catch(() => undefined);
-        const partialRecord: NovicePublishRecord = {
+        const nextRecord: NovicePublishRecord = {
           ...stored.value,
           cloudflareProjectName: creds.projectName,
           latestDeploymentId: deployed.deploymentId,
           latestDeploymentDomain: deployed.deploymentDomain,
-          updatedAt: now.toISOString(),
+          releases: [...stored.value.releases, release].slice(-200),
+          lastPreflight: preflight,
+          updatedAt: iso,
         };
-        await this.commitRecordLocked(
+        const saved = await this.commitRecordLocked(
           store,
           stored.revision,
-          partialRecord,
-          'novice_publish_cf_tag_failed_recovery',
-        ).catch(() => undefined);
-        throw tagErr;
-      }
+          nextRecord,
+          'novice_publish_deploy_cloudflare',
+        );
+        await store.appendEvent('novice_publish_cloudflare_deployed', {
+          recordId: this.recordId,
+          releaseId: release.releaseId,
+          releaseTag: release.releaseTag,
+          commitSha: release.commitSha,
+          bundleSha256: release.bundleSha256,
+          projectName: creds.projectName,
+          deploymentId: deployed.deploymentId,
+          deploymentDomain: deployed.deploymentDomain,
+        });
 
-      const iso = now.toISOString();
-      const release: PublishReleaseRecord = {
-        releaseId: createPublishReleaseId(),
-        releaseTag: nextTag,
-        commitSha: liveHeadSha,
-        bundleSha256: zip.sha256,
-        bundleFileCount: zip.entryCount,
-        bundleByteSize: zip.byteSize,
-        channel: 'cloudflare_pages',
-        cloudflareProjectName: creds.projectName,
-        cloudflareDeploymentId: deployed.deploymentId,
-        deploymentDomain: deployed.deploymentDomain,
-        customDomain: stored.value.customDomain,
-        exportArchiveName: null,
-        createdAt: iso,
-      };
-
-      const nextRecord: NovicePublishRecord = {
-        ...stored.value,
-        cloudflareProjectName: creds.projectName,
-        latestDeploymentId: deployed.deploymentId,
-        latestDeploymentDomain: deployed.deploymentDomain,
-        releases: [...stored.value.releases, release].slice(-200),
-        lastPreflight: preflight,
-        updatedAt: iso,
-      };
-      const saved = await this.commitRecordLocked(
-        store,
-        stored.revision,
-        nextRecord,
-        'novice_publish_deploy_cloudflare',
-      );
-      await store.appendEvent('novice_publish_cloudflare_deployed', {
-        recordId: this.recordId,
-        releaseId: release.releaseId,
-        releaseTag: release.releaseTag,
-        commitSha: release.commitSha,
-        bundleSha256: release.bundleSha256,
-        projectName: creds.projectName,
-        deploymentId: deployed.deploymentId,
-        deploymentDomain: deployed.deploymentDomain,
-      });
-
-      return {
-        state: await this.toStateView(saved, demoState),
-        release,
-      };
-    });
+        return {
+          state: await this.toStateView(saved, demoState),
+          release,
+        };
+      }),
+    );
   }
 
   async rollbackRelease(
@@ -865,7 +962,8 @@ export class PublishStore {
   ): Promise<PublishRollbackResult> {
     const parsed = validatePublishRollbackInput(rawInput);
 
-    return this.withGate(async () => {
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const cur = stored.value;
 
@@ -991,6 +1089,7 @@ export class PublishStore {
         deploymentDomain: rolled.deploymentDomain,
         state: await this.toStateView(saved),
       };
-    });
+    }),
+    );
   }
 }

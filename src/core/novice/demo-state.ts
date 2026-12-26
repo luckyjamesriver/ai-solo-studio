@@ -979,6 +979,7 @@ async function readSafeProjectTextFile(
 
 async function collectSiteFilesForStaticChecks(
   projectRoot: string,
+  allowedRelPaths?: ReadonlySet<string>,
 ): Promise<{
   realRoot: string;
   files: { rel: string; ext: string; content: string }[];
@@ -1015,6 +1016,7 @@ async function collectSiteFilesForStaticChecks(
         if (!realChild || realChild !== childAbs || !isInsideRoot(realChild, realRoot)) continue;
         await visit(childAbs, depth + 1);
       } else if (entry.isFile()) {
+        if (allowedRelPaths && !allowedRelPaths.has(rel)) continue;
         if (rel === 'package-lock.json') continue;
         const ext = path.extname(entry.name).toLowerCase();
         if (!SITE_SCAN_EXTS.has(ext) && entry.name !== 'LICENSE') continue;
@@ -1041,8 +1043,12 @@ export interface StaticSiteInspectionResult {
 
 export async function runStaticSiteInspection(
   projectRoot: string,
+  opts: { allowedRelPaths?: ReadonlySet<string> } = {},
 ): Promise<StaticSiteInspectionResult> {
-  const { files, limitExceeded } = await collectSiteFilesForStaticChecks(projectRoot);
+  const { files, limitExceeded } = await collectSiteFilesForStaticChecks(
+    projectRoot,
+    opts.allowedRelPaths,
+  );
   const a11yIssues: A11yIssue[] = [];
   const secretFindings: SecretScanFinding[] = [];
   let htmlFileCount = 0;

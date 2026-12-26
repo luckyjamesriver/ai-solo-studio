@@ -282,6 +282,7 @@ interface PublishDnsProbeInput {
 interface PublishDeployInput {
   confirmDeploy: boolean;
   projectName?: string;
+  expectedProjectName?: string;
 }
 
 interface PublishRollbackInput {

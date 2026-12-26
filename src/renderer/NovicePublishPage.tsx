@@ -178,10 +178,18 @@ export function NovicePublishPage({
   );
   const preflightReady = state?.lastPreflight?.status === 'ready';
   const canExportZip = gateUnlocked && preflightReady && !busy;
+  /** 单一规范解析部署目标项目名：输入框非空时优先，否则回落后端已解析的本项目目标（与后端 PublishStore 口径完全一致） */
+  const resolvedDeployProjectName = (
+    cfProjectInput.trim() ||
+    state?.cloudflareProjectName ||
+    state?.cloudflareConfig.projectName ||
+    ''
+  ).toLowerCase();
   const cfDeployEligible =
     gateUnlocked &&
     preflightReady &&
     Boolean(state?.cloudflareConfig.available) &&
+    Boolean(resolvedDeployProjectName) &&
     disclosureAccepted;
   const canDeployCloudflare = cfDeployEligible && !busy;
 
@@ -213,7 +221,9 @@ export function NovicePublishPage({
     setLastRollbackResult(null);
     if (initialState !== null) {
       setCfAccountInput(initialState.cloudflareConfig.accountId);
-      setCfProjectInput(initialState.cloudflareConfig.projectName);
+      setCfProjectInput(
+        initialState.cloudflareProjectName ?? initialState.cloudflareConfig.projectName,
+      );
       applyLoadedState(initialState);
       setLoading(false);
       return;
@@ -313,7 +323,8 @@ export function NovicePublishPage({
   };
 
   const handleConfirmDeployCloudflare = async () => {
-    if (!effectiveProjectId || !cfConfirmChecked || !cfDeployEligible) return;
+    if (!effectiveProjectId || !cfConfirmChecked || !cfDeployEligible || !resolvedDeployProjectName) return;
+    const confirmedTarget = resolvedDeployProjectName;
     await runGuardedPublishAction({
       busyRef,
       seqRef,
@@ -325,7 +336,8 @@ export function NovicePublishPage({
       run: () =>
         studio().publishDeployCloudflare(effectiveProjectId, {
           confirmDeploy: true,
-          ...(cfProjectInput.trim() ? { projectName: cfProjectInput.trim() } : {}),
+          projectName: confirmedTarget,
+          expectedProjectName: confirmedTarget,
         }),
       onSuccess: (res) => {
         setState(res.state);
@@ -390,7 +402,7 @@ export function NovicePublishPage({
 
   const handleProbeDns = async (opts: { customDomain?: string; checkHttps: boolean }) => {
     if (!effectiveProjectId) return;
-    const targetProjectName = state?.cloudflareProjectName ?? (cfProjectInput.trim() || undefined);
+    const targetProjectName = resolvedDeployProjectName || undefined;
     await runGuardedPublishAction({
       busyRef,
       seqRef,
@@ -749,7 +761,7 @@ export function NovicePublishPage({
                     <div className="box wbox stack" data-testid="publish-cf-confirm-panel">
                       <strong>二次确认：即将向公网 Cloudflare Pages 上传站点静态产物</strong>
                       <p className="muted">
-                        目标项目：<code>{cfProjectInput.trim() || state.cloudflareConfig.projectName}</code>
+                        目标项目：<code data-testid="publish-cf-confirm-target">{resolvedDeployProjectName}</code>
                         。发布完成后会自动在当前干净版本创建递增 <code>release-v*</code> Git 保存点。
                       </p>
                       <label className="row" htmlFor="publish-cf-confirm-checkbox" style={{ marginTop: 0 }}>

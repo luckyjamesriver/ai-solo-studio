@@ -4300,7 +4300,7 @@ describe('阶段 N4B：新手受控发布工作台、Pre-flight、静态 ZIP 导
           primaryDevices: ['mobile', 'desktop'],
           coreUserJourney: '首页浏览精选画廊 → 查看拍摄套餐 → 填写留言表单咨询档期',
           contactFormEnabled: true,
-          contactFormDelivery: '通过 Formspree 转发至 studio@example.com',
+          contactFormDelivery: '通过 Formspree 转发至 studio@example.com（https://formspree.io/f/mphotodemo）',
           involvesTransactionsOrAdmin: false,
         },
         step3: {

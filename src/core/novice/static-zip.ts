@@ -4,7 +4,9 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
+import * as G from '../git/git.js';
 import { scanContentForSecrets } from './demo-state.js';
+import { extractValidContactFormEndpoint } from './publish-state.js';
 
 export class StaticBundleSecurityError extends Error {
   constructor(message: string) {
@@ -135,10 +137,14 @@ function extractSiteTitleFromIndexHtml(html: string): string {
  * 生产态 HTML 副本收敛（作用于全部 `.html` / `.htm` 内存打包副本，绝不修改工作区文件）：
  * - 移除本地预览专用顶部阶段提示条（`<aside class="honesty-banner" ...>...</aside>`）；
  * - 移除 `<title>` 中的本地预览阶段徽标后缀；
- * - 移除 `<html data-demo-stage="...">` 预览阶段属性并将本地预览提示文案收敛为干净生产态。
+ * - 移除 `<html data-demo-stage="...">` 预览阶段属性并将本地预览提示文案收敛为干净生产态；
+ * - 若启用留言表单且提供真实 HTTPS 投递接口，则为 `<form id="studio-contact-form">` 绑定真实 action/method 与生产态提交文案。
  */
-export function sanitizeHtmlForProductionBundle(html: string): string {
-  return html
+export function sanitizeHtmlForProductionBundle(
+  html: string,
+  opts: { contactFormEnabled?: boolean; contactFormEndpoint?: string | null } = {},
+): string {
+  let out = html
     .replace(/\s+data-demo-stage=["'][^"']*["']/gi, '')
     .replace(
       /<aside\b[^>]*class=["'][^"']*\bhonesty-banner\b[^"']*["'][^>]*>[\s\S]*?<\/aside>\s*/gi,
@@ -156,6 +162,152 @@ export function sanitizeHtmlForProductionBundle(html: string): string {
       /当前处于【真实预览稿】阶段：按已冻结方案，本站定位为纯静态信息展示，不开启在线表单收集，仅展示明确联系方式说明。/gu,
       '本站为信息展示站点，请通过公示渠道直接联系。',
     );
+
+  if (opts.contactFormEnabled && opts.contactFormEndpoint) {
+    const safeEndpoint = escapeHtml(opts.contactFormEndpoint);
+    out = out.replace(
+      /<form\b([^>]*\bid=["']studio-contact-form["'][^>]*)>/i,
+      (_match, attrs: string) => {
+        const cleanedAttrs = attrs
+          .replace(/\s+action=["'][^"']*["']/gi, '')
+          .replace(/\s+method=["'][^"']*["']/gi, '')
+          .replace(/\s+data-delivery-endpoint=["'][^"']*["']/gi, '')
+          .replace(/\s+data-form-mode=["'][^"']*["']/gi, '');
+        return `<form${cleanedAttrs} action="${safeEndpoint}" method="POST" data-form-mode="production_delivery" data-delivery-endpoint="${safeEndpoint}">`;
+      },
+    );
+    out = out.replace(/验证留言提交（明确去向预览）/gu, '发送留言');
+  }
+  return out;
+}
+
+/**
+ * 生产态 `app.js` 合成（仅作用于内存发布包，绝不修改本地工作区文件）：
+ * - 保留移动端导航菜单交互；
+ * - 若站点启用留言表单，则注入真实的 HTTPS `fetch(..., { method: 'POST' })` 投递逻辑；
+ *   仅在服务端返回 HTTP 2xx（`res.ok`）确认接收成功后才清空表单，任何网络错误或非 2xx 均保留用户输入。
+ */
+export function synthesizeProductionAppJs(
+  sourceJs: string,
+  opts: {
+    contactFormEnabled: boolean;
+    contactFormEndpoint?: string | null;
+    contactFormDelivery?: string;
+  },
+): string {
+  if (!opts.contactFormEnabled) {
+    return sourceJs;
+  }
+  const validEndpoint = opts.contactFormEndpoint
+    ? extractValidContactFormEndpoint(opts.contactFormEndpoint)
+    : null;
+  if (!validEndpoint) {
+    throw new StaticBundleSecurityError(
+      '站点启用了留言表单但缺少合法的 HTTPS 投递网关地址，拒绝生成无法实际发送留言的正式发布包。',
+    );
+  }
+  const deliveryLabel = (opts.contactFormDelivery ?? validEndpoint).trim();
+  return `// 生产态静态展示站交互脚本（由受控发布流水线合成真实留言表单投递逻辑）
+(function () {
+  const DELIVERY_ENDPOINT = ${JSON.stringify(validEndpoint)};
+  const DELIVERY_LABEL = ${JSON.stringify(deliveryLabel)};
+
+  const menuBtn = document.getElementById('mobile-menu-toggle');
+  const navList = document.getElementById('primary-nav-list');
+  if (menuBtn && navList) {
+    menuBtn.addEventListener('click', function () {
+      const expanded = menuBtn.getAttribute('aria-expanded') === 'true';
+      menuBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+      navList.classList.toggle('is-open', !expanded);
+    });
+  }
+
+  const form = document.getElementById('studio-contact-form');
+  const feedback = document.getElementById('form-feedback');
+  const submitBtn = document.getElementById('contact-submit-btn');
+
+  if (!form || !feedback) return;
+
+  let submitting = false;
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (submitting) return;
+
+    const nameInput = document.getElementById('visitor-name');
+    const contactInput = document.getElementById('visitor-contact');
+    const messageInput = document.getElementById('visitor-message');
+
+    const visitorName = nameInput && 'value' in nameInput ? String(nameInput.value).trim() : '';
+    const visitorContact = contactInput && 'value' in contactInput ? String(contactInput.value).trim() : '';
+    const visitorMessage = messageInput && 'value' in messageInput ? String(messageInput.value).trim() : '';
+
+    if (!visitorName || !visitorContact || !visitorMessage) {
+      feedback.textContent = '请先完整填写称呼、回访联系方式与咨询内容。';
+      return;
+    }
+
+    const endpoint =
+      (form.getAttribute && (form.getAttribute('data-delivery-endpoint') || form.getAttribute('action'))) ||
+      DELIVERY_ENDPOINT;
+
+    if (!endpoint || !/^https:\\/\\//i.test(endpoint)) {
+      feedback.textContent = '留言投递地址未正确配置，你填写的内容已保留，请联系站点负责人。';
+      return;
+    }
+
+    if (typeof fetch !== 'function') {
+      feedback.textContent = '当前浏览环境不支持异步发送留言，你填写的内容已保留。';
+      return;
+    }
+
+    submitting = true;
+    if (submitBtn && 'disabled' in submitBtn) submitBtn.disabled = true;
+    feedback.textContent = '正在发送留言，请稍候…';
+
+    Promise.resolve()
+      .then(function () {
+        return fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            name: visitorName,
+            contact: visitorContact,
+            message: visitorMessage,
+            visitorName: visitorName,
+            visitorContact: visitorContact,
+            visitorMessage: visitorMessage,
+            source: DELIVERY_LABEL,
+          }),
+        });
+      })
+      .then(function (response) {
+        if (response && response.ok) {
+          feedback.textContent = '留言已发送成功，我们会尽快通过你留下的联系方式回访。';
+          if (typeof form.reset === 'function') {
+            form.reset();
+          }
+          return;
+        }
+        const statusCode = response && typeof response.status === 'number' ? response.status : 0;
+        feedback.textContent =
+          '留言发送失败（服务端返回状态 ' +
+          statusCode +
+          '），你填写的内容已保留，请稍后重试。';
+      })
+      .catch(function () {
+        feedback.textContent = '网络异常，留言未能发送，你填写的内容已保留，请检查网络后重试。';
+      })
+      .then(function () {
+        submitting = false;
+        if (submitBtn && 'disabled' in submitBtn) submitBtn.disabled = false;
+      });
+  });
+})();
+`;
 }
 
 /**
@@ -251,102 +403,222 @@ async function readSafeStaticFile(
   }
 }
 
+export interface AssembleProductionBundleOptions {
+  siteName?: string;
+  /** 指定已验收提交 SHA：若项目为 Git 仓库，严格只打包该提交中的已跟踪静态文件，杜绝 .gitignore 与未提交草稿混入 */
+  commitSha?: string;
+  /** 站点是否启用了留言表单 */
+  contactFormEnabled?: boolean;
+  /** 经校验的 HTTPS 留言表单投递端点 */
+  contactFormEndpoint?: string | null;
+  /** 留言接收方式可读说明 */
+  contactFormDelivery?: string;
+}
+
+function isIncludedBundleRelativePath(relPath: string): { contentType: string; isLicense: boolean; ext: string } | null {
+  const segments = relPath.split('/');
+  if (segments.length === 0 || segments.length - 1 > MAX_BUNDLE_DEPTH) {
+    if (segments.length - 1 > MAX_BUNDLE_DEPTH) {
+      throw new StaticBundleSecurityError('站点目录嵌套层级超出打包安全上限。');
+    }
+    return null;
+  }
+  if (segments.some((s) => !s || s === '.' || s === '..' || s.startsWith('.'))) {
+    return null;
+  }
+  const topDir = segments.length > 1 ? segments[0]!.toLowerCase() : null;
+  if (topDir && IGNORED_PROJECT_DIRS.has(topDir)) {
+    return null;
+  }
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (IGNORED_PROJECT_DIRS.has(segments[i]!.toLowerCase())) {
+      return null;
+    }
+  }
+  const baseName = segments[segments.length - 1]!;
+  if (segments.length === 1 && (IGNORED_ROOT_FILES.has(baseName) || IGNORED_ROOT_CONFIG_RE.test(baseName))) {
+    return null;
+  }
+  const ext = path.extname(baseName).toLowerCase();
+  const isLicense = segments.length === 1 && baseName === 'LICENSE';
+  const contentType = isLicense
+    ? 'text/plain; charset=utf-8'
+    : ALLOWED_STATIC_EXT_MIME[ext];
+  if (!contentType) return null;
+  return { contentType, isLicense, ext };
+}
+
 /**
  * 从项目根目录安全组装生产态静态发布包：
- * - 逐级 `lstat` + `O_NOFOLLOW` + 拒绝符号链接与硬链接 + 仅白名单静态扩展名与 `LICENSE`；
- * - 内存中将全部 `.html`/`.htm` 页面收敛为干净生产态（绝不篡改工作区文件）；
- * - 缺失 `404.html` 时确定性生成零外链离线 `404.html`（受同等文件数与 50MB 上限约束）；
- * - 打包前对全部文本产物执行 `scanContentForSecrets` 纵深防御校验。
+ * - 在 Git 仓库中严格只收录已验收提交（`git ls-tree`）内的已跟踪文件，彻底阻断 `.gitignore` 忽略文件与私人草稿混入；
+ * - 同时拦截工作区非忽略路径中的恶意符号链接与硬链接，逐级 `lstat` + `O_NOFOLLOW` + 物理路径边界校验；
+ * - 内存中将全部 `.html`/`.htm` 收敛为生产态，并对启用留言表单的站点在内存中合成真实 HTTPS 投递脚本（绝不篡改工作区文件）；
+ * - 缺失 `404.html` 时确定性生成零外链离线 `404.html`，并对全部文本产物执行 `scanContentForSecrets` 纵深防御校验。
  */
 export async function assembleProductionSiteBundle(
   projectRoot: string,
-  opts: { siteName?: string } = {},
+  opts: AssembleProductionBundleOptions = {},
 ): Promise<AssembledSiteBundle> {
   const realRoot = await fsp.realpath(projectRoot);
   const collected: StaticBundleEntry[] = [];
   let totalRawBytes = 0;
 
-  const visit = async (dirAbs: string, depth: number): Promise<void> => {
-    if (depth > MAX_BUNDLE_DEPTH) {
-      throw new StaticBundleSecurityError('站点目录嵌套层级超出打包安全上限。');
+  const validatedFormEndpoint =
+    opts.contactFormEnabled && opts.contactFormEndpoint
+      ? extractValidContactFormEndpoint(opts.contactFormEndpoint)
+      : null;
+  if (opts.contactFormEnabled && !validatedFormEndpoint) {
+    throw new StaticBundleSecurityError(
+      '启用留言表单的站点缺少合法的 HTTPS 表单投递地址，已阻断组装发布产物包。',
+    );
+  }
+
+  const addFileEntry = async (
+    safeRel: string,
+    childAbs: string,
+    meta: { contentType: string; isLicense: boolean; ext: string },
+  ): Promise<void> => {
+    if (collected.length >= MAX_BUNDLE_FILES) {
+      throw new StaticBundleSecurityError(`静态产物文件数超出上限（${MAX_BUNDLE_FILES}）。`);
     }
-    const dirEntries = await fsp.readdir(dirAbs, { withFileTypes: true });
-    dirEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    let buf = await readSafeStaticFile(realRoot, childAbs, safeRel);
 
-    for (const entry of dirEntries) {
-      const name = entry.name;
-      if (name.startsWith('.')) continue;
-      if (depth === 0 && IGNORED_PROJECT_DIRS.has(name.toLowerCase()) && entry.isDirectory()) {
-        continue;
-      }
-      if (
-        depth === 0 &&
-        entry.isFile() &&
-        (IGNORED_ROOT_FILES.has(name) || IGNORED_ROOT_CONFIG_RE.test(name))
-      ) {
-        continue;
-      }
-
-      const childAbs = path.join(dirAbs, name);
-      const relPath = path.relative(realRoot, childAbs).split(path.sep).join('/');
-
-      const st = await fsp.lstat(childAbs);
-      if (st.isSymbolicLink()) {
-        throw new StaticBundleSecurityError(`拒绝打包符号链接路径：${relPath}`);
-      }
-
-      if (st.isDirectory()) {
-        if (IGNORED_PROJECT_DIRS.has(name.toLowerCase())) continue;
-        const realDir = await fsp.realpath(childAbs);
-        if (realDir !== childAbs || !isInsideRoot(realDir, realRoot) || containsDotGit(realDir)) {
-          throw new StaticBundleSecurityError(`拒绝打包越界目录：${relPath}`);
-        }
-        await visit(childAbs, depth + 1);
-        continue;
-      }
-
-      if (!st.isFile()) {
-        throw new StaticBundleSecurityError(`拒绝打包非普通文件节点：${relPath}`);
-      }
-
-      const ext = path.extname(name).toLowerCase();
-      const isLicense = depth === 0 && name === 'LICENSE';
-      const contentType = isLicense
-        ? 'text/plain; charset=utf-8'
-        : ALLOWED_STATIC_EXT_MIME[ext];
-      if (!contentType) continue;
-
-      if (collected.length >= MAX_BUNDLE_FILES) {
-        throw new StaticBundleSecurityError(`静态产物文件数超出上限（${MAX_BUNDLE_FILES}）。`);
-      }
-
-      const safeRel = assertSafeRelativeZipPath(relPath);
-      let buf = await readSafeStaticFile(realRoot, childAbs, safeRel);
-
-      if (ext === '.html' || ext === '.htm') {
-        const cleaned = sanitizeHtmlForProductionBundle(buf.toString('utf8'));
-        buf = Buffer.from(cleaned, 'utf8');
-      }
-
-      if (isLicense || TEXT_SCAN_EXTS.has(ext)) {
-        const secretHits = scanContentForSecrets(buf.toString('utf8'), safeRel);
-        if (secretHits.length > 0) {
-          throw new StaticBundleSecurityError(
-            `打包拦截：在 ${safeRel} 中检测到疑似明文密钥或敏感凭证，已拒绝生成发布包。`,
-          );
-        }
-      }
-
-      totalRawBytes += buf.length;
-      if (totalRawBytes > MAX_TOTAL_BUNDLE_BYTES) {
-        throw new StaticBundleSecurityError('静态产物总大小超出 50MB 安全上限。');
-      }
-
-      collected.push({ relativePath: safeRel, content: buf, contentType });
+    if (meta.ext === '.html' || meta.ext === '.htm') {
+      const cleaned = sanitizeHtmlForProductionBundle(buf.toString('utf8'), {
+        ...(opts.contactFormEnabled !== undefined ? { contactFormEnabled: opts.contactFormEnabled } : {}),
+        ...(validatedFormEndpoint ? { contactFormEndpoint: validatedFormEndpoint } : {}),
+      });
+      buf = Buffer.from(cleaned, 'utf8');
+    } else if (safeRel === 'app.js' && opts.contactFormEnabled) {
+      const prodJs = synthesizeProductionAppJs(buf.toString('utf8'), {
+        contactFormEnabled: true,
+        contactFormEndpoint: validatedFormEndpoint,
+        ...(opts.contactFormDelivery ? { contactFormDelivery: opts.contactFormDelivery } : {}),
+      });
+      buf = Buffer.from(prodJs, 'utf8');
     }
+
+    if (meta.isLicense || TEXT_SCAN_EXTS.has(meta.ext)) {
+      const secretHits = scanContentForSecrets(buf.toString('utf8'), safeRel);
+      if (secretHits.length > 0) {
+        throw new StaticBundleSecurityError(
+          `打包拦截：在 ${safeRel} 中检测到疑似明文密钥或敏感凭证，已拒绝生成发布包。`,
+        );
+      }
+    }
+
+    totalRawBytes += buf.length;
+    if (totalRawBytes > MAX_TOTAL_BUNDLE_BYTES) {
+      throw new StaticBundleSecurityError('静态产物总大小超出 50MB 安全上限。');
+    }
+
+    collected.push({ relativePath: safeRel, content: buf, contentType: meta.contentType });
   };
 
-  await visit(realRoot, 0);
+  const isGitRepo = await G.isRepo(realRoot).catch(() => false);
+  if (isGitRepo) {
+    const targetRev = opts.commitSha ?? 'HEAD';
+    const currentHead = await G.headSha(realRoot);
+    if (opts.commitSha && currentHead !== opts.commitSha) {
+      throw new StaticBundleSecurityError(
+        `打包目标提交（${opts.commitSha.slice(0, 7)}）与当前项目 HEAD（${currentHead.slice(0, 7)}）不一致，已阻断打包。`,
+      );
+    }
+
+    // 纵深防线：检测非忽略的未提交路径中是否存在符号链接或（当指定 commitSha 时）脏文件
+    const dirty = await G.dirtyFiles(realRoot);
+    for (const rel of dirty) {
+      const norm = rel.split(path.sep).join('/');
+      if (norm.startsWith('.')) continue;
+      const top = norm.split('/')[0]?.toLowerCase() ?? '';
+      if (IGNORED_PROJECT_DIRS.has(top)) continue;
+      const abs = path.join(realRoot, norm);
+      const st = await fsp.lstat(abs).catch(() => null);
+      if (st?.isSymbolicLink()) {
+        throw new StaticBundleSecurityError(`拒绝打包符号链接路径：${norm}`);
+      }
+    }
+    if (opts.commitSha && dirty.length > 0) {
+      throw new StaticBundleSecurityError('主项目存在未提交改动，拒绝组装正式发布包。');
+    }
+
+    // 严格仅从指定已验收提交的 Git 跟踪文件清单中收集静态站点产物（完全排除 .gitignore 忽略文件与未提交私人草稿）
+    const trackedPaths = (await G.listTrackedPathsAtCommit(realRoot, targetRev)).sort();
+    for (const rawRel of trackedPaths) {
+      const norm = rawRel.split(path.sep).join('/');
+      const meta = isIncludedBundleRelativePath(norm);
+      if (!meta) continue;
+      const safeRel = assertSafeRelativeZipPath(norm);
+      const childAbs = path.join(realRoot, safeRel);
+      // 逐级检查父目录不含符号链接且位于项目物理根内
+      const parts = safeRel.split('/');
+      let curDir = realRoot;
+      for (let i = 0; i < parts.length - 1; i++) {
+        curDir = path.join(curDir, parts[i]!);
+        const dirSt = await fsp.lstat(curDir);
+        if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+          throw new StaticBundleSecurityError(`拒绝打包符号链接或非法目录路径：${safeRel}`);
+        }
+        const realDir = await fsp.realpath(curDir);
+        if (realDir !== curDir || !isInsideRoot(realDir, realRoot) || containsDotGit(realDir)) {
+          throw new StaticBundleSecurityError(`拒绝打包越界目录：${safeRel}`);
+        }
+      }
+      await addFileEntry(safeRel, childAbs, meta);
+    }
+  } else {
+    const visit = async (dirAbs: string, depth: number): Promise<void> => {
+      if (depth > MAX_BUNDLE_DEPTH) {
+        throw new StaticBundleSecurityError('站点目录嵌套层级超出打包安全上限。');
+      }
+      const dirEntries = await fsp.readdir(dirAbs, { withFileTypes: true });
+      dirEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+      for (const entry of dirEntries) {
+        const name = entry.name;
+        if (name.startsWith('.')) continue;
+        if (depth === 0 && IGNORED_PROJECT_DIRS.has(name.toLowerCase()) && entry.isDirectory()) {
+          continue;
+        }
+        if (
+          depth === 0 &&
+          entry.isFile() &&
+          (IGNORED_ROOT_FILES.has(name) || IGNORED_ROOT_CONFIG_RE.test(name))
+        ) {
+          continue;
+        }
+
+        const childAbs = path.join(dirAbs, name);
+        const relPath = path.relative(realRoot, childAbs).split(path.sep).join('/');
+
+        const st = await fsp.lstat(childAbs);
+        if (st.isSymbolicLink()) {
+          throw new StaticBundleSecurityError(`拒绝打包符号链接路径：${relPath}`);
+        }
+
+        if (st.isDirectory()) {
+          if (IGNORED_PROJECT_DIRS.has(name.toLowerCase())) continue;
+          const realDir = await fsp.realpath(childAbs);
+          if (realDir !== childAbs || !isInsideRoot(realDir, realRoot) || containsDotGit(realDir)) {
+            throw new StaticBundleSecurityError(`拒绝打包越界目录：${relPath}`);
+          }
+          await visit(childAbs, depth + 1);
+          continue;
+        }
+
+        if (!st.isFile()) {
+          throw new StaticBundleSecurityError(`拒绝打包非普通文件节点：${relPath}`);
+        }
+
+        const meta = isIncludedBundleRelativePath(relPath);
+        if (!meta) continue;
+        const safeRel = assertSafeRelativeZipPath(relPath);
+        await addFileEntry(safeRel, childAbs, meta);
+      }
+    };
+
+    await visit(realRoot, 0);
+  }
 
   const indexEntry = collected.find((e) => e.relativePath === 'index.html');
   if (!indexEntry) {

@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { StaleRunError, StateConflictError, WriterLockedError, type OpenOptions } from '../persistence/index.js';
 import * as G from '../git/git.js';
+import { isProjectWriteLocked } from '../git/project-lock.js';
 import { GitError } from '../git/git.js';
 import { MESSAGES } from '../task/messages.js';
 import { buildPreviews, buildSingleFilePreview, PREVIEW_LIMITS, type ChangePreview } from '../acceptance/snippets.js';
@@ -247,7 +248,7 @@ export class TaskController {
       listTasks: () => this.listTasksRaw(),
       getSandboxRunner: () => this.r().resolveProjectSandboxRunner(),
       checkProjectBlockingReason: async () => {
-        if (await this.hasRunningTasks()) {
+        if ((await this.hasActiveTaskOperations()) || this.publish?.hasActiveOperations()) {
           return MESSAGES.busy;
         }
         const tasks = await this.listTasksRaw();
@@ -331,7 +332,7 @@ export class TaskController {
       getDemoState: () => this.demoStore().getState(),
       reconcileDemoAfterCodeRollback: () => this.demoStore().getState(),
       checkProjectBlockingReason: async () => {
-        if (await this.hasRunningTasks()) {
+        if ((await this.hasActiveTaskOperations()) || this.demo?.hasActiveOperations()) {
           return MESSAGES.busy;
         }
         const tasks = await this.listTasksRaw();
@@ -432,12 +433,19 @@ export class TaskController {
     return this.r().store.list();
   }
 
-  /** 是否仍有任务在施工、讨论或保存/撤销/放弃等独占操作中。 */
-  async hasRunningTasks(): Promise<boolean> {
+  /** 是否有普通任务正在施工、讨论或保存/撤销/放弃中（不含 Demo/Publish 自身门控调用）。 */
+  private async hasActiveTaskOperations(): Promise<boolean> {
     if (this.active.size > 0 || this.ops.size > 0) return true;
     await this.ready();
     const tasks = await this.r().store.list();
     return tasks.some((t) => t.state === 'running' || this.r().isBusy(t.id) || this.d().isRunning(t.id));
+  }
+
+  /** 是否仍有任务在施工、讨论、Demo/发布流水线或保存/撤销/放弃等独占操作中（用于阻止关闭项目）。 */
+  async hasRunningTasks(): Promise<boolean> {
+    if (this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
+    if (await isProjectWriteLocked(this.o.repo)) return true;
+    return this.hasActiveTaskOperations();
   }
 
   private async view(t: Task): Promise<TaskView> {

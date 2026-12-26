@@ -133,7 +133,7 @@ async function prepareCandidateProject(opts: {
       coreUserJourney: '首页画廊 → 套餐说明 → 填写档期留言',
       contactFormEnabled,
       contactFormDelivery: contactFormEnabled
-        ? 'Formspree 转发至 studio@example.com'
+        ? 'Formspree 转发至 studio@example.com（https://formspree.io/f/mphotodemo）'
         : '',
       involvesTransactionsOrAdmin: false,
       transactionOrAdminNote: '',

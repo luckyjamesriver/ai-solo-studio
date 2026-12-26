@@ -173,6 +173,18 @@ export class DemoStore {
   private readonly recordId: string;
   private gate: Promise<void> = Promise.resolve();
   private disposed = false;
+  private activeOperations = 0;
+
+  hasActiveOperations(): boolean {
+    return this.activeOperations > 0;
+  }
+
+  private trackActiveOperation<T>(fn: () => Promise<T>): Promise<T> {
+    this.activeOperations += 1;
+    return fn().finally(() => {
+      this.activeOperations -= 1;
+    });
+  }
 
   constructor(opts: DemoStoreOptions) {
     this.projectRoot = opts.projectRoot;
@@ -457,7 +469,8 @@ export class DemoStore {
 
   async bootstrap(rawInput?: unknown, now: Date = new Date()): Promise<NoviceDemoStateView> {
     const parsedInput = validateDemoBootstrapInput(rawInput);
-    return this.withGate(() =>
+    return this.trackActiveOperation(() =>
+      this.withGate(() =>
       withProjectWriteLock(this.projectRoot, async () => {
         await this.assertProjectReadyForWrite();
         const freezeSnap = await this.queryFreezeSnapshot();
@@ -557,7 +570,7 @@ export class DemoStore {
         });
         return this.toStateView(saved);
       }),
-    );
+    ));
   }
 
   async startPreview(now: Date = new Date()): Promise<DemoPreviewView> {
