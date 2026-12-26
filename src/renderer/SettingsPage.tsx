@@ -1,16 +1,13 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type {
-  ApiProviderPreset,
   BudgetGuardPatch,
   BudgetGuardStatus,
   ChiefRoleChoice,
   DisclosureState,
   GlobalAiSettingsView,
   HealthReport,
-  ProviderProfileView,
   ReviewerRoleChoice,
   SaveProviderProfileResult,
-  SubscriptionCliView,
   SubscriptionEnableInput,
   SubscriptionEnableResult,
   VerifiedAiChannel,
@@ -18,6 +15,8 @@ import type {
 import { BudgetGuardCard } from './BudgetGuardCard.js';
 import { HealthList } from './HealthList.js';
 import { COPY } from './copy.js';
+import { ApiProvidersSection } from './settings/ApiProvidersSection.js';
+import { SubscriptionClisSection } from './settings/SubscriptionClisSection.js';
 
 export type SettingsTab = 'ai' | 'disclosure' | 'health';
 
@@ -157,7 +156,6 @@ export function SettingsPage({
   onSaveBudgetGuard?: (patch: BudgetGuardPatch) => Promise<BudgetGuardStatus>;
 }) {
   const uid = useId();
-  const providerModelListId = `${uid}-provider-models`;
 
   const [chiefDraft, setChiefDraft] = useState<ChiefRoleChoice>(aiSettings?.roles.chief ?? 'codex');
   const [reviewerDraft, setReviewerDraft] = useState<ReviewerRoleChoice>(aiSettings?.roles.reviewer ?? 'none');
@@ -166,31 +164,6 @@ export function SettingsPage({
   const [roleError, setRoleError] = useState<string | null>(null);
   const [roleNotice, setRoleNotice] = useState<string | null>(null);
   const rolesDirtyRef = useRef(false);
-
-  const presets: readonly ApiProviderPreset[] = aiSettings?.executorPresets ?? [];
-  const [presetId, setPresetId] = useState<string>('deepseek');
-  const selectedPreset = presets.find((p) => p.id === presetId) ?? presets[0];
-  const [providerEndpoint, setProviderEndpoint] = useState<string>(() => selectedPreset?.defaultEndpoint ?? '');
-  const [providerModel, setProviderModel] = useState<string>(() => selectedPreset?.suggestedModels[0] ?? 'deepseek-chat');
-  const [providerSecret, setProviderSecret] = useState<string>('');
-  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
-  const [providerBusy, setProviderBusy] = useState(false);
-  const [modelsBusy, setModelsBusy] = useState(false);
-  const [providerError, setProviderError] = useState<string | null>(null);
-  const [providerNotice, setProviderNotice] = useState<string | null>(null);
-
-  const [subModels, setSubModels] = useState<Record<string, string>>({});
-  const [subModalItem, setSubModalItem] = useState<SubscriptionCliView | null>(null);
-  const [subRiskChecked, setSubRiskChecked] = useState(false);
-  const [subBusyId, setSubBusyId] = useState<string | null>(null);
-  const [subError, setSubError] = useState<string | null>(null);
-  const [subNotice, setSubNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!providerEndpoint && selectedPreset?.defaultEndpoint) {
-      setProviderEndpoint(selectedPreset.defaultEndpoint);
-    }
-  }, [providerEndpoint, selectedPreset?.defaultEndpoint]);
 
   useEffect(() => {
     if (!aiSettings || rolesDirtyRef.current) return;
@@ -231,71 +204,6 @@ export function SettingsPage({
     return null;
   })();
 
-  const handleSelectPreset = (nextId: string) => {
-    setPresetId(nextId);
-    const p = presets.find((x) => x.id === nextId);
-    if (p) {
-      setProviderEndpoint(p.defaultEndpoint);
-      setProviderModel(p.suggestedModels[0] ?? '');
-      setFetchedModels([]);
-      setProviderError(null);
-      setProviderNotice(null);
-    }
-  };
-
-  const handleFetchModels = async () => {
-    if (!onFetchProviderModels || modelsBusy) return;
-    setModelsBusy(true);
-    setProviderError(null);
-    setProviderNotice(null);
-    try {
-      const r = await onFetchProviderModels({
-        presetId: selectedPreset?.id ?? presetId,
-        endpoint: providerEndpoint,
-        ...(providerSecret.trim() ? { secret: providerSecret.trim() } : {}),
-      });
-      if (r.ok && r.models?.length) {
-        setFetchedModels(r.models);
-        if (!providerModel.trim()) setProviderModel(r.models[0]!);
-        setProviderNotice(`已拉取 ${r.models.length} 个可用模型，可在模型框中选择或手填。`);
-      } else if (r.ok) {
-        setProviderNotice('服务端未返回模型列表，请手动输入模型 ID。');
-      } else {
-        setProviderError(r.message ?? '拉取模型列表失败，请检查地址和密钥。');
-      }
-    } catch (err) {
-      setProviderError(err instanceof Error ? err.message : '拉取模型列表失败。');
-    } finally {
-      setModelsBusy(false);
-    }
-  };
-
-  const handleSaveAndTestProvider = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!onSaveAndTestProvider || providerBusy) return;
-    setProviderBusy(true);
-    setProviderError(null);
-    setProviderNotice(null);
-    try {
-      const res = await onSaveAndTestProvider({
-        presetId: selectedPreset?.id ?? presetId,
-        endpoint: providerEndpoint,
-        model: providerModel,
-        ...(providerSecret.trim() ? { secret: providerSecret.trim() } : {}),
-      });
-      if (res.ok) {
-        setProviderSecret('');
-        setProviderNotice(res.message);
-      } else {
-        setProviderError(res.message);
-      }
-    } catch (err) {
-      setProviderError(err instanceof Error ? err.message : '连接测试失败，请重试。');
-    } finally {
-      setProviderBusy(false);
-    }
-  };
-
   const handleSaveRoles = async (e: FormEvent) => {
     e.preventDefault();
     if (!onSaveAiRoles || roleBusy || unconnectedWarn) return;
@@ -319,8 +227,6 @@ export function SettingsPage({
   const quickAssignRole = async (role: 'chief' | 'reviewer' | 'executor', channelId: string, label: string) => {
     setRoleError(null);
     setRoleNotice(null);
-    setProviderError(null);
-    setSubError(null);
     rolesDirtyRef.current = false;
     setRoleBusy(true);
     try {
@@ -602,478 +508,37 @@ export function SettingsPage({
 
           {/* 卡片二：我的 AI 通道池 */}
           <div className="settings-span-all stack" style={{ gap: '16px' }} data-testid="settings-channel-pool">
-            {/* A. 云端与本地 API 通道 */}
-            <section
-              className="box"
-              aria-labelledby="api-providers-h"
-              data-testid="settings-api-providers"
-            >
-              <h2 id="api-providers-h">我的 AI 通道池 · 云端与本地 API</h2>
-              <p className="muted" style={{ marginTop: '4px' }}>
-                接入 DeepSeek、Google Gemini、OpenAI、Anthropic（Claude）、阿里百炼、智谱、Kimi、MiniMax、xAI、OpenRouter、Ollama 或自定义兼容接口；验证通过后可自由分配给首席、复核或执行。
-              </p>
-
-              {presets.length > 0 && (
-                <form onSubmit={handleSaveAndTestProvider} noValidate style={{ marginTop: '12px' }} data-testid="provider-connect-form">
-                  <div className="row" style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                    <label htmlFor={`${uid}-preset`} className="muted">服务商</label>
-                    <select
-                      id={`${uid}-preset`}
-                      aria-label="API 服务商"
-                      data-testid="provider-preset-select"
-                      value={selectedPreset?.id ?? presetId}
-                      disabled={providerBusy}
-                      onChange={(e) => handleSelectPreset(e.target.value)}
-                    >
-                      {presets.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-
-                    {selectedPreset?.regionOptions && selectedPreset.regionOptions.length > 0 && (
-                      <div className="row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-                        {selectedPreset.regionOptions.map((r) => (
-                          <button
-                            key={r.endpoint}
-                            type="button"
-                            className={providerEndpoint === r.endpoint ? 'btn secondary' : 'link'}
-                            style={{ fontSize: '12px' }}
-                            onClick={() => setProviderEndpoint(r.endpoint)}
-                          >
-                            {r.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {selectedPreset?.note && (
-                    <p className="muted" style={{ marginTop: '6px', fontSize: '13px' }}>
-                      {selectedPreset.note}
-                    </p>
-                  )}
-
-                  <div className="row" style={{ marginTop: '10px', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                    <input
-                      type="text"
-                      aria-label="接口地址"
-                      data-testid="provider-endpoint-input"
-                      value={providerEndpoint}
-                      disabled={providerBusy}
-                      placeholder={selectedPreset?.defaultEndpoint || '填写服务商接口地址'}
-                      onChange={(e) => {
-                        setProviderEndpoint(e.target.value);
-                        setProviderError(null);
-                      }}
-                      style={{ flex: '1 1 240px', minWidth: 0 }}
-                    />
-                    <input
-                      type="text"
-                      list={providerModelListId}
-                      aria-label="模型"
-                      data-testid="provider-model-input"
-                      value={providerModel}
-                      disabled={providerBusy}
-                      placeholder="选择或输入模型 ID（如 deepseek-chat）"
-                      onChange={(e) => {
-                        setProviderModel(e.target.value);
-                        setProviderError(null);
-                      }}
-                      style={{ flex: '1 1 200px', minWidth: 0 }}
-                    />
-                    <datalist id={providerModelListId}>
-                      {[...new Set([...(selectedPreset?.suggestedModels ?? []), ...fetchedModels])].map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
-                    {selectedPreset?.supportsModelListing && onFetchProviderModels && (
-                      <button
-                        type="button"
-                        className="btn secondary"
-                        disabled={modelsBusy || providerBusy}
-                        data-testid="provider-fetch-models"
-                        onClick={handleFetchModels}
-                      >
-                        {modelsBusy ? '拉取中…' : '拉取模型'}
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="row" style={{ marginTop: '8px', gap: '8px', alignItems: 'center' }}>
-                    <input
-                      type="password"
-                      autoComplete="off"
-                      spellCheck={false}
-                      aria-label="服务商密钥"
-                      data-testid="provider-secret-input"
-                      value={providerSecret}
-                      disabled={providerBusy}
-                      placeholder={selectedPreset?.keyPlaceholder ?? '填写密钥'}
-                      onChange={(e) => {
-                        setProviderSecret(e.target.value);
-                        setProviderError(null);
-                      }}
-                      style={{ flex: '1 1 200px', minWidth: 0 }}
-                    />
-                    <button
-                      type="submit"
-                      className="btn pri"
-                      disabled={providerBusy}
-                      data-testid="provider-save-test"
-                    >
-                      {providerBusy ? '连接测试中…' : '连接测试并保存'}
-                    </button>
-                  </div>
-
-                  {providerError && (
-                    <p role="alert" className="error" style={{ marginTop: '8px' }} data-testid="provider-form-error">
-                      {providerError}
-                    </p>
-                  )}
-                  {providerNotice && (
-                    <p role="status" className="muted" style={{ marginTop: '8px' }} data-testid="provider-form-notice">
-                      {providerNotice}
-                    </p>
-                  )}
-                </form>
-              )}
-
-              <div style={{ marginTop: '14px' }} data-testid="provider-profiles-list">
-                {(aiSettings?.providerProfiles ?? []).length === 0 ? (
-                  <p className="muted">还没有保存任何云端或本地 API 通道。</p>
-                ) : (
-                  (aiSettings?.providerProfiles ?? []).map((p: ProviderProfileView) => {
-                    const chId = `api:${p.id}`;
-                    const displayLabel = `${p.label}（API）`;
-                    return (
-                      <div className="item" key={p.id} data-testid={`provider-profile-${p.id}`} style={{ flexWrap: 'wrap', gap: '8px' }}>
-                        <div className="grow" style={{ minWidth: '200px' }}>
-                          <div className="row" style={{ gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                            <strong>{p.label}</strong>
-                            {p.available && <span className="tag ok">可思考</span>}
-                            {p.executorReady ? (
-                              <span className="tag ok">可执行</span>
-                            ) : p.available ? (
-                              <span className="tag warn">仅可思考</span>
-                            ) : (
-                              <span className="tag warn">不可用</span>
-                            )}
-                          </div>
-                          <div className="muted" style={{ fontSize: '13px', marginTop: '2px' }}>
-                            {p.endpointOrigin}
-                            {p.last4 ? ` · 尾号 ${p.last4}` : p.requiresKey ? '' : ' · 本地免密钥'}
-                            {!p.officialEndpoint ? ' · 非官方/自定义地址' : ''}
-                          </div>
-                          {p.toolWarning && (
-                            <div className="muted" style={{ fontSize: '12px', marginTop: '2px' }}>
-                              {p.toolWarning}
-                            </div>
-                          )}
-                          {p.unavailableReason && (
-                            <div className="error" style={{ fontSize: '12px', marginTop: '2px' }}>
-                              {p.unavailableReason}
-                            </div>
-                          )}
-                        </div>
-                        <div className="row" style={{ gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                          {p.available && onSaveAiRoles && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn secondary"
-                                disabled={roleBusy || aiSettings?.roles.chief === chId}
-                                data-testid={`provider-set-chief-${p.id}`}
-                                onClick={() => quickAssignRole('chief', chId, displayLabel)}
-                              >
-                                {aiSettings?.roles.chief === chId ? '当前首席' : '设为首席'}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn secondary"
-                                disabled={roleBusy || aiSettings?.roles.reviewer === chId}
-                                data-testid={`provider-set-reviewer-${p.id}`}
-                                onClick={() => quickAssignRole('reviewer', chId, displayLabel)}
-                              >
-                                {aiSettings?.roles.reviewer === chId ? '当前复核' : '设为复核'}
-                              </button>
-                            </>
-                          )}
-                          {p.executorReady && onSaveDefaultExecutor && (
-                            <button
-                              type="button"
-                              className="btn secondary"
-                              disabled={roleBusy || aiSettings?.defaultExecutor === chId}
-                              data-testid={`provider-use-exec-${p.id}`}
-                              onClick={() => quickAssignRole('executor', chId, displayLabel)}
-                            >
-                              {aiSettings?.defaultExecutor === chId ? '当前执行' : '设为执行'}
-                            </button>
-                          )}
-                          {onDeleteProviderProfile && (
-                            <button
-                              type="button"
-                              className="link"
-                              data-testid={`provider-delete-${p.id}`}
-                              onClick={async () => {
-                                rolesDirtyRef.current = false;
-                                setProviderError(null);
-                                try {
-                                  await onDeleteProviderProfile(p.id);
-                                  setProviderNotice(`已删除「${p.label}」；相关角色若引用该通道已自动回退为「未设置」。`);
-                                } catch (err) {
-                                  setProviderError(err instanceof Error ? err.message : '删除失败');
-                                }
-                              }}
-                            >
-                              删除
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </section>
-
-            {/* B. 本机 CLI 工具 */}
-            <section
-              className="box"
-              aria-labelledby="sub-cli-h"
-              data-testid="settings-subscription-clis"
-            >
-              <h2 id="sub-cli-h">我的 AI 通道池 · 本机 CLI 工具</h2>
-              <p className="muted" style={{ marginTop: 0 }}>
-                统一管理 Codex 与本机已安装的订阅 CLI（Antigravity、Claude Code、Gemini CLI、Cursor）。订阅 CLI 须阅读并确认服务条款与隔离边界后启用，绝不读取外部工具账号凭证。
-              </p>
-
-              {/* Codex 本机卡片 */}
-              <div
-                className="box"
-                style={{ padding: '10px 12px', marginTop: '10px' }}
-                data-testid="ai-status-codex"
-              >
-                <div className="row sb" style={{ gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                  <div className="row" style={{ gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                    <strong>Codex（本机）</strong>
-                    <span className={codex.ok ? 'tag ok' : 'tag warn'}>{codex.label}</span>
-                    {codex.ok && <span className="tag ok">可思考</span>}
-                    {codex.ok && <span className="tag ok">可执行</span>}
-                  </div>
-                  {codex.ok && (
-                    <div className="row" style={{ gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                      {onSaveAiRoles && (
-                        <>
-                          <button
-                            type="button"
-                            className="secondary"
-                            disabled={roleBusy || aiSettings?.roles.chief === 'codex'}
-                            data-testid="codex-set-chief"
-                            onClick={() => quickAssignRole('chief', 'codex', 'Codex（本机）')}
-                          >
-                            {aiSettings?.roles.chief === 'codex' ? '当前首席' : '设为首席'}
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary"
-                            disabled={roleBusy || aiSettings?.roles.reviewer === 'codex'}
-                            data-testid="codex-set-reviewer"
-                            onClick={() => quickAssignRole('reviewer', 'codex', 'Codex（本机）')}
-                          >
-                            {aiSettings?.roles.reviewer === 'codex' ? '当前复核' : '设为复核'}
-                          </button>
-                        </>
-                      )}
-                      {onSaveDefaultExecutor && (
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={roleBusy || aiSettings?.defaultExecutor === 'codex'}
-                          data-testid="codex-set-exec"
-                          onClick={() => quickAssignRole('executor', 'codex', 'Codex（本机）')}
-                        >
-                          {aiSettings?.defaultExecutor === 'codex' ? '当前执行' : '设为执行'}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-                <p className="muted" style={{ margin: '6px 0 0' }}>{codex.detail}</p>
-              </div>
-
-              <div className="stack" style={{ gap: '10px', marginTop: '10px' }}>
-                {(aiSettings?.subscriptionClis ?? []).length === 0 ? (
-                  <p className="muted">{!aiSettings ? '正在检测本机订阅 CLI 状态…' : '暂未载入本机订阅 CLI 目录。'}</p>
-                ) : (
-                  (aiSettings?.subscriptionClis ?? []).map((s: SubscriptionCliView) => {
-                    const chId = `sub:${s.id}`;
-                    const displayLabel = s.model ? `${s.name} · ${s.model}（本机订阅）` : s.displayName;
-                    return (
-                      <div
-                        key={s.id}
-                        className="box"
-                        style={{ padding: '10px 12px' }}
-                        data-testid={`sub-cli-card-${s.id}`}
-                      >
-                        <div className="row sb" style={{ gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                          <div className="row" style={{ gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                            <strong>{s.name}</strong>
-                            <span className={s.executorReady ? 'tag ok' : 'tag warn'}>{s.statusLabel}</span>
-                            {s.executorReady && <span className="tag ok">可思考</span>}
-                            {s.executorReady && <span className="tag ok">可执行</span>}
-                            {s.version && <span className="muted">v{s.version.replace(/^v/i, '')}</span>}
-                            {s.enabled && s.riskAcknowledgedAt && (
-                              <span className="muted">
-                                风险确认于 {new Date(s.riskAcknowledgedAt).toLocaleString()}
-                              </span>
-                            )}
-                          </div>
-                          <div className="row" style={{ gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                            {!s.enabled ? (
-                              <button
-                                type="button"
-                                className="secondary"
-                                data-testid={`sub-cli-open-${s.id}`}
-                                disabled={subBusyId === s.id || !onEnableSubscriptionCli}
-                                onClick={() => {
-                                  setSubError(null);
-                                  setSubNotice(null);
-                                  setSubRiskChecked(false);
-                                  setSubModalItem(s);
-                                }}
-                              >
-                                阅读风险并启用…
-                              </button>
-                            ) : (
-                              <>
-                                {s.executorReady && onSaveAiRoles && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="secondary"
-                                      data-testid={`sub-cli-set-chief-${s.id}`}
-                                      disabled={aiSettings?.roles.chief === chId || roleBusy}
-                                      onClick={() => quickAssignRole('chief', chId, displayLabel)}
-                                    >
-                                      {aiSettings?.roles.chief === chId ? '当前首席' : '设为首席'}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="secondary"
-                                      data-testid={`sub-cli-set-reviewer-${s.id}`}
-                                      disabled={aiSettings?.roles.reviewer === chId || roleBusy}
-                                      onClick={() => quickAssignRole('reviewer', chId, displayLabel)}
-                                    >
-                                      {aiSettings?.roles.reviewer === chId ? '当前复核' : '设为复核'}
-                                    </button>
-                                  </>
-                                )}
-                                {onSaveDefaultExecutor && s.executorReady && (
-                                  <button
-                                    type="button"
-                                    className="secondary"
-                                    data-testid={`sub-cli-set-default-${s.id}`}
-                                    disabled={aiSettings?.defaultExecutor === chId || roleBusy}
-                                    onClick={() => quickAssignRole('executor', chId, displayLabel)}
-                                  >
-                                    {aiSettings?.defaultExecutor === chId ? '当前执行' : '设为执行'}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="secondary"
-                                  data-testid={`sub-cli-retest-${s.id}`}
-                                  disabled={subBusyId === s.id || !onEnableSubscriptionCli}
-                                  onClick={async () => {
-                                    if (!onEnableSubscriptionCli) return;
-                                    setSubBusyId(s.id);
-                                    setSubError(null);
-                                    setSubNotice(null);
-                                    try {
-                                      const res = await onEnableSubscriptionCli({
-                                        cliId: s.id,
-                                        riskAck: true,
-                                        model: (subModels[s.id] ?? s.model).trim() || undefined,
-                                      });
-                                      if (!res.ok) setSubError(res.message);
-                                      else setSubNotice(res.message);
-                                    } catch (err) {
-                                      setSubError(err instanceof Error ? err.message : '检测失败');
-                                    } finally {
-                                      setSubBusyId(null);
-                                    }
-                                  }}
-                                >
-                                  {subBusyId === s.id ? '检测中…' : '重新检测'}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="link"
-                                  data-testid={`sub-cli-disable-${s.id}`}
-                                  disabled={subBusyId === s.id || !onDisableSubscriptionCli}
-                                  onClick={async () => {
-                                    if (!onDisableSubscriptionCli) return;
-                                    rolesDirtyRef.current = false;
-                                    setSubBusyId(s.id);
-                                    setSubError(null);
-                                    setSubNotice(null);
-                                    try {
-                                      const updated = await onDisableSubscriptionCli(s.id);
-                                      setExecutorDraft(updated.defaultExecutor ?? 'unset');
-                                      setChiefDraft(updated.roles.chief);
-                                      setReviewerDraft(updated.roles.reviewer);
-                                      setSubNotice(`已停用「${s.name}」；引用该通道的首席、复核与执行已回退为「未设置」。`);
-                                    } catch (err) {
-                                      setSubError(err instanceof Error ? err.message : '停用失败');
-                                    } finally {
-                                      setSubBusyId(null);
-                                    }
-                                  }}
-                                >
-                                  停用
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        <p className="muted" style={{ margin: '6px 0 0' }}>
-                          {s.detail}
-                        </p>
-                        <p className="muted" style={{ margin: '4px 0 0' }}>
-                          {s.isolationHonesty}
-                        </p>
-                        <div className="row" style={{ gap: '8px', alignItems: 'center', marginTop: '8px', flexWrap: 'wrap' }}>
-                          <label htmlFor={`${uid}-sub-model-${s.id}`} className="muted">
-                            模型（选填）
-                          </label>
-                          <input
-                            id={`${uid}-sub-model-${s.id}`}
-                            type="text"
-                            data-testid={`sub-cli-model-${s.id}`}
-                            style={{ flex: '0 1 280px', minWidth: 0, maxWidth: '100%' }}
-                            value={subModels[s.id] ?? s.model}
-                            placeholder={s.suggestedModels.length ? s.suggestedModels.join(' / ') : '默认使用本机配置'}
-                            onChange={(e) => setSubModels((prev) => ({ ...prev, [s.id]: e.target.value }))}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-                {subError && !subModalItem && (
-                  <p className="error" data-testid="subscription-cli-error">
-                    {subError}
-                  </p>
-                )}
-                {subNotice && (
-                  <p className="muted" data-testid="subscription-cli-notice">
-                    {subNotice}
-                  </p>
-                )}
-              </div>
-            </section>
+            <ApiProvidersSection
+              uid={uid}
+              aiSettings={aiSettings}
+              roleBusy={roleBusy}
+              canAssignRoles={Boolean(onSaveAiRoles)}
+              canAssignExecutor={Boolean(onSaveDefaultExecutor)}
+              onQuickAssignRole={quickAssignRole}
+              onResetRolesDirty={() => {
+                rolesDirtyRef.current = false;
+              }}
+              {...(onSaveAndTestProvider ? { onSaveAndTestProvider } : {})}
+              {...(onDeleteProviderProfile ? { onDeleteProviderProfile } : {})}
+              {...(onFetchProviderModels ? { onFetchProviderModels } : {})}
+            />
+            <SubscriptionClisSection
+              uid={uid}
+              aiSettings={aiSettings}
+              codex={codex}
+              roleBusy={roleBusy}
+              canAssignRoles={Boolean(onSaveAiRoles)}
+              canAssignExecutor={Boolean(onSaveDefaultExecutor)}
+              onQuickAssignRole={quickAssignRole}
+              onAfterDisableCli={(updated) => {
+                rolesDirtyRef.current = false;
+                setExecutorDraft(updated.defaultExecutor ?? 'unset');
+                setChiefDraft(updated.roles.chief);
+                setReviewerDraft(updated.roles.reviewer);
+              }}
+              {...(onEnableSubscriptionCli ? { onEnableSubscriptionCli } : {})}
+              {...(onDisableSubscriptionCli ? { onDisableSubscriptionCli } : {})}
+            />
           </div>
 
           <BudgetGuardCard
@@ -1082,93 +547,6 @@ export function SettingsPage({
             compact
             className="settings-span-all"
           />
-
-          {subModalItem && (
-            <div className="overlay">
-              <div
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="sub-risk-h"
-                className="dialog"
-                data-testid="subscription-risk-dialog"
-              >
-                <h2 id="sub-risk-h">{subModalItem.riskTitle}</h2>
-                <p className="notice">{subModalItem.officialAlternative}</p>
-                <ul>
-                  {subModalItem.riskBullets.map((b) => (
-                    <li key={b}>{b}</li>
-                  ))}
-                </ul>
-                <p className="muted" style={{ marginTop: '8px' }}>
-                  <strong>隔离边界：</strong>
-                  {subModalItem.isolationHonesty}
-                </p>
-                <label
-                  className="row"
-                  style={{ marginTop: '12px', gap: '8px', alignItems: 'flex-start', flexWrap: 'nowrap', cursor: 'pointer' }}
-                >
-                  <input
-                    type="checkbox"
-                    data-testid="subscription-risk-ack"
-                    style={{ width: 'auto', flex: '0 0 auto', marginTop: '4px' }}
-                    checked={subRiskChecked}
-                    onChange={(e) => setSubRiskChecked(e.target.checked)}
-                  />
-                  <span>我已阅读并理解上述条款冲突与隔离边界，自愿启用「{subModalItem.name}」并自行承担账号与额度风险</span>
-                </label>
-                {subError && (
-                  <p className="error" style={{ marginTop: '8px' }} data-testid="subscription-risk-error">
-                    {subError}
-                  </p>
-                )}
-                <div className="row" style={{ marginTop: '12px', gap: '8px' }}>
-                  <button
-                    type="button"
-                    data-testid="subscription-risk-confirm"
-                    disabled={!subRiskChecked || subBusyId === subModalItem.id}
-                    onClick={async () => {
-                      if (!onEnableSubscriptionCli) return;
-                      setSubBusyId(subModalItem.id);
-                      setSubError(null);
-                      setSubNotice(null);
-                      try {
-                        const res = await onEnableSubscriptionCli({
-                          cliId: subModalItem.id,
-                          riskAck: subRiskChecked,
-                          model: (subModels[subModalItem.id] ?? subModalItem.model).trim() || undefined,
-                        });
-                        if (!res.ok) {
-                          setSubError(res.message);
-                          return;
-                        }
-                        setSubModalItem(null);
-                        setSubRiskChecked(false);
-                        setSubNotice(res.message);
-                      } catch (err) {
-                        setSubError(err instanceof Error ? err.message : '启用失败');
-                      } finally {
-                        setSubBusyId(null);
-                      }
-                    }}
-                  >
-                    {subBusyId === subModalItem.id ? '检测并启用中…' : '确认风险，检测并启用'}
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary"
-                    data-testid="subscription-risk-cancel"
-                    onClick={() => {
-                      setSubModalItem(null);
-                      setSubRiskChecked(false);
-                      setSubError(null);
-                    }}
-                  >
-                    取消
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       ) : tab === 'disclosure' ? (
         <section className="box" aria-labelledby="out-h">

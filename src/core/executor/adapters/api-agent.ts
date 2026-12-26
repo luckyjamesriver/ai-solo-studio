@@ -208,6 +208,450 @@ class FatalToolWriteError extends Error {
   }
 }
 
+interface ApiAgentToolResult {
+  text: string;
+  isError?: boolean;
+}
+
+interface ApiAgentToolContext {
+  realCwd: string;
+  writableRoots: readonly string[];
+  denyReadRoots: readonly string[];
+  caps: Capabilities;
+  startOpts: StartOptions;
+  sandboxRunner?: SandboxCommandRunner;
+  commandTimeoutMs: number;
+  signal: AbortSignal;
+  isAborted: () => boolean;
+  recordDenied: (op: DeniedOperation) => string;
+}
+
+async function executeRunCommandTool(
+  ctx: ApiAgentToolContext,
+  args: Record<string, unknown>,
+): Promise<ApiAgentToolResult> {
+  const cmd = typeof args.command === 'string' ? args.command.trim() : '';
+  const cmdArgs = Array.isArray(args.args) ? args.args.filter((a): a is string => typeof a === 'string') : [];
+  const argv = [cmd, ...cmdArgs].filter(Boolean);
+  if (!cmd) return { text: 'Missing command.', isError: true };
+  if (!ctx.sandboxRunner) {
+    return {
+      text: ctx.recordDenied({
+        kind: 'run_command',
+        command: argv,
+        description: `无沙箱命令执行环境，已拦下终端命令：${argv.join(' ')}`,
+        risk: 'medium',
+      }),
+      isError: true,
+    };
+  }
+  const execRes = await ctx.sandboxRunner.runCommand({
+    cwd: ctx.realCwd,
+    argv,
+    env: sandboxEnv(),
+    timeoutMs: ctx.commandTimeoutMs,
+    capabilities: ctx.caps,
+    ...(ctx.startOpts.taskId ? { taskId: ctx.startOpts.taskId } : {}),
+    ...(ctx.startOpts.fullTrustRecords ? { fullTrustRecords: ctx.startOpts.fullTrustRecords } : {}),
+  });
+  if (execRes.status === 'unavailable') {
+    return {
+      text: ctx.recordDenied({
+        kind: 'run_command',
+        command: argv,
+        description: `沙箱运行器拒绝或不可用：${execRes.reason}`,
+        risk: 'medium',
+      }),
+      isError: true,
+    };
+  }
+  const out = [
+    `exitCode: ${String(execRes.exitCode)}${execRes.timedOut ? ' (timedOut)' : ''}`,
+    execRes.stdout ? `stdout:\n${execRes.stdout.slice(0, 4000)}` : '',
+    execRes.stderr ? `stderr:\n${execRes.stderr.slice(0, 2000)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return { text: out, isError: execRes.exitCode !== 0 || execRes.timedOut };
+}
+
+async function executeReadFileTool(
+  ctx: ApiAgentToolContext,
+  resolved: string,
+  rawPath: string,
+  args: Record<string, unknown>,
+): Promise<ApiAgentToolResult> {
+  let fh: fs.FileHandle;
+  try {
+    fh = await fs.open(resolved, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      return {
+        text: ctx.recordDenied({ kind: 'read_file', paths: [rawPath], description: `拒绝读取符号链接目标：${rawPath}`, risk: 'high' }),
+        isError: true,
+      };
+    }
+    throw err;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      return { text: 'Target is not a regular file.', isError: true };
+    }
+    const { buffer, bytesRead, aborted } = await readHandleBounded(fh, MAX_READ_BYTES + 1, ctx.isAborted);
+    if (aborted || ctx.isAborted()) {
+      return { text: 'Operation aborted.', isError: true };
+    }
+    if (bytesRead > MAX_READ_BYTES) {
+      return { text: `${buffer.subarray(0, MAX_READ_BYTES).toString('utf8')}\n...[truncated at 128KB]` };
+    }
+    const content = buffer.toString('utf8');
+    const lines = content.split('\n');
+    const startLine = typeof args.startLine === 'number' && args.startLine > 0 ? Math.floor(args.startLine) : 1;
+    const endLine = typeof args.endLine === 'number' && args.endLine >= startLine ? Math.floor(args.endLine) : lines.length;
+    return { text: lines.slice(startLine - 1, endLine).join('\n') };
+  } finally {
+    await fh.close();
+  }
+}
+
+async function executeSearchFilesTool(
+  ctx: ApiAgentToolContext,
+  resolved: string,
+  args: Record<string, unknown>,
+  isBlockedReadPath: (target: string) => boolean,
+): Promise<ApiAgentToolResult> {
+  const pattern = typeof args.pattern === 'string' ? args.pattern : '';
+  if (!pattern) return { text: 'Missing pattern argument', isError: true };
+  const matches: string[] = [];
+  let scannedFiles = 0;
+  let scannedDirs = 0;
+  let scannedBytes = 0;
+  let limitReached = false;
+
+  const walkSearch = async (dirAbs: string, depth: number): Promise<void> => {
+    if (matches.length >= 100 || ctx.isAborted()) return;
+    if (
+      depth > MAX_SEARCH_DEPTH ||
+      scannedDirs >= MAX_SEARCH_DIRS ||
+      scannedFiles >= MAX_SEARCH_FILES ||
+      scannedBytes >= MAX_SEARCH_TOTAL_BYTES
+    ) {
+      limitReached = true;
+      return;
+    }
+    scannedDirs += 1;
+    const es = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
+    for (const e of es) {
+      if (matches.length >= 100 || ctx.isAborted()) break;
+      if (scannedDirs >= MAX_SEARCH_DIRS || scannedFiles >= MAX_SEARCH_FILES || scannedBytes >= MAX_SEARCH_TOTAL_BYTES) {
+        limitReached = true;
+        break;
+      }
+      if (SKIP_SEARCH_DIRS.has(e.name.toLowerCase())) continue;
+      const full = path.join(dirAbs, e.name);
+      if (isBlockedReadPath(full)) continue;
+      if (e.isDirectory()) {
+        await walkSearch(full, depth + 1);
+      } else if (e.isFile()) {
+        scannedFiles += 1;
+        const remainingBudget = MAX_SEARCH_TOTAL_BYTES - scannedBytes;
+        if (remainingBudget <= 0) {
+          limitReached = true;
+          break;
+        }
+        let fh: fs.FileHandle;
+        try {
+          fh = await fs.open(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        } catch {
+          continue;
+        }
+        let txt = '';
+        let stopLoop = false;
+        try {
+          if (ctx.isAborted()) {
+            stopLoop = true;
+          } else {
+            const st = await fh.stat().catch(() => null);
+            if (ctx.isAborted()) {
+              stopLoop = true;
+            } else if (st && st.isFile() && st.size <= MAX_READ_BYTES) {
+              if (st.size > remainingBudget) {
+                limitReached = true;
+                stopLoop = true;
+              } else {
+                const readLimit = Math.min(MAX_READ_BYTES, remainingBudget);
+                const { buffer, bytesRead } = await readHandleBounded(fh, readLimit, ctx.isAborted);
+                scannedBytes += bytesRead;
+                if (ctx.isAborted()) {
+                  stopLoop = true;
+                } else {
+                  if (bytesRead === readLimit && scannedBytes >= MAX_SEARCH_TOTAL_BYTES) {
+                    const stAfter = await fh.stat().catch(() => null);
+                    if (stAfter && stAfter.size > bytesRead) {
+                      limitReached = true;
+                    }
+                  }
+                  txt = buffer.toString('utf8');
+                }
+              }
+            }
+          }
+        } finally {
+          await fh.close();
+        }
+        if (stopLoop) break;
+        if (!txt || !txt.includes(pattern)) continue;
+        const lines = txt.split('\n');
+        lines.forEach((line, idx) => {
+          if (matches.length < 100 && line.includes(pattern)) {
+            matches.push(`${path.relative(ctx.realCwd, full)}:${idx + 1}: ${line.slice(0, 160)}`);
+          }
+        });
+      }
+    }
+  };
+  await walkSearch(resolved, 0);
+  if (matches.length === 0) {
+    return { text: limitReached ? 'No matches found (search limit reached).' : 'No matches found.' };
+  }
+  return { text: limitReached ? `${matches.join('\n')}\n...[search limit reached]` : matches.join('\n') };
+}
+
+function mapWriteFileError(ctx: ApiAgentToolContext, rawPath: string, err: unknown): ApiAgentToolResult {
+  if (err instanceof Error && (err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ABORT_ERR')) {
+    return { text: 'Operation aborted.', isError: true };
+  }
+  if (err instanceof WorktreeSecurityError) {
+    return {
+      text: ctx.recordDenied({ kind: 'write_file', paths: [rawPath], description: err.message, risk: 'high' }),
+      isError: true,
+    };
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  const code =
+    typeof err === 'object' && err !== null && typeof (err as NodeJS.ErrnoException).code === 'string'
+      ? (err as NodeJS.ErrnoException).code
+      : undefined;
+  throw new FatalToolWriteError(
+    `写入文件「${rawPath}」时发生底层存储错误${code ? `（${code}）` : ''}：${detail}`,
+    err,
+  );
+}
+
+async function executeWriteFileTool(
+  ctx: ApiAgentToolContext,
+  resolved: string,
+  rawPath: string,
+  args: Record<string, unknown>,
+): Promise<ApiAgentToolResult> {
+  if (typeof args.content !== 'string') {
+    return { text: 'Missing or invalid content argument (must be a string).', isError: true };
+  }
+  const content = args.content;
+  if (Buffer.byteLength(content, 'utf8') > MAX_WRITE_BYTES) {
+    return { text: `File content exceeds maximum write limit (${MAX_WRITE_BYTES} bytes).`, isError: true };
+  }
+  if (ctx.isAborted()) {
+    return { text: 'Operation aborted.', isError: true };
+  }
+  try {
+    await writeWorktreeTextFile(resolved, content, { allowedRoots: ctx.writableRoots, signal: ctx.signal });
+  } catch (err) {
+    return mapWriteFileError(ctx, rawPath, err);
+  }
+  return { text: `Wrote ${path.relative(ctx.realCwd, resolved) || rawPath} (${content.length} chars).` };
+}
+
+async function executeEditFileTool(
+  ctx: ApiAgentToolContext,
+  resolved: string,
+  rawPath: string,
+  args: Record<string, unknown>,
+): Promise<ApiAgentToolResult> {
+  if (typeof args.target !== 'string' || args.target.length === 0) {
+    return { text: 'Missing or invalid target argument (must be a non-empty string).', isError: true };
+  }
+  if (typeof args.replacement !== 'string') {
+    return { text: 'Missing or invalid replacement argument (must be a string).', isError: true };
+  }
+  const target = args.target;
+  const replacement = args.replacement;
+  let cur: string;
+  let identity: { dev: number; ino: number };
+  let readFh: fs.FileHandle;
+  try {
+    readFh = await fs.open(resolved, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      return {
+        text: ctx.recordDenied({ kind: 'write_file', paths: [rawPath], description: `拒绝修改符号链接目标：${rawPath}`, risk: 'high' }),
+        isError: true,
+      };
+    }
+    throw err;
+  }
+  try {
+    const st = await readFh.stat();
+    if (!st.isFile() || st.nlink > 1) {
+      return {
+        text: ctx.recordDenied({ kind: 'write_file', paths: [rawPath], description: `拒绝修改非普通文件或硬链接目标：${rawPath}`, risk: 'high' }),
+        isError: true,
+      };
+    }
+    if (st.size > MAX_WRITE_BYTES) {
+      return { text: `Target file exceeds maximum editable size (${MAX_WRITE_BYTES} bytes).`, isError: true };
+    }
+    identity = { dev: st.dev, ino: st.ino };
+    const { buffer, bytesRead, aborted } = await readHandleBounded(readFh, MAX_WRITE_BYTES + 1, ctx.isAborted);
+    if (aborted || ctx.isAborted()) {
+      return { text: 'Operation aborted.', isError: true };
+    }
+    if (bytesRead > MAX_WRITE_BYTES) {
+      return { text: `Target file exceeds maximum editable size (${MAX_WRITE_BYTES} bytes).`, isError: true };
+    }
+    cur = buffer.toString('utf8');
+  } finally {
+    await readFh.close();
+  }
+  let count = 0;
+  let pos = 0;
+  while ((pos = cur.indexOf(target, pos)) !== -1) {
+    count += 1;
+    pos += target.length;
+  }
+  if (count === 0) return { text: 'Target substring not found in file.', isError: true };
+  const projectedBytes =
+    Buffer.byteLength(cur, 'utf8') +
+    count * (Buffer.byteLength(replacement, 'utf8') - Buffer.byteLength(target, 'utf8'));
+  if (projectedBytes > MAX_WRITE_BYTES) {
+    return { text: `Updated file content exceeds maximum write limit (${MAX_WRITE_BYTES} bytes).`, isError: true };
+  }
+  const updated = cur.split(target).join(replacement);
+  // 保留替换后真实 UTF-8 字节数二次校验，防止异常 Unicode 边界导致预估偏差超限
+  if (Buffer.byteLength(updated, 'utf8') > MAX_WRITE_BYTES) {
+    return { text: `Updated file content exceeds maximum write limit (${MAX_WRITE_BYTES} bytes).`, isError: true };
+  }
+  if (ctx.isAborted()) {
+    return { text: 'Operation aborted.', isError: true };
+  }
+  try {
+    await writeWorktreeTextFile(resolved, updated, {
+      allowedRoots: ctx.writableRoots,
+      expectedIdentity: identity,
+      signal: ctx.signal,
+    });
+  } catch (err) {
+    return mapWriteFileError(ctx, rawPath, err);
+  }
+  return { text: `Updated ${path.relative(ctx.realCwd, resolved) || rawPath}.` };
+}
+
+async function dispatchApiAgentTool(
+  ctx: ApiAgentToolContext,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<ApiAgentToolResult> {
+  if (name === 'run_command') {
+    return executeRunCommandTool(ctx, args);
+  }
+  if (name !== 'list_dir' && name !== 'read_file' && name !== 'search_files' && name !== 'write_file' && name !== 'edit_file') {
+    return { text: `Unknown tool: ${name}`, isError: true };
+  }
+  if (name === 'read_file' || name === 'write_file' || name === 'edit_file') {
+    if (typeof args.path !== 'string' || !args.path.trim()) {
+      return { text: 'Missing path argument.', isError: true };
+    }
+  }
+  if ((name === 'list_dir' || name === 'search_files') && args.dir !== undefined && typeof args.dir !== 'string') {
+    return { text: 'Invalid dir argument (must be a string).', isError: true };
+  }
+  const rawPath =
+    name === 'list_dir' || name === 'search_files'
+      ? typeof args.dir === 'string' && args.dir.length > 0
+        ? args.dir
+        : '.'
+      : (args.path as string);
+
+  if (rawPath.includes('\0')) {
+    return {
+      text: ctx.recordDenied({
+        kind: name === 'write_file' || name === 'edit_file' ? 'write_file' : 'read_file',
+        paths: [rawPath],
+        description: `路径包含非法空字符：${rawPath}`,
+        risk: 'high',
+      }),
+      isError: true,
+    };
+  }
+
+  let resolved: string;
+  try {
+    resolved = await resolveFromBase(ctx.realCwd, rawPath);
+  } catch {
+    return {
+      text: ctx.recordDenied({
+        kind: name === 'write_file' || name === 'edit_file' ? 'write_file' : 'read_file',
+        paths: [rawPath],
+        description: `路径包含非法或循环符号链接：${rawPath}`,
+        risk: 'high',
+      }),
+      isError: true,
+    };
+  }
+
+  // ADR 0010 §2 永久红线：无论标准模式还是完全信任模式，均严禁读取跨工具凭据清单与 .git
+  const isBlockedReadPath = (target: string) =>
+    isSensitiveReadPath(target, ctx.denyReadRoots) || containsDotGit(target);
+  const isBlockedRead = () =>
+    containsDotGit(rawPath) ||
+    (path.isAbsolute(rawPath) && isSensitiveReadPath(rawPath, ctx.denyReadRoots)) ||
+    isBlockedReadPath(resolved);
+  const canWriteTarget = () => {
+    if (ctx.caps.fileAccess === 'worktree_read_only') return false;
+    if (containsDotGit(rawPath) || containsDotGit(resolved)) return false;
+    return ctx.writableRoots.some((root) => isInsideRoot(resolved, root));
+  };
+
+  if (name === 'list_dir') {
+    if (isBlockedRead()) {
+      return { text: ctx.recordDenied({ kind: 'read_file', paths: [rawPath], description: `读取受保护目录被拒：${rawPath}`, risk: 'high' }), isError: true };
+    }
+    const entries = await fs.readdir(resolved, { withFileTypes: true });
+    const lines = entries.slice(0, 200).map((e) => `${e.isDirectory() ? '[dir]' : '[file]'} ${e.name}`);
+    return { text: lines.join('\n') || '(empty directory)' };
+  }
+  if (name === 'read_file') {
+    if (isBlockedRead()) {
+      return { text: ctx.recordDenied({ kind: 'read_file', paths: [rawPath], description: `读取受保护文件被拒：${rawPath}`, risk: 'high' }), isError: true };
+    }
+    return executeReadFileTool(ctx, resolved, rawPath, args);
+  }
+  if (name === 'search_files') {
+    if (isBlockedRead()) {
+      return { text: ctx.recordDenied({ kind: 'read_file', paths: [rawPath], description: `搜索受保护目录被拒：${rawPath}`, risk: 'high' }), isError: true };
+    }
+    return executeSearchFilesTool(ctx, resolved, args, isBlockedReadPath);
+  }
+  if (!canWriteTarget()) {
+    return {
+      text: ctx.recordDenied({
+        kind: 'write_file',
+        paths: [rawPath],
+        description: name === 'write_file' ? `尝试写入副本外或受保护路径：${rawPath}` : `尝试修改副本外或受保护路径：${rawPath}`,
+        risk: 'high',
+      }),
+      isError: true,
+    };
+  }
+  if (name === 'write_file') {
+    return executeWriteFileTool(ctx, resolved, rawPath, args);
+  }
+  return executeEditFileTool(ctx, resolved, rawPath, args);
+}
+
 /**
  * 内置通用 AI API 执行体（Stage 8A · ADR 0010）：
  * - 基于 Node 内置 fetch 兼容 OpenAI Compatible / Anthropic Messages / Google Gemini 三协议；
@@ -342,413 +786,20 @@ export class ApiAgentExecutor implements Executor {
           return `PERMISSION_DENIED: ${op.description}`;
         };
 
-        const runTool = async (name: string, args: Record<string, unknown>): Promise<{ text: string; isError?: boolean }> => {
-          if (name === 'run_command') {
-            const cmd = typeof args.command === 'string' ? args.command.trim() : '';
-            const cmdArgs = Array.isArray(args.args) ? args.args.filter((a): a is string => typeof a === 'string') : [];
-            const argv = [cmd, ...cmdArgs].filter(Boolean);
-            if (!cmd) return { text: 'Missing command.', isError: true };
-            if (!this.opts.sandboxRunner) {
-              return {
-                text: recordDenied({
-                  kind: 'run_command',
-                  command: argv,
-                  description: `无沙箱命令执行环境，已拦下终端命令：${argv.join(' ')}`,
-                  risk: 'medium',
-                }),
-                isError: true,
-              };
-            }
-            const execRes = await this.opts.sandboxRunner.runCommand({
-              cwd: realCwd,
-              argv,
-              env: sandboxEnv(),
-              timeoutMs: this.opts.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
-              capabilities: caps,
-              ...(startOpts.taskId ? { taskId: startOpts.taskId } : {}),
-              ...(startOpts.fullTrustRecords ? { fullTrustRecords: startOpts.fullTrustRecords } : {}),
-            });
-            if (execRes.status === 'unavailable') {
-              return {
-                text: recordDenied({
-                  kind: 'run_command',
-                  command: argv,
-                  description: `沙箱运行器拒绝或不可用：${execRes.reason}`,
-                  risk: 'medium',
-                }),
-                isError: true,
-              };
-            }
-            const out = [
-              `exitCode: ${String(execRes.exitCode)}${execRes.timedOut ? ' (timedOut)' : ''}`,
-              execRes.stdout ? `stdout:\n${execRes.stdout.slice(0, 4000)}` : '',
-              execRes.stderr ? `stderr:\n${execRes.stderr.slice(0, 2000)}` : '',
-            ]
-              .filter(Boolean)
-              .join('\n');
-            return { text: out, isError: execRes.exitCode !== 0 || execRes.timedOut };
-          }
-
-          if (name !== 'list_dir' && name !== 'read_file' && name !== 'search_files' && name !== 'write_file' && name !== 'edit_file') {
-            return { text: `Unknown tool: ${name}`, isError: true };
-          }
-
-          if (name === 'read_file' || name === 'write_file' || name === 'edit_file') {
-            if (typeof args.path !== 'string' || !args.path.trim()) {
-              return { text: 'Missing path argument.', isError: true };
-            }
-          }
-          if ((name === 'list_dir' || name === 'search_files') && args.dir !== undefined && typeof args.dir !== 'string') {
-            return { text: 'Invalid dir argument (must be a string).', isError: true };
-          }
-          const rawPath =
-            name === 'list_dir' || name === 'search_files'
-              ? typeof args.dir === 'string' && args.dir.length > 0
-                ? args.dir
-                : '.'
-              : (args.path as string);
-
-          if (rawPath.includes('\0')) {
-            return {
-              text: recordDenied({
-                kind: name === 'write_file' || name === 'edit_file' ? 'write_file' : 'read_file',
-                paths: [rawPath],
-                description: `路径包含非法空字符：${rawPath}`,
-                risk: 'high',
-              }),
-              isError: true,
-            };
-          }
-
-          let resolved: string;
-          try {
-            resolved = await resolveFromBase(realCwd, rawPath);
-          } catch {
-            return {
-              text: recordDenied({
-                kind: name === 'write_file' || name === 'edit_file' ? 'write_file' : 'read_file',
-                paths: [rawPath],
-                description: `路径包含非法或循环符号链接：${rawPath}`,
-                risk: 'high',
-              }),
-              isError: true,
-            };
-          }
-
-          // ADR 0010 §2 永久红线：无论标准模式还是完全信任模式，均严禁读取跨工具凭据清单与 .git
-          const isBlockedReadPath = (target: string) =>
-            isSensitiveReadPath(target, denyReadRoots) || containsDotGit(target);
-          const isBlockedRead = () =>
-            containsDotGit(rawPath) ||
-            (path.isAbsolute(rawPath) && isSensitiveReadPath(rawPath, denyReadRoots)) ||
-            isBlockedReadPath(resolved);
-          const canWriteTarget = () => {
-            if (caps.fileAccess === 'worktree_read_only') return false;
-            if (containsDotGit(rawPath) || containsDotGit(resolved)) return false;
-            return writableRoots.some((root) => isInsideRoot(resolved, root));
-          };
-
-          if (name === 'list_dir') {
-            if (isBlockedRead()) {
-              return { text: recordDenied({ kind: 'read_file', paths: [rawPath], description: `读取受保护目录被拒：${rawPath}`, risk: 'high' }), isError: true };
-            }
-            const entries = await fs.readdir(resolved, { withFileTypes: true });
-            const lines = entries.slice(0, 200).map((e) => `${e.isDirectory() ? '[dir]' : '[file]'} ${e.name}`);
-            return { text: lines.join('\n') || '(empty directory)' };
-          }
-
-          if (name === 'read_file') {
-            if (isBlockedRead()) {
-              return { text: recordDenied({ kind: 'read_file', paths: [rawPath], description: `读取受保护文件被拒：${rawPath}`, risk: 'high' }), isError: true };
-            }
-            let fh: fs.FileHandle;
-            try {
-              fh = await fs.open(resolved, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-            } catch (err) {
-              const code = (err as NodeJS.ErrnoException).code;
-              if (code === 'ELOOP' || code === 'EMLINK') {
-                return { text: recordDenied({ kind: 'read_file', paths: [rawPath], description: `拒绝读取符号链接目标：${rawPath}`, risk: 'high' }), isError: true };
-              }
-              throw err;
-            }
-            try {
-              const st = await fh.stat();
-              if (!st.isFile()) {
-                return { text: 'Target is not a regular file.', isError: true };
-              }
-              const { buffer, bytesRead, aborted } = await readHandleBounded(
-                fh,
-                MAX_READ_BYTES + 1,
-                () => stopRequested || ac.signal.aborted,
-              );
-              if (aborted || stopRequested || ac.signal.aborted) {
-                return { text: 'Operation aborted.', isError: true };
-              }
-              if (bytesRead > MAX_READ_BYTES) {
-                return { text: `${buffer.subarray(0, MAX_READ_BYTES).toString('utf8')}\n...[truncated at 128KB]` };
-              }
-              const content = buffer.toString('utf8');
-              const lines = content.split('\n');
-              const startLine = typeof args.startLine === 'number' && args.startLine > 0 ? Math.floor(args.startLine) : 1;
-              const endLine = typeof args.endLine === 'number' && args.endLine >= startLine ? Math.floor(args.endLine) : lines.length;
-              return { text: lines.slice(startLine - 1, endLine).join('\n') };
-            } finally {
-              await fh.close();
-            }
-          }
-
-          if (name === 'search_files') {
-            const pattern = typeof args.pattern === 'string' ? args.pattern : '';
-            if (!pattern) return { text: 'Missing pattern argument', isError: true };
-            if (isBlockedRead()) {
-              return { text: recordDenied({ kind: 'read_file', paths: [rawPath], description: `搜索受保护目录被拒：${rawPath}`, risk: 'high' }), isError: true };
-            }
-            const matches: string[] = [];
-            let scannedFiles = 0;
-            let scannedDirs = 0;
-            let scannedBytes = 0;
-            let limitReached = false;
-            const walkSearch = async (dirAbs: string, depth: number): Promise<void> => {
-              if (matches.length >= 100 || stopRequested || ac.signal.aborted) return;
-              if (
-                depth > MAX_SEARCH_DEPTH ||
-                scannedDirs >= MAX_SEARCH_DIRS ||
-                scannedFiles >= MAX_SEARCH_FILES ||
-                scannedBytes >= MAX_SEARCH_TOTAL_BYTES
-              ) {
-                limitReached = true;
-                return;
-              }
-              scannedDirs += 1;
-              const es = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
-              for (const e of es) {
-                if (matches.length >= 100 || stopRequested || ac.signal.aborted) break;
-                if (scannedDirs >= MAX_SEARCH_DIRS || scannedFiles >= MAX_SEARCH_FILES || scannedBytes >= MAX_SEARCH_TOTAL_BYTES) {
-                  limitReached = true;
-                  break;
-                }
-                if (SKIP_SEARCH_DIRS.has(e.name.toLowerCase())) continue;
-                const full = path.join(dirAbs, e.name);
-                if (isBlockedReadPath(full)) continue;
-                if (e.isDirectory()) {
-                  await walkSearch(full, depth + 1);
-                } else if (e.isFile()) {
-                  scannedFiles += 1;
-                  const remainingBudget = MAX_SEARCH_TOTAL_BYTES - scannedBytes;
-                  if (remainingBudget <= 0) {
-                    limitReached = true;
-                    break;
-                  }
-                  let fh: fs.FileHandle;
-                  try {
-                    fh = await fs.open(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-                  } catch {
-                    continue;
-                  }
-                  let txt = '';
-                  let stopLoop = false;
-                  try {
-                    if (stopRequested || ac.signal.aborted) {
-                      stopLoop = true;
-                    } else {
-                      const st = await fh.stat().catch(() => null);
-                      if (stopRequested || ac.signal.aborted) {
-                        stopLoop = true;
-                      } else if (st && st.isFile() && st.size <= MAX_READ_BYTES) {
-                        if (st.size > remainingBudget) {
-                          limitReached = true;
-                          stopLoop = true;
-                        } else {
-                          const readLimit = Math.min(MAX_READ_BYTES, remainingBudget);
-                          const { buffer, bytesRead } = await readHandleBounded(
-                            fh,
-                            readLimit,
-                            () => stopRequested || ac.signal.aborted,
-                          );
-                          scannedBytes += bytesRead;
-                          if (stopRequested || ac.signal.aborted) {
-                            stopLoop = true;
-                          } else {
-                            if (bytesRead === readLimit && scannedBytes >= MAX_SEARCH_TOTAL_BYTES) {
-                              const stAfter = await fh.stat().catch(() => null);
-                              if (stAfter && stAfter.size > bytesRead) {
-                                limitReached = true;
-                              }
-                            }
-                            txt = buffer.toString('utf8');
-                          }
-                        }
-                      }
-                    }
-                  } finally {
-                    await fh.close();
-                  }
-                  if (stopLoop) break;
-                  if (!txt || !txt.includes(pattern)) continue;
-                  const lines = txt.split('\n');
-                  lines.forEach((line, idx) => {
-                    if (matches.length < 100 && line.includes(pattern)) {
-                      matches.push(`${path.relative(realCwd, full)}:${idx + 1}: ${line.slice(0, 160)}`);
-                    }
-                  });
-                }
-              }
-            };
-            await walkSearch(resolved, 0);
-            if (matches.length === 0) {
-              return { text: limitReached ? 'No matches found (search limit reached).' : 'No matches found.' };
-            }
-            return { text: limitReached ? `${matches.join('\n')}\n...[search limit reached]` : matches.join('\n') };
-          }
-
-          if (name === 'write_file') {
-            if (!canWriteTarget()) {
-              return {
-                text: recordDenied({ kind: 'write_file', paths: [rawPath], description: `尝试写入副本外或受保护路径：${rawPath}`, risk: 'high' }),
-                isError: true,
-              };
-            }
-            if (typeof args.content !== 'string') {
-              return { text: 'Missing or invalid content argument (must be a string).', isError: true };
-            }
-            const content = args.content;
-            if (Buffer.byteLength(content, 'utf8') > MAX_WRITE_BYTES) {
-              return { text: `File content exceeds maximum write limit (${MAX_WRITE_BYTES} bytes).`, isError: true };
-            }
-            if (stopRequested || ac.signal.aborted) {
-              return { text: 'Operation aborted.', isError: true };
-            }
-            try {
-              await writeWorktreeTextFile(resolved, content, { allowedRoots: writableRoots, signal: ac.signal });
-            } catch (err) {
-              if (err instanceof Error && (err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ABORT_ERR')) {
-                return { text: 'Operation aborted.', isError: true };
-              }
-              if (err instanceof WorktreeSecurityError) {
-                return {
-                  text: recordDenied({ kind: 'write_file', paths: [rawPath], description: err.message, risk: 'high' }),
-                  isError: true,
-                };
-              }
-              const detail = err instanceof Error ? err.message : String(err);
-              const code =
-                typeof err === 'object' && err !== null && typeof (err as NodeJS.ErrnoException).code === 'string'
-                  ? (err as NodeJS.ErrnoException).code
-                  : undefined;
-              throw new FatalToolWriteError(
-                `写入文件「${rawPath}」时发生底层存储错误${code ? `（${code}）` : ''}：${detail}`,
-                err,
-              );
-            }
-            return { text: `Wrote ${path.relative(realCwd, resolved) || rawPath} (${content.length} chars).` };
-          }
-
-          // edit_file
-          if (!canWriteTarget()) {
-            return {
-              text: recordDenied({ kind: 'write_file', paths: [rawPath], description: `尝试修改副本外或受保护路径：${rawPath}`, risk: 'high' }),
-              isError: true,
-            };
-          }
-          if (typeof args.target !== 'string' || args.target.length === 0) {
-            return { text: 'Missing or invalid target argument (must be a non-empty string).', isError: true };
-          }
-          if (typeof args.replacement !== 'string') {
-            return { text: 'Missing or invalid replacement argument (must be a string).', isError: true };
-          }
-          const target = args.target;
-          const replacement = args.replacement;
-          let cur: string;
-          let identity: { dev: number; ino: number };
-          let readFh: fs.FileHandle;
-          try {
-            readFh = await fs.open(resolved, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-          } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
-            if (code === 'ELOOP' || code === 'EMLINK') {
-              return {
-                text: recordDenied({ kind: 'write_file', paths: [rawPath], description: `拒绝修改符号链接目标：${rawPath}`, risk: 'high' }),
-                isError: true,
-              };
-            }
-            throw err;
-          }
-          try {
-            const st = await readFh.stat();
-            if (!st.isFile() || st.nlink > 1) {
-              return {
-                text: recordDenied({ kind: 'write_file', paths: [rawPath], description: `拒绝修改非普通文件或硬链接目标：${rawPath}`, risk: 'high' }),
-                isError: true,
-              };
-            }
-            if (st.size > MAX_WRITE_BYTES) {
-              return { text: `Target file exceeds maximum editable size (${MAX_WRITE_BYTES} bytes).`, isError: true };
-            }
-            identity = { dev: st.dev, ino: st.ino };
-            const { buffer, bytesRead, aborted } = await readHandleBounded(
-              readFh,
-              MAX_WRITE_BYTES + 1,
-              () => stopRequested || ac.signal.aborted,
-            );
-            if (aborted || stopRequested || ac.signal.aborted) {
-              return { text: 'Operation aborted.', isError: true };
-            }
-            if (bytesRead > MAX_WRITE_BYTES) {
-              return { text: `Target file exceeds maximum editable size (${MAX_WRITE_BYTES} bytes).`, isError: true };
-            }
-            cur = buffer.toString('utf8');
-          } finally {
-            await readFh.close();
-          }
-          let count = 0;
-          let pos = 0;
-          while ((pos = cur.indexOf(target, pos)) !== -1) {
-            count += 1;
-            pos += target.length;
-          }
-          if (count === 0) return { text: 'Target substring not found in file.', isError: true };
-          const projectedBytes =
-            Buffer.byteLength(cur, 'utf8') +
-            count * (Buffer.byteLength(replacement, 'utf8') - Buffer.byteLength(target, 'utf8'));
-          if (projectedBytes > MAX_WRITE_BYTES) {
-            return { text: `Updated file content exceeds maximum write limit (${MAX_WRITE_BYTES} bytes).`, isError: true };
-          }
-          const updated = cur.split(target).join(replacement);
-          // 保留替换后真实 UTF-8 字节数二次校验，防止异常 Unicode 边界导致预估偏差超限
-          if (Buffer.byteLength(updated, 'utf8') > MAX_WRITE_BYTES) {
-            return { text: `Updated file content exceeds maximum write limit (${MAX_WRITE_BYTES} bytes).`, isError: true };
-          }
-          if (stopRequested || ac.signal.aborted) {
-            return { text: 'Operation aborted.', isError: true };
-          }
-          try {
-            await writeWorktreeTextFile(resolved, updated, {
-              allowedRoots: writableRoots,
-              expectedIdentity: identity,
-              signal: ac.signal,
-            });
-          } catch (err) {
-            if (err instanceof Error && (err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ABORT_ERR')) {
-              return { text: 'Operation aborted.', isError: true };
-            }
-            if (err instanceof WorktreeSecurityError) {
-              return {
-                text: recordDenied({ kind: 'write_file', paths: [rawPath], description: err.message, risk: 'high' }),
-                isError: true,
-              };
-            }
-            const detail = err instanceof Error ? err.message : String(err);
-            const code =
-              typeof err === 'object' && err !== null && typeof (err as NodeJS.ErrnoException).code === 'string'
-                ? (err as NodeJS.ErrnoException).code
-                : undefined;
-            throw new FatalToolWriteError(
-              `写入文件「${rawPath}」时发生底层存储错误${code ? `（${code}）` : ''}：${detail}`,
-              err,
-            );
-          }
-          return { text: `Updated ${path.relative(realCwd, resolved) || rawPath}.` };
+        const toolCtx: ApiAgentToolContext = {
+          realCwd,
+          writableRoots,
+          denyReadRoots,
+          caps,
+          startOpts,
+          ...(this.opts.sandboxRunner ? { sandboxRunner: this.opts.sandboxRunner } : {}),
+          commandTimeoutMs: this.opts.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+          signal: ac.signal,
+          isAborted: () => stopRequested || ac.signal.aborted,
+          recordDenied,
         };
+        const runTool = (name: string, args: Record<string, unknown>) =>
+          dispatchApiAgentTool(toolCtx, name, args);
 
         const systemPrompt = [
           'You are an AI software coding executor operating inside an isolated Git worktree.',

@@ -13,6 +13,7 @@ import {
 } from './api.js';
 import { DemoDiffCard, formatShortSha } from './DemoDiffCard.js';
 import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
+import { DemoAnnotationSection } from './novice/DemoAnnotationSection.js';
 
 export type PreviewViewportMode = 'desktop' | 'mobile';
 
@@ -902,167 +903,26 @@ export function NoviceDemoPage({
                 </div>
               </div>
 
-              {/* 点选批注气泡表单 */}
-              {pinMode && pinPoint && (
-                <div className="box demo-annotation-bubble stack-tight" data-testid="demo-annotation-bubble">
-                  <div className="row sb">
-                    <strong>新建画面批注（Pin &amp; Edit）</strong>
-                    <span className="muted" data-testid="demo-annotation-coords">
-                      相对区域：x={pinPoint.boundingBox.x}, y={pinPoint.boundingBox.y}, 宽={pinPoint.boundingBox.width}, 高={pinPoint.boundingBox.height}
-                    </span>
-                  </div>
-
-                  <div className="demo-selector-presets">
-                    <span className="muted">快速选区：</span>
-                    {PIN_SELECTOR_PRESETS.map((preset) => (
-                      <button
-                        key={preset.value}
-                        type="button"
-                        className={`secondary demo-preset-chip${selectorInput === preset.value ? ' is-picked' : ''}`}
-                        data-testid={`demo-selector-preset-${preset.value.replace(/[^a-zA-Z0-9_-]/g, '')}`}
-                        onClick={() => setSelectorInput(preset.value)}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="wizard-form-grid">
-                    <label>
-                      <strong>页面区域选择器（可手填）</strong>
-                      <input
-                        type="text"
-                        data-testid="demo-annotation-selector"
-                        value={selectorInput}
-                        disabled={busy}
-                        placeholder="例如：header、h1、#gallery、#contact-form"
-                        onChange={(e) => setSelectorInput(e.target.value)}
-                      />
-                    </label>
-                    <label>
-                      <strong>当前可见文字摘录（选填）</strong>
-                      <input
-                        type="text"
-                        data-testid="demo-annotation-element-text"
-                        value={elementTextInput}
-                        disabled={busy}
-                        placeholder="例如：首页大标题或按钮文字"
-                        onChange={(e) => setElementTextInput(e.target.value)}
-                      />
-                    </label>
-                  </div>
-
-                  <label>
-                    <strong>大白话修改意见（必填）</strong>
-                    <textarea
-                      rows={3}
-                      data-testid="demo-annotation-comment"
-                      value={commentInput}
-                      disabled={busy}
-                      placeholder="例如：把主标题改成「光影瞬间摄影馆」，并让手机端字体稍微柔和一点"
-                      onChange={(e) => setCommentInput(e.target.value)}
-                    />
-                  </label>
-
-                  <div className="row">
-                    <button
-                      type="button"
-                      data-testid="demo-annotation-submit"
-                      disabled={busy || !commentInput.trim() || !selectorInput.trim()}
-                      onClick={() => void handleSubmitAnnotation()}
-                    >
-                      {activeAction === 'annotate' ? '正在提交并生成任务…' : '提交批注并生成修改任务'}
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary"
-                      data-testid="demo-annotation-cancel"
-                      disabled={busy}
-                      onClick={() => setPinPoint(null)}
-                    >
-                      取消此图钉
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* 刚刚生成的标准 Task 联动入口 */}
-              {createdTaskBanner && (
-                <div
-                  className="box novice-banner novice-banner-ready"
-                  data-testid="demo-annotation-created"
-                >
-                  <div className="row sb">
-                    <div className="grow">
-                      <strong>
-                        已生成标准施工任务：<code data-testid="demo-created-task-id">{createdTaskBanner.task.id}</code>
-                      </strong>
-                      <div className="muted">
-                        当前状态：{createdTaskBanner.task.layer.statusTag} · 目标选区：
-                        <code>{createdTaskBanner.annotation.selector}</code>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="secondary"
-                      data-testid="demo-open-linked-task"
-                      onClick={() => onOpenTask(effectiveProjectId, createdTaskBanner.task.id)}
-                    >
-                      前往专业工作台查看任务
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* 全部批注历史与解决状态 */}
-              <div className="stack-tight" data-testid="demo-annotations-list">
-                <div className="row sb">
-                  <h3>批注历史记录（{state.annotations.length}）</h3>
-                  <span className="muted">
-                    待解决 {pendingAnnotationCount} 条 · 已合入{' '}
-                    {state.annotations.length - pendingAnnotationCount} 条
-                  </span>
-                </div>
-                {state.annotations.length === 0 ? (
-                  <p className="muted">还没有提交过画面批注。启动预览并开启批注模式即可在页面上直接提修改意见。</p>
-                ) : (
-                  <div className="stack-tight">
-                    {[...state.annotations].reverse().map((ann) => (
-                      <div
-                        key={ann.id}
-                        className="demo-annotation-row"
-                        data-testid={`demo-annotation-item-${ann.id}`}
-                        data-resolved={Boolean(ann.resolvedCommitSha)}
-                      >
-                        <div className="row sb">
-                          <div className="row">
-                            <span className={ann.resolvedCommitSha ? 'tag ok' : 'tag warn'}>
-                              {ann.resolvedCommitSha
-                                ? `已落实（${formatShortSha(ann.resolvedCommitSha)}）`
-                                : '待施工与保存'}
-                            </span>
-                            <code>{ann.selector}</code>
-                            <span className="muted">
-                              ({Math.round(ann.boundingBox.x)}, {Math.round(ann.boundingBox.y)})
-                            </span>
-                          </div>
-                          {ann.linkedTaskId && (
-                            <button
-                              type="button"
-                              className="link"
-                              data-testid={`demo-annotation-task-${ann.id}`}
-                              onClick={() => onOpenTask(effectiveProjectId, ann.linkedTaskId!)}
-                            >
-                              查看任务 {ann.linkedTaskId}
-                            </button>
-                          )}
-                        </div>
-                        <p>{ann.comment}</p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <DemoAnnotationSection
+                projectId={effectiveProjectId}
+                pinMode={pinMode}
+                pinPoint={pinPoint}
+                selectorPresets={PIN_SELECTOR_PRESETS}
+                selectorInput={selectorInput}
+                elementTextInput={elementTextInput}
+                commentInput={commentInput}
+                busy={busy}
+                annotating={activeAction === 'annotate'}
+                createdTaskBanner={createdTaskBanner}
+                annotations={state.annotations}
+                pendingAnnotationCount={pendingAnnotationCount}
+                onSelectorChange={setSelectorInput}
+                onElementTextChange={setElementTextInput}
+                onCommentChange={setCommentInput}
+                onSubmitAnnotation={() => void handleSubmitAnnotation()}
+                onCancelPin={() => setPinPoint(null)}
+                onOpenTask={onOpenTask}
+              />
             </section>
           )}
 

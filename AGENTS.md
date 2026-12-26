@@ -51,7 +51,7 @@
 
 ## 5. 当前开发阶段与特别授权
 
-- **当前阶段**：工程治理阶段（活跃主干 `origin/rebuild`，开发运行时锁定 **Node 22 LTS**，见 `.nvmrc` 与 `package.json` `engines >=22.22.2 <23`）。
+- **当前阶段**：工程治理与新手建站模式持续加固阶段（活跃主干 `origin/rebuild`，开发运行时锁定 **Node 26 LTS**，见 `.nvmrc` 与 `package.json` `engines >=26.0.0 <27`）。
 - **CONTROL 授权**：Owner 于 2026-12-20 正式授权 **Gemini 担任本项目 `CONTROL`（技术与任务总负责）**，直接负责技术路线裁决、治理与开发任务拆解派发、候选验收、复核仲裁与两轮熔断判定。
 - **现阶段任务协作分工**（按任务指令生效）：**Antigravity** 承担主开发编码与本地验收；**Codex** 承担独立复核并直接整改发现的缺陷。
 - **Owner 保留的不可委托人工节点**：
@@ -90,7 +90,7 @@
 
 开工前必须执行以下检查并记入报告：
 1. 核对当前目录、分支、`HEAD` SHA、`git status` 与 `git worktree list`，确认处于授权的独立分支或 `.worktrees/<TASK_ID>`；
-2. 核对运行时：`node -v` 满足 `.nvmrc`（Node 22 LTS），Electron 二进制可用（`node node_modules/electron/cli.js --version`）；
+2. 核对运行时：`node -v` 满足 `.nvmrc`（Node 26 LTS），Electron 二进制可用（`node node_modules/electron/cli.js --version`）；
 3. 核对影响范围：先检索现有模块、调用方、IPC 契约、状态机与测试，确认可复用或根因修复的路径后再决定新增文件；
 4. 仅修改授权文件及必要一致性文件；删除、重命名或迁移任何文件前必须先核实全部引用与恢复手段。
 
