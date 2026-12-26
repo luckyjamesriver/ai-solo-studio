@@ -1429,12 +1429,14 @@ const RawDemoBootstrapInputSchema = z.union([
   z
     .object({
       stage: DemoStageSchema.optional(),
+      confirmOverwriteExisting: z.boolean().optional(),
     })
     .strict(),
 ]);
 
 export interface DemoBootstrapInput {
   stage?: DemoStage;
+  confirmOverwriteExisting?: boolean;
 }
 
 export function validateDemoBootstrapInput(raw: unknown): DemoBootstrapInput {
@@ -1446,7 +1448,12 @@ export function validateDemoBootstrapInput(raw: unknown): DemoBootstrapInput {
   if (typeof parsed.data === 'string') {
     return { stage: parsed.data };
   }
-  return parsed.data?.stage ? { stage: parsed.data.stage } : {};
+  return {
+    ...(parsed.data?.stage ? { stage: parsed.data.stage } : {}),
+    ...(parsed.data?.confirmOverwriteExisting !== undefined
+      ? { confirmOverwriteExisting: parsed.data.confirmOverwriteExisting }
+      : {}),
+  };
 }
 
 const RawDemoAcceptanceInputSchema = z

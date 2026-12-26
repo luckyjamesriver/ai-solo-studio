@@ -67,6 +67,7 @@ export interface Repository<T> {
 type Obj = Record<string, unknown>;
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ATOMIC_TMP_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json\.\d+$/;
 const MAX_ATTEMPTS = 200;
 
 const Envelope = z.object({
@@ -466,8 +467,11 @@ export class RecordStore {
     let buf: Buffer;
     try {
       buf = await fs.readFile(this.logFile);
-    } catch {
-      return { events: [], validBytes: 0, truncated: false, badLines: [] };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { events: [], validBytes: 0, truncated: false, badLines: [] };
+      }
+      throw e;
     }
     const lastNl = buf.lastIndexOf(0x0a);
     const validBytes = lastNl + 1;
@@ -490,13 +494,21 @@ export class RecordStore {
     return { events, validBytes, truncated, badLines };
   }
 
-  private replay(events: LogEvent[], warnings: string[]): Map<string, ReplayState & { collection: string; id: string }> {
+  private replay(
+    events: LogEvent[],
+    warnings: string[],
+  ): { states: Map<string, ReplayState & { collection: string; id: string }>; brokenKeys: Set<string> } {
     const states = new Map<string, ReplayState & { collection: string; id: string }>();
+    const brokenKeys = new Set<string>();
     for (const e of events) {
       if (!e.collection || !e.id) continue;
       const key = `${e.collection}/${e.id}`;
       const st = states.get(key);
       if (e.type === 'rollback') {
+        if (brokenKeys.has(key)) {
+          warnings.push(`日志里 ${key} 已发生修订断裂，已跳过后续回滚事件（修订 ${e.revision ?? '?'}）`);
+          continue;
+        }
         if (st && st.revision === e.revision) {
           if (st.prev) states.set(key, { ...st.prev, collection: e.collection, id: e.id });
           else states.delete(key);
@@ -506,15 +518,28 @@ export class RecordStore {
       if (e.revision === undefined || (!e.snapshot && !e.patch)) continue; // duplicate / conflict / stale_run 等不改变记录
       if (e.type === 'duplicate' || e.type === 'conflict' || e.type === 'stale_run') continue;
       let data: Obj;
-      if (e.snapshot) data = e.snapshot;
-      else if (st && e.patch) data = applyPatch(st.data, e.patch);
-      else {
-        warnings.push(`日志里 ${key} 的修订 ${e.revision} 找不到上一版，已跳过`);
+      if (e.snapshot) {
+        data = e.snapshot;
+        brokenKeys.delete(key);
+      } else if (brokenKeys.has(key)) {
+        // 已发生修订号断裂：立即停止该记录的后续增量重放，绝不把后续 patch 应用到错误旧版上
+        continue;
+      } else if (!st) {
+        brokenKeys.add(key);
+        warnings.push(`日志里 ${key} 的修订 ${e.revision} 找不到上一版，已停止该记录的增量恢复`);
+        continue;
+      } else if (e.revision !== st.revision + 1) {
+        brokenKeys.add(key);
+        warnings.push(`日志里 ${key} 的修订号不连续（${st.revision} → ${e.revision}），已停止该记录的增量恢复`);
+        continue;
+      } else if (e.patch) {
+        data = applyPatch(st.data, e.patch);
+      } else {
         continue;
       }
-      if (st && e.revision !== st.revision + 1 && !e.snapshot) warnings.push(`日志里 ${key} 的修订号不连续（${st.revision} → ${e.revision}）`);
       const attempts = [...(st?.attempts ?? []), ...(e.attemptId ? [{ id: e.attemptId, revision: e.revision }] : [])].slice(-MAX_ATTEMPTS);
       const prevRun = st?.currentRunId;
+      const nextRunId = e.startRun || (e.type === 'adopt' && e.runId !== undefined) ? e.runId : prevRun;
       const { prev: _drop, ...prevBare } = st ?? ({} as ReplayState);
       void _drop;
       states.set(key, {
@@ -522,14 +547,14 @@ export class RecordStore {
         id: e.id,
         data,
         revision: e.revision,
-        currentRunId: e.startRun ? e.runId : prevRun,
+        currentRunId: nextRunId,
         schema: e.schema_version ?? st?.schema ?? 0,
         attempts,
         ts: e.ts,
         prev: st ? (prevBare as Omit<ReplayState, 'prev'>) : undefined,
       });
     }
-    return states;
+    return { states, brokenKeys };
   }
 
   /** 启动对账：截断不完整的日志末行；以日志为准补写/重建汇总；清理残留临时文件。 */
@@ -543,25 +568,49 @@ export class RecordStore {
     }
     for (const n of log.badLines) report.warnings.push(`事件日志第 ${n} 行无法解析，已跳过。`);
     this.seq = log.events.reduce((m, e) => Math.max(m, e.seq), 0);
-    const states = this.replay(log.events, report.warnings);
+    const { states, brokenKeys } = this.replay(log.events, report.warnings);
 
-    for (const [key, st] of states) {
-      const file = this.recordFile(st.collection, st.id);
+    const allLogKeys = new Set<string>([...states.keys(), ...brokenKeys]);
+    for (const key of allLogKeys) {
+      const st = states.get(key);
+      const [collection = '', id = ''] = key.split('/');
+      if (!collection || !id) continue;
+      const file = this.recordFile(collection, id);
       let env: EnvelopeT | null = null;
-      let broken = false;
+      let brokenEnv = false;
       try {
         env = await this.readEnvelope(file);
       } catch {
-        broken = true;
+        brokenEnv = true;
       }
+
+      // 修订号断裂的记录严禁使用不完整的重放结果覆盖磁盘记录（尤其是完好的有效记录）
+      if (brokenKeys.has(key)) {
+        if (env && !brokenEnv) {
+          report.warnings.push(`记录 ${key} 的事件日志存在修订断裂，已保留原始有效记录文件（修订 ${env.revision}）与日志，未做覆盖。`);
+        } else {
+          report.warnings.push(`记录 ${key} 的事件日志存在修订断裂且磁盘记录缺失或损坏，无法安全增量重建，请人工核查。`);
+        }
+        continue;
+      }
+
+      if (!st) continue;
       if (env && env.revision > st.revision) {
-        // 汇总比日志新：日志缺失。把汇总补记进日志，不覆盖它
-        await this.logEvent({ type: 'adopt', collection: st.collection, id: st.id, revision: env.revision, schema_version: env.schema_version, snapshot: env.data, ...(env.currentRunId ? { runId: env.currentRunId } : {}) });
+        // 汇总比日志新：日志缺失。把汇总补记进日志，不覆盖它（保留 currentRunId 围栏身份）
+        await this.logEvent({
+          type: 'adopt',
+          collection: st.collection,
+          id: st.id,
+          revision: env.revision,
+          schema_version: env.schema_version,
+          snapshot: env.data,
+          ...(env.currentRunId !== undefined ? { runId: env.currentRunId, startRun: true } : {}),
+        });
         report.adopted.push(key);
         continue;
       }
-      const needs = !env || broken || env.revision < st.revision;
-      const differs = !!env && !broken && env.revision === st.revision && !sameJson(env.data, st.data);
+      const needs = !env || brokenEnv || env.revision < st.revision;
+      const differs = !!env && !brokenEnv && env.revision === st.revision && !sameJson(env.data, st.data);
       if (needs || differs) {
         const rebuilt: EnvelopeT = {
           schema_version: st.schema,
@@ -586,23 +635,37 @@ export class RecordStore {
     }
     for (const c of collections) {
       const dir = path.join(recordsRoot, c);
-      for (const name of await fs.readdir(dir)) {
+      for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const name = entry.name;
         const f = path.join(dir, name);
         if (!name.endsWith('.json')) {
-          await removeFile(f); // write-file-atomic 中断后残留的临时文件（名字是 <id>.json.<数字>）
-          report.removedTemp.push(name);
+          // 仅清理 write-file-atomic 中断后残留的精确格式临时文件（<id>.json.<数字>），绝不误删其他文件
+          if (ATOMIC_TMP_RE.test(name)) {
+            await removeFile(f);
+            report.removedTemp.push(name);
+          }
           continue;
         }
         const id = name.slice(0, -5);
-        if (states.has(`${c}/${id}`)) continue;
+        const key = `${c}/${id}`;
+        if (states.has(key) || brokenKeys.has(key)) continue;
         try {
           const env = await this.readEnvelope(f);
           if (env) {
-            await this.logEvent({ type: 'adopt', collection: c, id, revision: env.revision, schema_version: env.schema_version, snapshot: env.data, ...(env.currentRunId ? { runId: env.currentRunId } : {}) });
-            report.adopted.push(`${c}/${id}`);
+            await this.logEvent({
+              type: 'adopt',
+              collection: c,
+              id,
+              revision: env.revision,
+              schema_version: env.schema_version,
+              snapshot: env.data,
+              ...(env.currentRunId !== undefined ? { runId: env.currentRunId, startRun: true } : {}),
+            });
+            report.adopted.push(key);
           }
         } catch {
-          report.warnings.push(`记录 ${c}/${id} 无法解析，日志里也没有它，需要人工查看。`);
+          report.warnings.push(`记录 ${key} 无法解析，日志里也没有它，需要人工查看。`);
         }
       }
     }
@@ -616,7 +679,8 @@ export class RecordStore {
   async replayAll(): Promise<Map<string, { data: Obj; revision: number; currentRunId?: string | undefined }>> {
     const log = await this.readLog();
     const out = new Map<string, { data: Obj; revision: number; currentRunId?: string | undefined }>();
-    for (const [k, s] of this.replay(log.events, [])) out.set(k, { data: s.data, revision: s.revision, currentRunId: s.currentRunId });
+    const { states } = this.replay(log.events, []);
+    for (const [k, s] of states) out.set(k, { data: s.data, revision: s.revision, currentRunId: s.currentRunId });
     return out;
   }
 

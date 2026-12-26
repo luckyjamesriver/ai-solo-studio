@@ -6,6 +6,7 @@ import {
   resolveRealOrNearestParent,
 } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
+import { withProjectWriteLock } from '../git/project-lock.js';
 import {
   RecordStore,
   StateConflictError,
@@ -901,11 +902,19 @@ export class PublishStore {
           throw new PublishForbiddenError('主项目存在未保存改动，请先清理后再执行代码发布 Tag 回退。');
         }
 
-        const newHeadCommitSha = await G.restoreTo(
-          this.projectRoot,
-          targetCommitSha,
-          `studio(novice-publish): 无损回退至发布保存点 ${tag}`,
-        );
+        const newHeadCommitSha = await withProjectWriteLock(this.projectRoot, async () => {
+          if (!(await G.isClean(this.projectRoot))) {
+            throw new PublishForbiddenError('主项目存在未保存改动，请先清理后再执行代码发布 Tag 回退。');
+          }
+          const curBranch = await G.currentBranch(this.projectRoot);
+          const curHead = await G.headSha(this.projectRoot);
+          return G.restoreTo(
+            this.projectRoot,
+            targetCommitSha,
+            `studio(novice-publish): 无损回退至发布保存点 ${tag}`,
+            { branch: curBranch, headSha: curHead },
+          );
+        });
         // 代码回退后强制触发 DemoStore 对账（若产生新提交则自动重置机器验收并重新锁定发布）
         const demoAfter = await this.reconcileDemoAfterCodeRollback();
 

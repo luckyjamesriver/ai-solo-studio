@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as G from '../git/git.js';
+import { withProjectWriteLock } from '../git/project-lock.js';
 import { exportTask, importReport, saveImportRecord, type ImportResult } from '../thinking/handoff/index.js';
 import { next, canFire, type TaskEvent } from './state.js';
 import { MESSAGES, uncheckedReasonText } from './messages.js';
@@ -1666,7 +1667,7 @@ export class TaskRunner extends EventEmitter {
   async save(id: string, opts: SaveTaskOptions = {}): Promise<SaveResult> {
     if (!this.enter(id)) return this.busyFail();
     try {
-      return await this.doSave(id, opts);
+      return await withProjectWriteLock(this.opts.repo, () => this.doSave(id, opts));
     } finally {
       this.leave(id);
     }
@@ -2208,7 +2209,12 @@ export class TaskRunner extends EventEmitter {
           return { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal, files: drift };
         }
 
-        await G.restoreTo(repo, preHead, `studio: 保存后核对失败，已恢复「${t.plan?.goal ?? t.request}」`);
+        await G.restoreTo(
+          repo,
+          preHead,
+          `studio: 保存后核对失败，已恢复「${t.plan?.goal ?? t.request}」`,
+          { branch: binding.branch, headSha: mergeCommit },
+        );
         delete t.uncheckedConfirm;
         delete t.trialChecks;
         this.opStep(t, '保存后核对任务内容', false, drift.join(','));
@@ -2425,56 +2431,63 @@ export class TaskRunner extends EventEmitter {
   async undo(id: string): Promise<UndoResult> {
     if (!this.enter(id)) return this.busyFail();
     try {
-      const t = await this.load(id);
-      const repo = this.opts.repo;
-      if (t.manualReview) return { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal };
-      const rec = t.saveRecord;
-      if (!['saved', 'undo_failed'].includes(t.state) || !rec) return { ok: false, reason: 'not_allowed', detail: '这个任务没有可以撤销的保存。' };
-      const lock = await this.findProjectLock(id);
-      if (lock) return this.projectLockFail(lock);
-      const d = await G.detectExternalDrivers(repo);
-      if (!d.supported) return { ok: false, reason: 'external_driver', detail: MESSAGES.externalDriver, files: d.drivers };
-      const branch = await G.currentBranch(repo);
-      if (branch !== rec.branch) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
-      if ((await G.headSha(repo)) !== rec.mergeCommit) return this.undoHeadMismatchFail(t);
-      const dirty = await G.dirtyFiles(repo);
-      if (dirty.length) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused, files: dirty };
+      return await withProjectWriteLock(this.opts.repo, async () => {
+        const t = await this.load(id);
+        const repo = this.opts.repo;
+        if (t.manualReview) return { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal };
+        const rec = t.saveRecord;
+        if (!['saved', 'undo_failed'].includes(t.state) || !rec) return { ok: false, reason: 'not_allowed', detail: '这个任务没有可以撤销的保存。' };
+        const lock = await this.findProjectLock(id);
+        if (lock) return this.projectLockFail(lock);
+        const d = await G.detectExternalDrivers(repo);
+        if (!d.supported) return { ok: false, reason: 'external_driver', detail: MESSAGES.externalDriver, files: d.drivers };
+        const branch = await G.currentBranch(repo);
+        if (branch !== rec.branch) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
+        if ((await G.headSha(repo)) !== rec.mergeCommit) return this.undoHeadMismatchFail(t);
+        const dirty = await G.dirtyFiles(repo);
+        if (dirty.length) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused, files: dirty };
 
-      // R3-04：恢复前核实“要撤销的这次写入”确实是本任务的保存提交（父提交身份 + trialCommit 绑定）
-      const writeIdentity = await this.verifyMergeIdentity(repo, {
-        ...(rec.preMergeHead ? { preHead: rec.preMergeHead } : {}),
-        ...(rec.taskCommit ? { taskCommit: rec.taskCommit } : {}),
-        ...(rec.trialCommit ? { trialCommit: rec.trialCommit } : {}),
-      }, rec.mergeCommit);
-      if (writeIdentity) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
-      this.beginOp(t, 'undo', { preHead: rec.mergeCommit });
-      await this.persist(t);
-      try {
-        const undoCommit = await G.restoreTo(repo, rec.preMergeHead, `studio: 撤销「${t.plan?.goal ?? t.request}」`);
-        this.opStep(t, '恢复到保存之前', true, undoCommit);
-        this.endOp(t, 'finished');
-        t.op!.undoCommit = undoCommit;
-        t.undoRecord = { commit: undoCommit, undoneAt: new Date().toISOString() };
-        await this.fire(t, 'undo');
-        return { ok: true, task: t, message: MESSAGES.undone };
-      } catch (e) {
-        const postDirty = await G.dirtyFiles(repo).catch(() => ['?']);
-        const intact = (await G.headSha(repo).catch(() => '')) === rec.mergeCommit && postDirty.length === 0;
-        const affected = postDirty.filter((x) => x !== '?').map(safeRelPath).filter((x): x is string => !!x);
-        this.opStep(t, '撤销失败', false, e instanceof G.GitError ? e.stderr.trim().slice(0, 500) : String(e));
-        this.endOp(t, 'interrupted');
-        if (!intact) {
-          t.manualReview = {
-            reason: '撤销失败后，主项目的版本或文件与撤销前不一致。',
-            at: new Date().toISOString(),
-            ...(affected.length ? { files: affected } : {}),
-          };
+        // R3-04：恢复前核实“要撤销的这次写入”确实是本任务的保存提交（父提交身份 + trialCommit 绑定）
+        const writeIdentity = await this.verifyMergeIdentity(repo, {
+          ...(rec.preMergeHead ? { preHead: rec.preMergeHead } : {}),
+          ...(rec.taskCommit ? { taskCommit: rec.taskCommit } : {}),
+          ...(rec.trialCommit ? { trialCommit: rec.trialCommit } : {}),
+        }, rec.mergeCommit);
+        if (writeIdentity) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
+        this.beginOp(t, 'undo', { preHead: rec.mergeCommit });
+        await this.persist(t);
+        try {
+          const undoCommit = await G.restoreTo(
+            repo,
+            rec.preMergeHead,
+            `studio: 撤销「${t.plan?.goal ?? t.request}」`,
+            { branch: rec.branch, headSha: rec.mergeCommit },
+          );
+          this.opStep(t, '恢复到保存之前', true, undoCommit);
+          this.endOp(t, 'finished');
+          t.op!.undoCommit = undoCommit;
+          t.undoRecord = { commit: undoCommit, undoneAt: new Date().toISOString() };
+          await this.fire(t, 'undo');
+          return { ok: true, task: t, message: MESSAGES.undone };
+        } catch (e) {
+          const postDirty = await G.dirtyFiles(repo).catch(() => ['?']);
+          const intact = (await G.headSha(repo).catch(() => '')) === rec.mergeCommit && postDirty.length === 0;
+          const affected = postDirty.filter((x) => x !== '?').map(safeRelPath).filter((x): x is string => !!x);
+          this.opStep(t, '撤销失败', false, e instanceof G.GitError ? e.stderr.trim().slice(0, 500) : String(e));
+          this.endOp(t, 'interrupted');
+          if (!intact) {
+            t.manualReview = {
+              reason: '撤销失败后，主项目的版本或文件与撤销前不一致。',
+              at: new Date().toISOString(),
+              ...(affected.length ? { files: affected } : {}),
+            };
+          }
+          await this.fire(t, 'undo_failed');
+          return intact
+            ? { ok: false, reason: 'failed', detail: '撤销没有成功，项目保持原样。你可以稍后重试。' }
+            : { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal, ...(affected.length ? { files: affected } : {}) };
         }
-        await this.fire(t, 'undo_failed');
-        return intact
-          ? { ok: false, reason: 'failed', detail: '撤销没有成功，项目保持原样。你可以稍后重试。' }
-          : { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal, ...(affected.length ? { files: affected } : {}) };
-      }
+      });
     } finally {
       this.leave(id);
     }

@@ -7,6 +7,7 @@ import {
   type SandboxCommandRunner,
 } from '../checks/scripts.js';
 import * as G from '../git/git.js';
+import { withProjectWriteLock } from '../git/project-lock.js';
 import {
   RecordStore,
   StateConflictError,
@@ -456,101 +457,107 @@ export class DemoStore {
 
   async bootstrap(rawInput?: unknown, now: Date = new Date()): Promise<NoviceDemoStateView> {
     const parsedInput = validateDemoBootstrapInput(rawInput);
-    return this.withGate(async () => {
-      await this.assertProjectReadyForWrite();
-      const freezeSnap = await this.queryFreezeSnapshot();
-      if (freezeSnap.reopenedDraft) {
-        throw new DemoSpecNotFrozenError(
-          '当前需求方案处于修订草稿态（尚未重新冻结），请先完成确认并冻结最新规格后再初始化或升级 Demo 阶段。',
+    return this.withGate(() =>
+      withProjectWriteLock(this.projectRoot, async () => {
+        await this.assertProjectReadyForWrite();
+        const freezeSnap = await this.queryFreezeSnapshot();
+        if (freezeSnap.reopenedDraft) {
+          throw new DemoSpecNotFrozenError(
+            '当前需求方案处于修订草稿态（尚未重新冻结），请先完成确认并冻结最新规格后再初始化或升级 Demo 阶段。',
+          );
+        }
+
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const reconciled = await this.reconcileLocked(store, stored, now);
+        const current = reconciled.value;
+        const targetStage = parsedInput.stage ?? resolveNextDemoStage(current.currentStage);
+        const targetSpecVersion = freezeSnap.approvedVersion ?? current.specVersion;
+        const specChanged =
+          current.initialized &&
+          targetSpecVersion !== null &&
+          current.specVersion !== null &&
+          targetSpecVersion !== current.specVersion;
+
+        const scaffolded = await scaffoldNoviceSite({
+          projectRoot: this.projectRoot,
+          stage: targetStage,
+          preferredSpecVersion: targetSpecVersion,
+          preserveCustomizations: current.initialized && !specChanged,
+          allowExistingManagedFiles: current.initialized,
+          ...(parsedInput.confirmOverwriteExisting !== undefined
+            ? { confirmOverwriteExisting: parsedInput.confirmOverwriteExisting }
+            : {}),
+        });
+
+        const approvedDigest = await scriptsDigest(this.projectRoot);
+        const iso = now.toISOString();
+        const nextSnapshots = current.snapshots.map((s) => ({ ...s }));
+        if (
+          scaffolded.committed &&
+          scaffolded.beforeCommitSha !== scaffolded.afterCommitSha &&
+          scaffolded.changedFiles.length > 0
+        ) {
+          const honesty = getDemoStageHonesty(targetStage);
+          nextSnapshots.push(
+            createDemoDiffSnapshot({
+              demoStage: targetStage,
+              beforeCommitSha: scaffolded.beforeCommitSha,
+              afterCommitSha: scaffolded.afterCommitSha,
+              changedFiles: scaffolded.changedFiles,
+              summary: current.initialized
+                ? `阶段切换至 ${honesty.title}`
+                : `初始化生成 ${honesty.title}`,
+              annotationIds: [],
+              createdAt: iso,
+            }),
+          );
+        }
+
+        const nextUserTrack = applyUserTrackPatch(current.acceptance.userTrack, undefined, {
+          contactFormEnabled: scaffolded.contactFormEnabled,
+          hasPendingAnnotations: this.hasPendingAnnotations(current.annotations),
+          now,
+        });
+        const nextMachineTrack = scaffolded.committed
+          ? createInitialMachineTrack()
+          : current.acceptance.machineTrack;
+        const nextAcceptance = buildDualTrackAcceptance(nextMachineTrack, nextUserTrack);
+
+        const nextRecord: NoviceDemoRecord = {
+          ...current,
+          initialized: true,
+          currentStage: targetStage,
+          specVersion: scaffolded.specVersion,
+          templateId: scaffolded.template.id,
+          siteName: scaffolded.siteName,
+          contactFormEnabled: scaffolded.contactFormEnabled,
+          contactFormDelivery: scaffolded.contactFormDelivery,
+          authorizedScriptsDigest: approvedDigest ?? null,
+          scaffoldScriptsDigest: scaffolded.scaffoldScriptsDigest,
+          baselineCommitSha: current.baselineCommitSha ?? scaffolded.afterCommitSha,
+          currentCommitSha: scaffolded.afterCommitSha,
+          snapshots: nextSnapshots,
+          acceptance: nextAcceptance,
+          updatedAt: iso,
+        };
+
+        const saved = await this.commitRecordLocked(
+          store,
+          reconciled.revision,
+          nextRecord,
+          'novice_demo_bootstrap',
         );
-      }
-
-      const { store, stored } = await this.loadOrCreateLocked(now);
-      const reconciled = await this.reconcileLocked(store, stored, now);
-      const current = reconciled.value;
-      const targetStage = parsedInput.stage ?? resolveNextDemoStage(current.currentStage);
-      const targetSpecVersion = freezeSnap.approvedVersion ?? current.specVersion;
-      const specChanged =
-        current.initialized &&
-        targetSpecVersion !== null &&
-        current.specVersion !== null &&
-        targetSpecVersion !== current.specVersion;
-
-      const scaffolded = await scaffoldNoviceSite({
-        projectRoot: this.projectRoot,
-        stage: targetStage,
-        preferredSpecVersion: targetSpecVersion,
-        preserveCustomizations: current.initialized && !specChanged,
-      });
-
-      const approvedDigest = await scriptsDigest(this.projectRoot);
-      const iso = now.toISOString();
-      const nextSnapshots = current.snapshots.map((s) => ({ ...s }));
-      if (
-        scaffolded.committed &&
-        scaffolded.beforeCommitSha !== scaffolded.afterCommitSha &&
-        scaffolded.changedFiles.length > 0
-      ) {
-        const honesty = getDemoStageHonesty(targetStage);
-        nextSnapshots.push(
-          createDemoDiffSnapshot({
-            demoStage: targetStage,
-            beforeCommitSha: scaffolded.beforeCommitSha,
-            afterCommitSha: scaffolded.afterCommitSha,
-            changedFiles: scaffolded.changedFiles,
-            summary: current.initialized
-              ? `阶段切换至 ${honesty.title}`
-              : `初始化生成 ${honesty.title}`,
-            annotationIds: [],
-            createdAt: iso,
-          }),
-        );
-      }
-
-      const nextUserTrack = applyUserTrackPatch(current.acceptance.userTrack, undefined, {
-        contactFormEnabled: scaffolded.contactFormEnabled,
-        hasPendingAnnotations: this.hasPendingAnnotations(current.annotations),
-        now,
-      });
-      const nextMachineTrack = scaffolded.committed
-        ? createInitialMachineTrack()
-        : current.acceptance.machineTrack;
-      const nextAcceptance = buildDualTrackAcceptance(nextMachineTrack, nextUserTrack);
-
-      const nextRecord: NoviceDemoRecord = {
-        ...current,
-        initialized: true,
-        currentStage: targetStage,
-        specVersion: scaffolded.specVersion,
-        templateId: scaffolded.template.id,
-        siteName: scaffolded.siteName,
-        contactFormEnabled: scaffolded.contactFormEnabled,
-        contactFormDelivery: scaffolded.contactFormDelivery,
-        authorizedScriptsDigest: approvedDigest ?? null,
-        scaffoldScriptsDigest: scaffolded.scaffoldScriptsDigest,
-        baselineCommitSha: current.baselineCommitSha ?? scaffolded.afterCommitSha,
-        currentCommitSha: scaffolded.afterCommitSha,
-        snapshots: nextSnapshots,
-        acceptance: nextAcceptance,
-        updatedAt: iso,
-      };
-
-      const saved = await this.commitRecordLocked(
-        store,
-        reconciled.revision,
-        nextRecord,
-        'novice_demo_bootstrap',
-      );
-      await store.appendEvent('novice_demo_bootstrapped', {
-        recordId: this.recordId,
-        stage: targetStage,
-        specVersion: scaffolded.specVersion,
-        templateId: scaffolded.template.id,
-        beforeCommitSha: scaffolded.beforeCommitSha,
-        afterCommitSha: scaffolded.afterCommitSha,
-      });
-      return this.toStateView(saved);
-    });
+        await store.appendEvent('novice_demo_bootstrapped', {
+          recordId: this.recordId,
+          stage: targetStage,
+          specVersion: scaffolded.specVersion,
+          templateId: scaffolded.template.id,
+          beforeCommitSha: scaffolded.beforeCommitSha,
+          afterCommitSha: scaffolded.afterCommitSha,
+        });
+        return this.toStateView(saved);
+      }),
+    );
   }
 
   async startPreview(now: Date = new Date()): Promise<DemoPreviewView> {
@@ -888,12 +895,19 @@ export class DemoStore {
         throw new Error('主项目中存在未保存的改动，为防止丢失数据，请先处理后再执行快照回滚。');
       }
 
+      const preRevertBranch = await G.currentBranch(this.projectRoot);
       const preRevertHead = await G.headSha(this.projectRoot);
-      const newHeadCommitSha = await G.restoreTo(
-        this.projectRoot,
-        resolvedBefore,
-        `studio(novice-demo): 无损恢复至快照版本 ${resolvedBefore.slice(0, 7)}`,
-      );
+      const newHeadCommitSha = await withProjectWriteLock(this.projectRoot, async () => {
+        if (!(await G.isClean(this.projectRoot))) {
+          throw new Error('主项目中存在未保存的改动，为防止丢失数据，请先处理后再执行快照回滚。');
+        }
+        return G.restoreTo(
+          this.projectRoot,
+          resolvedBefore,
+          `studio(novice-demo): 无损恢复至快照版本 ${resolvedBefore.slice(0, 7)}`,
+          { branch: preRevertBranch, headSha: preRevertHead },
+        );
+      });
 
       const iso = now.toISOString();
       const detectedStage = await detectStageFromIndexHtml(this.projectRoot);

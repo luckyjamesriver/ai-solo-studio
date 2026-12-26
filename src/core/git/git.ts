@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { run, isSuccess } from '../proc/run.js';
 import { hostEnv } from '../env/host-env.js';
-import { ensureLine, makeDir, removeFile } from '../persistence/files.js';
+import { atomicWrite, ensureLine, makeDir, removeFile } from '../persistence/files.js';
 
 export class GitError extends Error {
   constructor(message: string, public readonly stderr: string) {
@@ -726,11 +726,34 @@ export async function savePointsWithParents(dir: string, limit = 100): Promise<C
   }
 }
 
+export interface RestoreExpectedState {
+  branch?: string;
+  headSha?: string;
+}
+
 /**
  * 回到某个保存点：以一个新提交恢复该保存点的文件内容，不改写历史。
+ * 写入前核对主项目干净、以及（若提供）当前分支与预期 HEAD，防并发或外部变更造成成果丢失。
  * 中途失败时把工作区与索引恢复到调用前的 HEAD（调用前已核验工作区干净，所以其中的改动都是本函数造成的）。
  */
-export async function restoreTo(repo: string, sha: string, message?: string): Promise<string> {
+export async function restoreTo(
+  repo: string,
+  sha: string,
+  message?: string,
+  expected?: RestoreExpectedState,
+): Promise<string> {
+  if (expected?.branch !== undefined) {
+    const curBranch = await currentBranch(repo);
+    if (curBranch !== expected.branch) {
+      throw new Error(`主项目分支已变更（当前 ${curBranch}，预期 ${expected.branch}），已拒绝回退以保护项目内容。`);
+    }
+  }
+  if (expected?.headSha !== undefined) {
+    const curHead = await headSha(repo);
+    if (curHead !== expected.headSha) {
+      throw new Error(`主项目版本已推进（当前 ${curHead.slice(0, 7)}，预期 ${expected.headSha.slice(0, 7)}），已拒绝回退以防止覆盖后续保存成果。`);
+    }
+  }
   if (!(await isClean(repo))) throw new Error('主项目中有未保存的改动，无法回退。');
   await ensureIdentity(repo);
   await git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]);
@@ -742,6 +765,99 @@ export async function restoreTo(repo: string, sha: string, message?: string): Pr
   } catch (e) {
     await git(repo, ['read-tree', '-u', '--reset', 'HEAD']).catch(() => undefined);
     throw e;
+  }
+}
+
+export interface IdenticalDirtyFile {
+  relPath: string;
+  content: string;
+}
+
+/**
+ * 将独立临时工作副本生成并验证通过的候选提交（父提交必须严格为 expectedHead）原子快进应用到主项目。
+ * 若主项目存在预先核准且与候选提交内容逐字节一致的未提交规格文件，会在受保护恢复窗口内切换并快进；
+ * 任一步骤校验不通过或失败时原样保留/恢复主项目文件，绝不覆盖用户未保存工作。
+ */
+export async function applyCandidateCommit(
+  repo: string,
+  candidateSha: string,
+  opts: {
+    expectedBranch: string;
+    expectedHead: string;
+    identicalDirtyFiles?: readonly IdenticalDirtyFile[];
+  },
+): Promise<string> {
+  const curBranch = await currentBranch(repo);
+  if (curBranch !== opts.expectedBranch) {
+    throw new Error(`主项目分支已变更（当前 ${curBranch}，预期 ${opts.expectedBranch}），已取消应用候选提交。`);
+  }
+  const curHead = await headSha(repo);
+  if (curHead !== opts.expectedHead) {
+    throw new Error(`主项目版本已变化（当前 ${curHead.slice(0, 7)}，预期 ${opts.expectedHead.slice(0, 7)}），已取消应用候选提交。`);
+  }
+  if (await mergeInProgress(repo)) {
+    throw new Error('主项目存在未完成的合并状态，已取消应用候选提交。');
+  }
+
+  const parentLine = (await git(repo, ['rev-list', '--parents', '-n', '1', candidateSha])).trim();
+  const [, firstParent] = parentLine.split(' ');
+  if (firstParent !== opts.expectedHead) {
+    throw new Error('候选提交父版本与主项目当前 HEAD 不一致，已取消应用。');
+  }
+
+  const allowedMap = new Map<string, string>();
+  for (const item of opts.identicalDirtyFiles ?? []) {
+    const norm = item.relPath.split(path.sep).join('/');
+    if (!norm || path.isAbsolute(norm) || norm.startsWith('-') || norm.split('/').includes('..')) {
+      throw new Error(`非法的待核对文件路径：${item.relPath}`);
+    }
+    allowedMap.set(norm, item.content);
+  }
+
+  const curDirty = await dirtyFiles(repo);
+  const unexpectedDirty = curDirty.filter((p) => !allowedMap.has(p));
+  if (unexpectedDirty.length > 0) {
+    throw new Error(`应用前检测到主项目存在未保存改动（${unexpectedDirty.slice(0, 5).join('、')}），已取消写入。`);
+  }
+
+  // 逐文件复核：主工作区里待切换的规格文件必须与内存快照及候选提交完全一致
+  for (const rel of curDirty) {
+    const expectedText = allowedMap.get(rel)!;
+    const diskText = await fs.readFile(path.join(repo, rel), 'utf8');
+    if (diskText !== expectedText) {
+      throw new Error(`文件 ${rel} 在生成期间发生了变化，已取消写入以保护最新内容。`);
+    }
+    const blob = await readBlob(repo, candidateSha, rel, Buffer.byteLength(expectedText, 'utf8') + 1024);
+    if (blob.kind !== 'ok' || blob.text !== expectedText) {
+      throw new Error(`候选提交中的 ${rel} 与主工作区文件不一致，已取消写入。`);
+    }
+  }
+
+  const tracked = curDirty.length > 0 ? await headTrackedPaths(repo, {}) : new Set<string>();
+  const movedDirty: IdenticalDirtyFile[] = [];
+
+  try {
+    for (const rel of curDirty) {
+      const content = allowedMap.get(rel)!;
+      movedDirty.push({ relPath: rel, content });
+      if (tracked.has(rel)) {
+        await git(repo, ['checkout', 'HEAD', '--', rel]);
+      } else {
+        await removeFile(path.join(repo, rel));
+      }
+    }
+    await git(repo, ['merge', '--ff-only', candidateSha]);
+    const afterHead = await headSha(repo);
+    if (afterHead !== candidateSha) {
+      throw new Error(`快进应用后 HEAD（${afterHead}）与候选提交（${candidateSha}）不一致。`);
+    }
+    return afterHead;
+  } catch (err) {
+    await git(repo, ['merge', '--abort']).catch(() => undefined);
+    for (const item of movedDirty) {
+      await atomicWrite(path.join(repo, item.relPath), item.content).catch(() => undefined);
+    }
+    throw err;
   }
 }
 

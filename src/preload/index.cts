@@ -230,6 +230,7 @@ interface RequirementDraftPatchInput {
 
 interface DemoBootstrapInput {
   stage?: 'demo_1_visual' | 'demo_2_interactive' | 'demo_3_candidate';
+  confirmOverwriteExisting?: boolean;
 }
 
 interface DemoAnnotationBoundingBoxInput {
