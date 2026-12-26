@@ -243,3 +243,45 @@ export async function readOwnedFile(
     await fh.close();
   }
 }
+
+/**
+ * 安全删除受控目录内的单个新建普通文件（如需求冻结双文件写入失败时的半成品回滚）：
+ * 先复核完整所有权链，确认目标不是符号链接、不是目录且无硬链接后再 unlink，绝不越界删除。
+ */
+export async function removeOwnedFile(owned: OwnedDir, fileName: string): Promise<boolean> {
+  if (!fileName || fileName.includes('/') || fileName.includes('\\') || fileName === '.' || fileName === '..') {
+    throw new Error(`非法文件名：${fileName}`);
+  }
+  const problem = await verifyOwnedDir(owned);
+  if (problem) {
+    if (problem.kind === 'missing') return false;
+    throw new Error(`受控目录不可信任，拒绝回滚删除：${problem.detail}（${problem.path}）`);
+  }
+  const leaf = owned.chain[owned.chain.length - 1]!;
+  const filePath = path.join(leaf.path, fileName);
+  let st;
+  try {
+    st = await fs.lstat(filePath);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) {
+    throw new Error(`拒绝清理非常规或存在硬链接的文件：${fileName}`);
+  }
+  const real = await fs.realpath(filePath);
+  if (real !== filePath) {
+    throw new Error(`受控文件真实路径发生逃逸，拒绝删除：${fileName}`);
+  }
+  const after = await verifyOwnedDir(owned);
+  if (after) {
+    throw new Error(`删除前受控目录身份发生变化：${after.detail}`);
+  }
+  try {
+    await fs.unlink(filePath);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw e;
+  }
+}

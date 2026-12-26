@@ -10,7 +10,7 @@ import {
   type ApiProtocol,
   type BuiltinApiProviderId,
 } from '../executor/api/catalog.js';
-import { redactApiSecrets, testProviderConnection, type ApiErrorCategory } from '../executor/api/client.js';
+import { redactApiSecrets, testProviderConnection, type ApiErrorCategory, type BudgetGuardHook } from '../executor/api/client.js';
 
 export type { SecretVault };
 
@@ -96,13 +96,24 @@ function defaultLabel(presetName: string, model: string): string {
  */
 export class ProviderProfileStore {
   private readonly app: AppStore;
+  private gate: Promise<void> = Promise.resolve();
 
   constructor(
     dataDir: string,
     private readonly vault: SecretVault,
     storeOpts: AppStoreOptions = {},
+    private readonly budgetGuard?: BudgetGuardHook,
   ) {
     this.app = new AppStore(dataDir, storeOpts);
+  }
+
+  private withGate<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.gate.then(fn, fn);
+    this.gate = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private async readProfilesMap(): Promise<Record<string, StoredProviderProfile>> {
@@ -220,7 +231,7 @@ export class ProviderProfileStore {
 
   async saveAndTest(
     input: SaveProviderProfileInput,
-    opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+    opts: { fetchImpl?: typeof fetch; timeoutMs?: number; budgetGuard?: BudgetGuardHook } = {},
   ): Promise<SaveProviderProfileResult> {
     const preset = findProviderPreset(input.presetId);
     if (!preset) return { ok: false, category: 'invalid_input', message: '未识别的 AI 服务商选项。' };
@@ -266,11 +277,13 @@ export class ProviderProfileStore {
       }
     }
 
+    const effectiveBudgetGuard = opts.budgetGuard ?? this.budgetGuard;
     const tested = await testProviderConnection({
       protocol: preset.protocol,
       endpoint: norm.endpoint,
       model,
       secret: secretToTest,
+      ...(effectiveBudgetGuard ? { budgetGuard: effectiveBudgetGuard } : {}),
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
     });
@@ -282,67 +295,107 @@ export class ProviderProfileStore {
       };
     }
 
-    const id = existing?.id ?? `${preset.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
-    const now = new Date().toISOString();
-    let hasSecret = false;
-    let last4: string | null = null;
-    if (secretToTest !== null) {
-      const cipherB64 = await this.vault.encrypt(secretToTest);
-      if (!cipherB64 || cipherB64 === secretToTest) {
+    return this.withGate(async () => {
+      const latestProfiles = await this.readProfilesMap();
+      const latestExisting = existingId ? latestProfiles[existingId] : undefined;
+      if (existingId && !latestExisting) {
         return {
           ok: false,
-          category: 'storage_unavailable',
-          message: '加密存储返回无效密文，已拒绝落盘，请检查系统密钥环。',
+          category: 'invalid_input',
+          message: '该服务商配置在连接测试期间已被删除，已中止写入以防恢复已删除凭据。',
         };
       }
-      hasSecret = true;
-      last4 = secretToTest.length > 6 ? secretToTest.slice(-4) : '****';
-      await this.app.update(
-        SECRETS_RECORD_ID,
-        { items: {} },
-        (cur) => {
-          const items = (cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>;
-          return { items: { ...items, [id]: { cipherB64 } } };
-        },
-        'provider-secret-save',
-      );
-    }
+      const id = latestExisting?.id ?? `${preset.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+      const now = new Date().toISOString();
+      let hasSecret = false;
+      let last4: string | null = null;
+      let secretWritten = false;
+      let prevSecretCipher: string | undefined;
 
-    const label = input.label?.trim().slice(0, 60) || defaultLabel(preset.name, model);
-    const nextProfile: StoredProviderProfile = {
-      id,
-      presetId: preset.id,
-      label,
-      protocol: preset.protocol,
-      endpoint: norm.endpoint,
-      model,
-      requiresKey: preset.requiresKey,
-      hasSecret,
-      last4,
-      verifiedAt: now,
-      toolCallingSupported: tested.toolCallingSupported,
-      executorReady: tested.toolCallingSupported,
-      ...(tested.toolCallingSupported ? {} : { toolWarning: tested.warning }),
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
+      if (secretToTest !== null) {
+        const cipherB64 = await this.vault.encrypt(secretToTest);
+        if (!cipherB64 || cipherB64 === secretToTest) {
+          return {
+            ok: false,
+            category: 'storage_unavailable',
+            message: '加密存储返回无效密文，已拒绝落盘，请检查系统密钥环。',
+          };
+        }
+        hasSecret = true;
+        last4 = secretToTest.length > 6 ? secretToTest.slice(-4) : '****';
+        const prevSecrets = await this.readSecretsMap();
+        prevSecretCipher = prevSecrets[id];
+        await this.app.update(
+          SECRETS_RECORD_ID,
+          { items: {} },
+          (cur) => {
+            const items = (cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>;
+            return { items: { ...items, [id]: { cipherB64 } } };
+          },
+          'provider-secret-save',
+        );
+        secretWritten = true;
+      }
 
-    await this.app.update(
-      PROFILES_RECORD_ID,
-      { items: {} },
-      (cur) => {
-        const items = (cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>;
-        return { items: { ...items, [id]: nextProfile } };
-      },
-      'provider-profile-save',
-    );
+      const label = input.label?.trim().slice(0, 60) || defaultLabel(preset.name, model);
+      const nextProfile: StoredProviderProfile = {
+        id,
+        presetId: preset.id,
+        label,
+        protocol: preset.protocol,
+        endpoint: norm.endpoint,
+        model,
+        requiresKey: preset.requiresKey,
+        hasSecret,
+        last4,
+        verifiedAt: now,
+        toolCallingSupported: tested.toolCallingSupported,
+        executorReady: tested.toolCallingSupported,
+        ...(tested.toolCallingSupported ? {} : { toolWarning: tested.warning }),
+        createdAt: latestExisting?.createdAt ?? existing?.createdAt ?? now,
+        updatedAt: now,
+      };
 
-    const view = (await this.getProfile(id))!;
-    return {
-      ok: true,
-      profile: view,
-      message: tested.toolCallingSupported ? tested.note : tested.warning,
-    };
+      try {
+        await this.app.update(
+          PROFILES_RECORD_ID,
+          { items: {} },
+          (cur) => {
+            const items = (cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>;
+            return { items: { ...items, [id]: nextProfile } };
+          },
+          'provider-profile-save',
+        );
+      } catch (writeErr) {
+        // 第二步写配置失败时立即补偿恢复原密文（或删除孤儿新密文），防止旧模型配置静默错配新凭据
+        if (secretWritten) {
+          await this.app
+            .update(
+              SECRETS_RECORD_ID,
+              { items: {} },
+              (cur) => {
+                const items = { ...((cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>) };
+                if (prevSecretCipher !== undefined) {
+                  items[id] = { cipherB64: prevSecretCipher };
+                } else {
+                  delete items[id];
+                }
+                return { items };
+              },
+              'provider-secret-rollback',
+            )
+            .catch(() => undefined);
+        }
+        throw writeErr;
+      }
+
+      const view = (await this.getProfile(id))!;
+      return {
+        ok: true,
+        profile: view,
+        message: tested.toolCallingSupported ? tested.note : tested.warning,
+      };
+    });
   }
 
   /**
@@ -440,28 +493,31 @@ export class ProviderProfileStore {
 
   async deleteProfile(id: string, onDeleted?: (id: string) => Promise<void> | void): Promise<ProviderProfileView[]> {
     if (!PROVIDER_PROFILE_ID_RE.test(id)) throw new Error('无效的配置编号。');
-    await this.app.update(
-      SECRETS_RECORD_ID,
-      { items: {} },
-      (cur) => {
-        const items = { ...((cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>) };
-        delete items[id];
-        return { items };
-      },
-      'provider-secret-delete',
-    );
-    await this.app.update(
-      PROFILES_RECORD_ID,
-      { items: {} },
-      (cur) => {
-        const items = { ...((cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>) };
-        delete items[id];
-        return { items };
-      },
-      'provider-profile-delete',
-    );
-    if (onDeleted) await onDeleted(id);
-    return this.listProfiles();
+    return this.withGate(async () => {
+      // 先从配置清单摘除引用，再删除对应加密密文，杜绝“配置显示可用但密文已丢失”的半删除态
+      await this.app.update(
+        PROFILES_RECORD_ID,
+        { items: {} },
+        (cur) => {
+          const items = { ...((cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>) };
+          delete items[id];
+          return { items };
+        },
+        'provider-profile-delete',
+      );
+      await this.app.update(
+        SECRETS_RECORD_ID,
+        { items: {} },
+        (cur) => {
+          const items = { ...((cur.items && typeof cur.items === 'object' && !Array.isArray(cur.items) ? cur.items : {}) as Record<string, unknown>) };
+          delete items[id];
+          return { items };
+        },
+        'provider-secret-delete',
+      );
+      if (onDeleted) await onDeleted(id);
+      return this.listProfiles();
+    });
   }
 }
 

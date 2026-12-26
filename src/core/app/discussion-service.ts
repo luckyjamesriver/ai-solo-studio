@@ -496,22 +496,25 @@ export class DiscussionService {
 
   async sendChat(task: Task, target: ChatTarget, message: string): Promise<DiscussionView> {
     if (this.inflight.has(task.id)) throw new Error('这个任务的讨论或对话正在进行中，请稍候。');
-    const threadId = task.threadId ?? (await this.ensureBoundThread(task));
-    const snap = await inspectDiscussion(this.opts.repo, threadId, { consentStore: this.consent });
-    const set = snap.started
-      ? await this.resolveStartedPlan(snap)
-      : await this.resolveUnstartedPlan(snap.presetHint === 'dev-personal' ? 'dev-personal' : undefined);
-    if (!snap.started && set.roleProblem) {
-      throw new Error(set.roleProblem);
-    }
-    const thinker = target === 'planner' ? set.planner : set.reviewer;
-    if (!thinker) throw new Error('单思考者模式下没有复核思考者，无法发起复核对话。');
-
     const step: ChatStepName = target === 'planner' ? 'chat_planner' : 'chat_reviewer';
     this.errors.delete(task.id);
     this.activeStep.set(task.id, step);
+
+    // 同步抢占 inflight 槽位（零 await 空窗），杜绝并发对话双双绕过防重入并覆盖对话/突破次数上限
     const p = (async () => {
+      await Promise.resolve();
       try {
+        const threadId = task.threadId ?? (await this.ensureBoundThread(task));
+        const snap = await inspectDiscussion(this.opts.repo, threadId, { consentStore: this.consent });
+        const set = snap.started
+          ? await this.resolveStartedPlan(snap)
+          : await this.resolveUnstartedPlan(snap.presetHint === 'dev-personal' ? 'dev-personal' : undefined);
+        if (!snap.started && set.roleProblem) {
+          throw new Error(set.roleProblem);
+        }
+        const thinker = target === 'planner' ? set.planner : set.reviewer;
+        if (!thinker) throw new Error('单思考者模式下没有复核思考者，无法发起复核对话。');
+
         await sendThreadChat({
           projectRoot: this.opts.repo,
           threadId,

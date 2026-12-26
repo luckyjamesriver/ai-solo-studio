@@ -725,6 +725,249 @@ export function dispatchAcpPermissionRequest(ctx: DispatchAcpPermissionContext):
   }
 }
 
+interface PendingPermissionWrite {
+  promise: Promise<void>;
+  failIfUnsettled: (reason: string) => void;
+}
+
+interface AcpRpcTransport {
+  writeMsg: (
+    obj: Record<string, unknown>,
+    onAsyncError?: (err: Error) => void,
+    trackCompletion?: boolean,
+  ) => AcpWriteResult;
+  waitPendingPermissionWrites: (maxWaitMs?: number) => Promise<void>;
+  failAllPendingPermissionWrites: (reason: string) => void;
+  sendRequest: (method: string, params: Record<string, unknown>) => Promise<any>;
+  settleResponse: (id: number, msg: Record<string, any>) => void;
+  rejectAllPendingRpc: (reason: string) => void;
+}
+
+function createAcpRpcTransport(getChild: () => ChildProcess | undefined, drainMs: number): AcpRpcTransport {
+  let nextRpcId = 1;
+  const pendingRpc = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
+  const pendingPermissionWrites = new Set<PendingPermissionWrite>();
+
+  const writeMsg: AcpRpcTransport['writeMsg'] = (obj, onAsyncError, trackCompletion = false) => {
+    const child = getChild();
+    if (!child?.stdin || !child.stdin.writable || child.stdin.destroyed) {
+      return { ok: false, error: 'ACP 子进程输入管道不可写' };
+    }
+    if (!trackCompletion) {
+      try {
+        child.stdin.write(`${JSON.stringify(obj)}\n`, (err) => {
+          if (err && onAsyncError) onAsyncError(err);
+        });
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    let settled = false;
+    let resolveEntry!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveEntry = resolve;
+    });
+    const entry: PendingPermissionWrite = {
+      promise,
+      failIfUnsettled: (reason: string) => {
+        if (settled) return;
+        settled = true;
+        pendingPermissionWrites.delete(entry);
+        try {
+          onAsyncError?.(new Error(reason));
+        } finally {
+          resolveEntry();
+        }
+      },
+    };
+    pendingPermissionWrites.add(entry);
+
+    try {
+      child.stdin.write(`${JSON.stringify(obj)}\n`, (err) => {
+        if (settled) return;
+        settled = true;
+        pendingPermissionWrites.delete(entry);
+        try {
+          if (err && onAsyncError) onAsyncError(err);
+        } finally {
+          resolveEntry();
+        }
+      });
+      return { ok: true };
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        pendingPermissionWrites.delete(entry);
+        resolveEntry();
+      }
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const waitPendingPermissionWrites = async (maxWaitMs = drainMs): Promise<void> => {
+    if (pendingPermissionWrites.size === 0) return;
+    const deadline = Date.now() + maxWaitMs;
+    while (pendingPermissionWrites.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const snapshot = [...pendingPermissionWrites].map((e) => e.promise);
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled(snapshot),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, remaining);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    for (const entry of [...pendingPermissionWrites]) {
+      entry.failIfUnsettled('权限回复在会话退出排空窗口内未能完成写入确认');
+    }
+  };
+
+  return {
+    writeMsg,
+    waitPendingPermissionWrites,
+    failAllPendingPermissionWrites: (reason: string) => {
+      for (const entry of [...pendingPermissionWrites]) {
+        entry.failIfUnsettled(reason);
+      }
+    },
+    sendRequest: (method: string, params: Record<string, unknown>): Promise<any> => {
+      const id = nextRpcId++;
+      return new Promise((resolve, reject) => {
+        pendingRpc.set(id, { resolve, reject });
+        const sent = writeMsg({ jsonrpc: '2.0', id, method, params });
+        if (!sent.ok) {
+          pendingRpc.delete(id);
+          reject(new Error(`发送 ACP 请求（${method}）失败：${sent.error}`));
+        }
+      });
+    },
+    settleResponse: (id: number, msg: Record<string, any>) => {
+      const pending = pendingRpc.get(id);
+      if (!pending) return;
+      pendingRpc.delete(id);
+      if (msg.error) pending.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
+      else pending.resolve(msg.result);
+    },
+    rejectAllPendingRpc: (reason: string) => {
+      for (const p of pendingRpc.values()) p.reject(new Error(reason));
+      pendingRpc.clear();
+    },
+  };
+}
+
+function resolveAcpLaunchPaths(
+  cwd: string,
+  extraWritableDirs: readonly string[],
+): { realCwd: string; realExtras: string[] } {
+  const realCwd = resolveRealOrNearestSync(cwd);
+  const realExtras = extraWritableDirs.map((d) => {
+    const resolvedExtra = resolveRealOrNearestSync(d);
+    const samePhysical =
+      process.platform === 'win32'
+        ? normalizePathForCompare(resolvedExtra) === normalizePathForCompare(d)
+        : resolvedExtra === d;
+    if (!samePhysical) {
+      throw new Error(`额外可写目录“${d}”的物理路径已变更为“${resolvedExtra}”，与已授权目录不一致，已拒绝启动。`);
+    }
+    return resolvedExtra;
+  });
+  return { realCwd, realExtras };
+}
+
+function emitAcpSessionUpdate(ch: Channel<ExecutorEvent>, params: Record<string, any> | undefined): void {
+  const upd = params?.update ?? params;
+  if (!upd || typeof upd !== 'object') return;
+  const uType = String(upd.sessionUpdate ?? upd.type ?? '');
+  if (uType === 'agent_message_chunk' || uType === 'agent_thought_chunk') {
+    const txt =
+      typeof upd.content?.text === 'string'
+        ? upd.content.text
+        : typeof upd.text === 'string'
+          ? upd.text
+          : '';
+    if (txt && uType === 'agent_message_chunk') ch.push({ type: 'message', text: txt });
+  } else if (uType === 'tool_call' || uType === 'tool_call_update') {
+    const kindRaw = String(upd.kind ?? '');
+    const title = typeof upd.title === 'string' ? upd.title : 'tool';
+    const firstPath = Array.isArray(upd.locations) && typeof upd.locations[0]?.path === 'string'
+      ? upd.locations[0].path
+      : '';
+    const toolName = /edit|write|delete|move/i.test(kindRaw)
+      ? 'file_change'
+      : /execute/i.test(kindRaw)
+        ? 'run_command'
+        : kindRaw || 'tool';
+    ch.push({ type: 'tool', name: toolName, summary: firstPath || title });
+  }
+}
+
+function handleAcpRpcLine(
+  line: string,
+  ctx: {
+    rpc: AcpRpcTransport;
+    realCwd: string;
+    realExtras: string[];
+    caps: Capabilities;
+    runtimeDenyRoots?: readonly string[];
+    isFinished: () => boolean;
+    denied: DeniedOperation[];
+    ch: Channel<ExecutorEvent>;
+  },
+): void {
+  let msg: Record<string, any>;
+  try {
+    msg = JSON.parse(line) as Record<string, any>;
+  } catch {
+    return;
+  }
+
+  // JSON-RPC 响应（client -> server 请求的回执）
+  if ((msg.result !== undefined || msg.error !== undefined) && msg.id !== undefined) {
+    ctx.rpc.settleResponse(Number(msg.id), msg);
+    return;
+  }
+
+  // 服务端发起的权限请求（ACP session/request_permission）：统一 fail-closed 与回复证据链
+  if (msg.method === 'session/request_permission' && msg.id !== undefined) {
+    const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
+    dispatchAcpPermissionRequest({
+      msgId: msg.id,
+      params,
+      realCwd: ctx.realCwd,
+      realExtras: ctx.realExtras,
+      caps: ctx.caps,
+      ...(ctx.runtimeDenyRoots ? { denyRoots: ctx.runtimeDenyRoots } : {}),
+      writeMsg: (obj, onAsyncError) => ctx.rpc.writeMsg(obj, onAsyncError, true),
+      onBlocked: (op) => {
+        if (ctx.isFinished()) return;
+        ctx.denied.push(op);
+        ctx.ch.push({ type: 'blocked', operation: op });
+      },
+    });
+    return;
+  }
+
+  // 其他来自服务端的未知 RPC 请求一律拒绝
+  if (typeof msg.method === 'string' && msg.id !== undefined) {
+    ctx.rpc.writeMsg({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+    });
+    return;
+  }
+
+  // ACP 通知：session/update
+  if (msg.method === 'session/update') {
+    emitAcpSessionUpdate(ctx.ch, msg.params);
+  }
+}
+
 /**
  * 通用 ACP（Agent Client Protocol, stdio JSON-RPC）本机订阅执行适配器（阶段 8B）：
  * - 驱动 Antigravity (`agy acp --sandbox --stdio`) 与 Cursor (`agent --sandbox enabled ... acp`)；
@@ -908,18 +1151,11 @@ export class AcpExecutor implements Executor {
     let terminateRequested = false;
     let closingDeadChild = false;
     let sessionId: string | null = null;
-    let nextRpcId = 1;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let forceFinishTimer: NodeJS.Timeout | undefined;
     let exitOrphanTimer: NodeJS.Timeout | undefined;
     let postFinishReclaimTimer: NodeJS.Timeout | undefined;
-    const pendingRpc = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
-    interface PendingPermissionWrite {
-      promise: Promise<void>;
-      failIfUnsettled: (reason: string) => void;
-    }
-    const pendingPermissionWrites = new Set<PendingPermissionWrite>();
     const drainMs =
       typeof this.options.permissionWriteDrainMs === 'number' &&
       Number.isFinite(this.options.permissionWriteDrainMs) &&
@@ -934,100 +1170,8 @@ export class AcpExecutor implements Executor {
         : 2500;
     let resolveDone!: () => void;
     const done = new Promise<void>((r) => (resolveDone = r));
-
-    const writeMsg = (
-      obj: Record<string, unknown>,
-      onAsyncError?: (err: Error) => void,
-      trackCompletion = false,
-    ): AcpWriteResult => {
-      if (!child?.stdin || !child.stdin.writable || child.stdin.destroyed) {
-        return { ok: false, error: 'ACP 子进程输入管道不可写' };
-      }
-      if (!trackCompletion) {
-        try {
-          child.stdin.write(`${JSON.stringify(obj)}\n`, (err) => {
-            if (err && onAsyncError) onAsyncError(err);
-          });
-          return { ok: true };
-        } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) };
-        }
-      }
-
-      let settled = false;
-      let resolveEntry!: () => void;
-      const promise = new Promise<void>((resolve) => {
-        resolveEntry = resolve;
-      });
-      const entry: PendingPermissionWrite = {
-        promise,
-        failIfUnsettled: (reason: string) => {
-          if (settled) return;
-          settled = true;
-          pendingPermissionWrites.delete(entry);
-          try {
-            onAsyncError?.(new Error(reason));
-          } finally {
-            resolveEntry();
-          }
-        },
-      };
-      pendingPermissionWrites.add(entry);
-
-      try {
-        child.stdin.write(`${JSON.stringify(obj)}\n`, (err) => {
-          if (settled) return;
-          settled = true;
-          pendingPermissionWrites.delete(entry);
-          try {
-            if (err && onAsyncError) onAsyncError(err);
-          } finally {
-            resolveEntry();
-          }
-        });
-        return { ok: true };
-      } catch (err) {
-        if (!settled) {
-          settled = true;
-          pendingPermissionWrites.delete(entry);
-          resolveEntry();
-        }
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    };
-
-    const waitPendingPermissionWrites = async (maxWaitMs = drainMs): Promise<void> => {
-      if (pendingPermissionWrites.size === 0) return;
-      const deadline = Date.now() + maxWaitMs;
-      while (pendingPermissionWrites.size > 0) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        const snapshot = [...pendingPermissionWrites].map((e) => e.promise);
-        let timer: NodeJS.Timeout | undefined;
-        await Promise.race([
-          Promise.allSettled(snapshot),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, remaining);
-          }),
-        ]);
-        if (timer) clearTimeout(timer);
-      }
-      for (const entry of [...pendingPermissionWrites]) {
-        entry.failIfUnsettled('权限回复在会话退出排空窗口内未能完成写入确认');
-      }
-    };
-
-    const sendRequest = (method: string, params: Record<string, unknown>): Promise<any> => {
-      const id = nextRpcId++;
-      return new Promise((resolve, reject) => {
-        pendingRpc.set(id, { resolve, reject });
-        const sent = writeMsg({ jsonrpc: '2.0', id, method, params });
-        if (!sent.ok) {
-          pendingRpc.delete(id);
-          reject(new Error(`发送 ACP 请求（${method}）失败：${sent.error}`));
-        }
-      });
-    };
+    const rpc = createAcpRpcTransport(() => child, drainMs);
+    const { writeMsg, waitPendingPermissionWrites, sendRequest } = rpc;
 
     const destroyChildStdio = () => {
       for (const stream of [child?.stdin, child?.stdout, child?.stderr]) {
@@ -1062,9 +1206,7 @@ export class AcpExecutor implements Executor {
 
     const finish = (outcome: ExitOutcome, errorText?: string) => {
       if (finished) return;
-      for (const entry of [...pendingPermissionWrites]) {
-        entry.failIfUnsettled('ACP 会话结束前权限回复未能完成写入确认');
-      }
+      rpc.failAllPendingPermissionWrites('ACP 会话结束前权限回复未能完成写入确认');
       finished = true;
       if (timeoutTimer) {
         clearTimeout(timeoutTimer);
@@ -1081,8 +1223,7 @@ export class AcpExecutor implements Executor {
       if (child && !isChildAlive()) {
         destroyChildStdio();
       }
-      for (const p of pendingRpc.values()) p.reject(new Error('ACP 会话已结束'));
-      pendingRpc.clear();
+      rpc.rejectAllPendingRpc('ACP 会话已结束');
       if (errorText) ch.push({ type: 'message', source: 'host', text: errorText });
       ch.push({ type: 'exit', outcome, ...(denied.length ? { denied: [...denied] } : {}) });
       ch.close();
@@ -1205,18 +1346,7 @@ export class AcpExecutor implements Executor {
         let realCwd: string;
         let realExtras: string[];
         try {
-          realCwd = resolveRealOrNearestSync(opts.cwd);
-          realExtras = caps.extraWritableDirs.map((d) => {
-            const resolvedExtra = resolveRealOrNearestSync(d);
-            const samePhysical =
-              process.platform === 'win32'
-                ? normalizePathForCompare(resolvedExtra) === normalizePathForCompare(d)
-                : resolvedExtra === d;
-            if (!samePhysical) {
-              throw new Error(`额外可写目录“${d}”的物理路径已变更为“${resolvedExtra}”，与已授权目录不一致，已拒绝启动。`);
-            }
-            return resolvedExtra;
-          });
+          ({ realCwd, realExtras } = resolveAcpLaunchPaths(opts.cwd, caps.extraWritableDirs));
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           finish({ kind: 'spawn_error', message: msg }, `工作目录或额外目录路径解析失败：${msg}`);
@@ -1287,84 +1417,17 @@ export class AcpExecutor implements Executor {
         }
 
         let stdoutBuf = '';
-        const onLine = (line: string) => {
-          let msg: Record<string, any>;
-          try {
-            msg = JSON.parse(line) as Record<string, any>;
-          } catch {
-            return;
-          }
-
-          // JSON-RPC 响应（client -> server 请求的回执）
-          if ((msg.result !== undefined || msg.error !== undefined) && msg.id !== undefined) {
-            const id = Number(msg.id);
-            const pending = pendingRpc.get(id);
-            if (pending) {
-              pendingRpc.delete(id);
-              if (msg.error) pending.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
-              else pending.resolve(msg.result);
-            }
-            return;
-          }
-
-          // 服务端发起的权限请求（ACP session/request_permission）：统一 fail-closed 与回复证据链
-          if (msg.method === 'session/request_permission' && msg.id !== undefined) {
-            const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
-            dispatchAcpPermissionRequest({
-              msgId: msg.id,
-              params,
-              realCwd,
-              realExtras,
-              caps,
-              ...(runtimeDenyRoots ? { denyRoots: runtimeDenyRoots } : {}),
-              writeMsg: (obj, onAsyncError) => writeMsg(obj, onAsyncError, true),
-              onBlocked: (op) => {
-                if (finished) return;
-                denied.push(op);
-                ch.push({ type: 'blocked', operation: op });
-              },
-            });
-            return;
-          }
-
-          // 其他来自服务端的未知 RPC 请求一律拒绝
-          if (typeof msg.method === 'string' && msg.id !== undefined) {
-            writeMsg({
-              jsonrpc: '2.0',
-              id: msg.id,
-              error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
-            });
-            return;
-          }
-
-          // ACP 通知：session/update
-          if (msg.method === 'session/update') {
-            const upd = msg.params?.update ?? msg.params;
-            if (!upd || typeof upd !== 'object') return;
-            const uType = String(upd.sessionUpdate ?? upd.type ?? '');
-            if (uType === 'agent_message_chunk' || uType === 'agent_thought_chunk') {
-              const txt =
-                typeof upd.content?.text === 'string'
-                  ? upd.content.text
-                  : typeof upd.text === 'string'
-                    ? upd.text
-                    : '';
-              if (txt && uType === 'agent_message_chunk') ch.push({ type: 'message', text: txt });
-            } else if (uType === 'tool_call' || uType === 'tool_call_update') {
-              const kindRaw = String(upd.kind ?? '');
-              const title = typeof upd.title === 'string' ? upd.title : 'tool';
-              const firstPath = Array.isArray(upd.locations) && typeof upd.locations[0]?.path === 'string'
-                ? upd.locations[0].path
-                : '';
-              const toolName = /edit|write|delete|move/i.test(kindRaw)
-                ? 'file_change'
-                : /execute/i.test(kindRaw)
-                  ? 'run_command'
-                  : kindRaw || 'tool';
-              ch.push({ type: 'tool', name: toolName, summary: firstPath || title });
-            }
-          }
-        };
+        const onLine = (line: string) =>
+          handleAcpRpcLine(line, {
+            rpc,
+            realCwd,
+            realExtras,
+            caps,
+            ...(runtimeDenyRoots ? { runtimeDenyRoots } : {}),
+            isFinished: () => finished,
+            denied,
+            ch,
+          });
 
         child.on('error', (err) => {
           if (finished) return;

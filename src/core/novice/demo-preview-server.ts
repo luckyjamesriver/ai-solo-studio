@@ -4,9 +4,143 @@ import http from 'node:http';
 import type { Socket } from 'node:net';
 import path from 'node:path';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
+import * as G from '../git/git.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
 const MAX_PREVIEW_FILE_BYTES = 10 * 1024 * 1024;
+const STUDIO_INSPECTOR_PATH = '/__studio_inspector.js';
+const STUDIO_REV_PREFIX = '/__studio_rev/';
+
+/**
+ * 同源只读 DOM 元素拾取辅助脚本（服务于 `/__studio_inspector.js`，严格遵守 `script-src 'self'`）：
+ * - 绝不发起网络请求或读写外部存储；
+ * - 响应主窗口发来的 `studio:pick_at_point` 消息，使用 `document.elementFromPoint(x, y)` 精准拾取
+ *   真实 DOM 元素的 CSS 选择器、文本摘要、真实页面路径与元素矩形区域并回传父窗口。
+ */
+const STUDIO_INSPECTOR_SCRIPT = Buffer.from(
+  `(function () {
+  if (window.__studioInspectorInstalled) return;
+  window.__studioInspectorInstalled = true;
+
+  function buildSelector(el) {
+    if (!el || el.nodeType !== 1) return 'body';
+    if (el.id && /^[A-Za-z][A-Za-z0-9_-]{0,64}$/.test(el.id)) {
+      return '#' + el.id;
+    }
+    var parts = [];
+    var cur = el;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 4) {
+      var tag = String(cur.tagName || '').toLowerCase();
+      if (!tag || tag === 'html' || tag === 'body') break;
+      if (cur.id && /^[A-Za-z][A-Za-z0-9_-]{0,64}$/.test(cur.id)) {
+        parts.unshift('#' + cur.id);
+        break;
+      }
+      var cls = '';
+      if (typeof cur.className === 'string' && cur.className.trim()) {
+        var firstCls = cur.className.trim().split(/\\s+/).find(function (c) {
+          return /^[A-Za-z][A-Za-z0-9_-]{0,48}$/.test(c);
+        });
+        if (firstCls) cls = '.' + firstCls;
+      }
+      parts.unshift(tag + cls);
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return parts.length ? parts.join(' > ') : 'body';
+  }
+
+  window.addEventListener('message', function (ev) {
+    if (ev.source !== window.parent) return;
+    var data = ev && ev.data;
+    if (!data || typeof data !== 'object' || data.type !== 'studio:pick_at_point') return;
+    var x = Number(data.x);
+    var y = Number(data.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    var target = document.elementFromPoint(x, y);
+    if (!target || target === document.documentElement || target === document.body) return;
+    var rect = target.getBoundingClientRect();
+    var text = String(target.innerText || target.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+    var route = (window.location && window.location.pathname) || '/';
+    if (route === '/index.html') route = '/';
+    window.parent.postMessage(
+      {
+        type: 'studio:element_picked',
+        selector: buildSelector(target),
+        elementText: text,
+        pagePath: route,
+        boundingBox: {
+          x: Math.max(0, Math.round(rect.left)),
+          y: Math.max(0, Math.round(rect.top)),
+          width: Math.max(12, Math.round(rect.width)),
+          height: Math.max(12, Math.round(rect.height)),
+        },
+      },
+      '*',
+    );
+  });
+})();
+`,
+  'utf8',
+);
+
+function injectInspectorScriptIntoHtml(html: string): Buffer {
+  const tag = '<script src="/__studio_inspector.js" defer></script>';
+  if (html.includes(STUDIO_INSPECTOR_PATH)) return Buffer.from(html, 'utf8');
+  if (/<\/body>/i.test(html)) {
+    return Buffer.from(html.replace(/<\/body>/i, `${tag}\n</body>`), 'utf8');
+  }
+  return Buffer.from(`${html}\n${tag}\n`, 'utf8');
+}
+
+function rewriteAssetUrlForRev(rawUrl: string, sha: string, baseDirRel = ''): string {
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('?') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/__studio_') ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    return rawUrl;
+  }
+  const prefix = `${STUDIO_REV_PREFIX}${sha}/`;
+  const splitIdx = trimmed.search(/[?#]/);
+  const pathPart = splitIdx === -1 ? trimmed : trimmed.slice(0, splitIdx);
+  const suffix = splitIdx === -1 ? '' : trimmed.slice(splitIdx);
+
+  if (pathPart.startsWith('/')) {
+    const normalizedRoot = path.posix.normalize(pathPart).replace(/^\/+/, '');
+    if (normalizedRoot.startsWith('..')) return rawUrl;
+    return `${prefix}${normalizedRoot}${suffix}`;
+  }
+
+  const joined = path.posix.normalize(path.posix.join(baseDirRel || '.', pathPart));
+  if (joined === '..' || joined.startsWith('../')) return rawUrl;
+  return `${prefix}${joined === '.' ? '' : joined}${suffix}`;
+}
+
+function rewriteRelativeAssetsForRev(html: string, sha: string, baseDirRel = ''): string {
+  return html.replace(
+    /(\b(?:href|src|poster)\s*=\s*)(["'])([^"']+)\2/gi,
+    (_m, attrPrefix: string, quote: string, value: string) =>
+      `${attrPrefix}${quote}${rewriteAssetUrlForRev(value, sha, baseDirRel)}${quote}`,
+  );
+}
+
+function rewriteCssRootUrlsForRev(css: string, sha: string): string {
+  const prefix = `${STUDIO_REV_PREFIX}${sha}/`;
+  return css.replace(
+    /url\(\s*(["']?)(\/(?!\/|__studio_)[^)"'\s]+)\1\s*\)/gi,
+    (_m, quote: string, value: string) => {
+      const normalized = path.posix.normalize(value).replace(/^\/+/, '');
+      if (normalized.startsWith('..')) return _m;
+      return `url(${quote}${prefix}${normalized}${quote})`;
+    },
+  );
+}
 
 /**
  * 预览服务静态资源白名单扩展名及对应的 Content-Type。
@@ -293,6 +427,87 @@ export class DemoPreviewServer {
       return;
     }
 
+    // 同源受控只读拾取脚本路由（零磁盘读取、符合 script-src 'self'）
+    if (decodedRawPath === STUDIO_INSPECTOR_PATH) {
+      res.writeHead(200, {
+        ...PREVIEW_SECURITY_HEADERS,
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Content-Length': String(STUDIO_INSPECTOR_SCRIPT.byteLength),
+      });
+      if (isHead) res.end();
+      else res.end(STUDIO_INSPECTOR_SCRIPT);
+      return;
+    }
+
+    // 受控历史快照只读路由：/__studio_rev/<40位hexSHA>/<站内白名单静态路径>（供前后对比双 iframe 真实渲染）
+    if (decodedRawPath.startsWith(STUDIO_REV_PREFIX)) {
+      const rest = decodedRawPath.slice(STUDIO_REV_PREFIX.length);
+      const slashIdx = rest.indexOf('/');
+      const revSha = (slashIdx === -1 ? rest : rest.slice(0, slashIdx)).toLowerCase();
+      const subPath = slashIdx === -1 ? '' : rest.slice(slashIdx + 1);
+      if (!/^[0-9a-f]{40}$/.test(revSha)) {
+        sendPlainError(res, 403, '非法的历史快照版本号。', {}, isHead);
+        return;
+      }
+      const revSegs = subPath.split('/').filter((s) => s.length > 0);
+      if (revSegs.some((seg) => seg === '.' || seg === '..' || seg.startsWith('.'))) {
+        sendPlainError(res, 403, '拒绝访问越界或隐藏快照路径。', {}, isHead);
+        return;
+      }
+      const effectiveRevSegs = revSegs.length === 0 ? ['index.html'] : revSegs;
+      if (FORBIDDEN_TOP_SEGMENTS.has(effectiveRevSegs[0]!.toLowerCase())) {
+        sendPlainError(res, 403, '该工程路径不在快照预览白名单内。', {}, isHead);
+        return;
+      }
+      const revMime = resolveMimeType(effectiveRevSegs);
+      if (!revMime) {
+        sendPlainError(res, 403, '该文件类型不在静态快照预览白名单内。', {}, isHead);
+        return;
+      }
+      const belongs = await G.isAncestor(pinnedRoot, revSha, 'HEAD').catch(() => false);
+      if (!belongs) {
+        sendPlainError(res, 403, '目标历史快照不属于当前项目主分支历史，已拒绝访问。', {}, isHead);
+        return;
+      }
+      const blob = await G.readRegularBlobBuffer(
+        pinnedRoot,
+        revSha,
+        effectiveRevSegs.join('/'),
+        MAX_PREVIEW_FILE_BYTES,
+      ).catch(() => ({ kind: 'missing' as const }));
+      if (blob.kind === 'missing') {
+        sendPlainError(res, 404, '该历史快照版本不包含请求的静态页面（可能为初始化前基线）。', {}, isHead);
+        return;
+      }
+      if (blob.kind === 'forbidden_entry') {
+        sendPlainError(res, 403, '拒绝通过历史快照访问符号链接或非普通文件条目。', {}, isHead);
+        return;
+      }
+      if (blob.kind === 'too_large') {
+        sendPlainError(res, 413, '历史快照资源体积超出预览上限。', {}, isHead);
+        return;
+      }
+      const isHtmlRev = revMime.startsWith('text/html');
+      const isCssRev = revMime.startsWith('text/css');
+      const baseDirRel = effectiveRevSegs.slice(0, -1).join('/');
+      const bodyBuf = isHtmlRev
+        ? Buffer.from(
+            rewriteRelativeAssetsForRev(blob.data.toString('utf8'), revSha, baseDirRel),
+            'utf8',
+          )
+        : isCssRev
+          ? Buffer.from(rewriteCssRootUrlsForRev(blob.data.toString('utf8'), revSha), 'utf8')
+          : blob.data;
+      res.writeHead(200, {
+        ...PREVIEW_SECURITY_HEADERS,
+        'Content-Type': revMime,
+        'Content-Length': String(bodyBuf.byteLength),
+      });
+      if (isHead) res.end();
+      else res.end(bodyBuf);
+      return;
+    }
+
     const rawSegments = decodedRawPath.split('/').filter((s) => s.length > 0);
     if (
       rawSegments.some(
@@ -423,17 +638,20 @@ export class DemoPreviewServer {
         return;
       }
 
+      const rawContent = await fh.readFile();
+      const content = mimeType.startsWith('text/html')
+        ? injectInspectorScriptIntoHtml(rawContent.toString('utf8'))
+        : rawContent;
       if (isHead) {
         res.writeHead(200, {
           ...PREVIEW_SECURITY_HEADERS,
           'Content-Type': mimeType,
-          'Content-Length': String(fdStat.size),
+          'Content-Length': String(content.byteLength),
         });
         res.end();
         return;
       }
 
-      const content = await fh.readFile();
       res.writeHead(200, {
         ...PREVIEW_SECURITY_HEADERS,
         'Content-Type': mimeType,

@@ -102,6 +102,11 @@ export const BoundingBoxSchema = z
   .strict();
 export type AnnotationBoundingBox = z.infer<typeof BoundingBoxSchema>;
 
+export const MAX_VISUAL_ANNOTATIONS = 500;
+
+export const VisualAnnotationStatusSchema = z.enum(['pending', 'resolved', 'discarded']);
+export type VisualAnnotationStatus = z.infer<typeof VisualAnnotationStatusSchema>;
+
 export const VisualAnnotationSchema = z
   .object({
     id: z.string().regex(DEMO_ENTITY_ID_RE),
@@ -114,6 +119,7 @@ export const VisualAnnotationSchema = z
     createdAt: z.string().min(1).max(64),
     linkedTaskId: z.string().regex(DEMO_ENTITY_ID_RE).nullable(),
     resolvedCommitSha: z.string().regex(HEX40_SHA_RE).nullable(),
+    status: VisualAnnotationStatusSchema.optional(),
   })
   .strict();
 export type VisualAnnotation = z.infer<typeof VisualAnnotationSchema>;
@@ -378,10 +384,13 @@ export const UserTrackSchema = z
     rejectedReason: z.string().max(500).nullable(),
     contactFormEnabled: z.boolean(),
     contactFormHonestyReminder: z.string().max(500).nullable(),
+    confirmedCommitSha: z.string().regex(HEX40_SHA_RE).nullable().optional().default(null),
+    confirmedStage: DemoStageSchema.nullable().optional().default(null),
     updatedAt: z.string().max(64).nullable(),
   })
   .strict();
 export type UserTrackAcceptance = z.infer<typeof UserTrackSchema>;
+export type UserTrackAcceptanceInput = z.input<typeof UserTrackSchema>;
 
 export const DualTrackAcceptanceSchema = z
   .object({
@@ -393,9 +402,12 @@ export const DualTrackAcceptanceSchema = z
   .strict();
 export type DualTrackAcceptance = z.infer<typeof DualTrackAcceptanceSchema>;
 
+export type DemoAcceptanceMode = 'full' | 'machine_only' | 'user_only';
+
 export interface UserTrackPatchInput {
   confirmations?: Partial<UserExperienceConfirmations>;
   rejectedReason?: string | null;
+  mode?: DemoAcceptanceMode;
 }
 
 export function createInitialMachineTrack(): MachineTrackAcceptance {
@@ -453,20 +465,42 @@ export function createInitialUserTrack(contactFormEnabled = false): UserTrackAcc
     rejectedReason: null,
     contactFormEnabled,
     contactFormHonestyReminder: contactFormEnabled ? CONTACT_FORM_EMAIL_HONESTY_REMINDER : null,
+    confirmedCommitSha: null,
+    confirmedStage: null,
     updatedAt: null,
   };
 }
 
 /**
  * 组装双轨验收状态并强制执行发布锁死铁律：
- * `publishUnlocked` 严格等于 `machineTrack.status === 'passed' && userTrack.status === 'passed'`。
+ * - `publishUnlocked` 要求机器与人工双轨全部通过；
+ * - 若人工确认绑定了具体 `confirmedCommitSha`，则必须与机器验收的 `checkedCommitSha` 严格一致，杜绝跨版本沿用旧人工确认。
  */
 export function buildDualTrackAcceptance(
   machineTrack: MachineTrackAcceptance,
-  userTrack: UserTrackAcceptance,
+  userTrack: UserTrackAcceptanceInput,
 ): DualTrackAcceptance {
+  const userSha = userTrack.confirmedCommitSha ?? null;
+  const machineSha = machineTrack.checkedCommitSha ?? null;
+  const userHasConfirm =
+    userTrack.status === 'passed' ||
+    Object.values(userTrack.confirmations).some(Boolean);
+  const userVersionMismatch =
+    machineSha !== null && userHasConfirm && userSha !== machineSha;
+  const normalizedUserTrack: UserTrackAcceptance = userVersionMismatch
+    ? createInitialUserTrack(userTrack.contactFormEnabled)
+    : {
+        ...userTrack,
+        confirmedCommitSha: userSha,
+        confirmedStage: userTrack.confirmedStage ?? null,
+      };
+
   const publishUnlocked =
-    machineTrack.status === 'passed' && userTrack.status === 'passed';
+    machineTrack.status === 'passed' &&
+    normalizedUserTrack.status === 'passed' &&
+    machineSha !== null &&
+    normalizedUserTrack.confirmedCommitSha === machineSha &&
+    !userVersionMismatch;
   let lockReason: string | null = null;
   if (!publishUnlocked) {
     if (machineTrack.status === 'failed') {
@@ -475,9 +509,11 @@ export function buildDualTrackAcceptance(
         '机器自动检查尚未全部通过，系统已自动锁定发布按钮以防带病上线。';
     } else if (machineTrack.status === 'not_run') {
       lockReason = '请先运行机器自动化验收检查并确认全部通过后，才能解锁发布。';
-    } else if (userTrack.status === 'failed') {
-      lockReason = userTrack.rejectedReason
-        ? `你标记了体验待修改项（${userTrack.rejectedReason}），发布已锁定。`
+    } else if (userVersionMismatch) {
+      lockReason = '站点版本已变更，旧版本的人工体验确认已自动失效，请基于最新版本重新确认。';
+    } else if (normalizedUserTrack.status === 'failed') {
+      lockReason = normalizedUserTrack.rejectedReason
+        ? `你标记了体验待修改项（${normalizedUserTrack.rejectedReason}），发布已锁定。`
         : '业务体验确认未通过，发布已锁定。';
     } else {
       lockReason = '请逐项勾选确认 4 项页面与业务体验核对清单后，才能解锁发布。';
@@ -485,7 +521,7 @@ export function buildDualTrackAcceptance(
   }
   return DualTrackAcceptanceSchema.parse({
     machineTrack,
-    userTrack,
+    userTrack: normalizedUserTrack,
     publishUnlocked,
     lockReason,
   });
@@ -501,8 +537,18 @@ export function createInitialDualTrackAcceptance(contactFormEnabled = false): Du
 export function applyUserTrackPatch(
   current: UserTrackAcceptance,
   patch: UserTrackPatchInput | undefined,
-  opts: { contactFormEnabled: boolean; hasPendingAnnotations?: boolean; now?: Date },
+  opts: {
+    contactFormEnabled: boolean;
+    hasPendingAnnotations?: boolean;
+    currentCommitSha?: string | null;
+    currentStage?: DemoStage | null;
+    now?: Date;
+  },
 ): UserTrackAcceptance {
+  const hasExplicitUserMutation =
+    patch !== undefined &&
+    (patch.confirmations !== undefined || patch.rejectedReason !== undefined);
+
   const nextConfirmations: UserExperienceConfirmations = {
     layoutResponsive:
       patch?.confirmations?.layoutResponsive ?? current.confirmations.layoutResponsive,
@@ -528,9 +574,27 @@ export function applyUserTrackPatch(
     nextConfirmations.copyAndAssets &&
     nextConfirmations.annotationsResolved;
 
+  const hasAnyConfirm =
+    nextConfirmations.layoutResponsive ||
+    nextConfirmations.coreFlow ||
+    nextConfirmations.copyAndAssets ||
+    nextConfirmations.annotationsResolved;
+
+  const nextConfirmedCommitSha = hasExplicitUserMutation
+    ? hasAnyConfirm || rejectedReason
+      ? opts.currentCommitSha ?? null
+      : null
+    : current.confirmedCommitSha ?? null;
+
+  const nextConfirmedStage = hasExplicitUserMutation
+    ? hasAnyConfirm || rejectedReason
+      ? opts.currentStage ?? null
+      : null
+    : current.confirmedStage ?? null;
+
   const status: UserTrackStatus = rejectedReason
     ? 'failed'
-    : allConfirmed
+    : allConfirmed && nextConfirmedCommitSha !== null
       ? 'passed'
       : 'pending';
 
@@ -542,7 +606,9 @@ export function applyUserTrackPatch(
     contactFormHonestyReminder: opts.contactFormEnabled
       ? CONTACT_FORM_EMAIL_HONESTY_REMINDER
       : null,
-    updatedAt: patch ? (opts.now ?? new Date()).toISOString() : current.updatedAt,
+    confirmedCommitSha: nextConfirmedCommitSha,
+    confirmedStage: nextConfirmedStage,
+    updatedAt: hasExplicitUserMutation ? (opts.now ?? new Date()).toISOString() : current.updatedAt,
   });
 }
 
@@ -979,6 +1045,7 @@ async function readSafeProjectTextFile(
 
 async function collectSiteFilesForStaticChecks(
   projectRoot: string,
+  allowedRelPaths?: ReadonlySet<string>,
 ): Promise<{
   realRoot: string;
   files: { rel: string; ext: string; content: string }[];
@@ -1015,6 +1082,7 @@ async function collectSiteFilesForStaticChecks(
         if (!realChild || realChild !== childAbs || !isInsideRoot(realChild, realRoot)) continue;
         await visit(childAbs, depth + 1);
       } else if (entry.isFile()) {
+        if (allowedRelPaths && !allowedRelPaths.has(rel)) continue;
         if (rel === 'package-lock.json') continue;
         const ext = path.extname(entry.name).toLowerCase();
         if (!SITE_SCAN_EXTS.has(ext) && entry.name !== 'LICENSE') continue;
@@ -1041,8 +1109,12 @@ export interface StaticSiteInspectionResult {
 
 export async function runStaticSiteInspection(
   projectRoot: string,
+  opts: { allowedRelPaths?: ReadonlySet<string> } = {},
 ): Promise<StaticSiteInspectionResult> {
-  const { files, limitExceeded } = await collectSiteFilesForStaticChecks(projectRoot);
+  const { files, limitExceeded } = await collectSiteFilesForStaticChecks(
+    projectRoot,
+    opts.allowedRelPaths,
+  );
   const a11yIssues: A11yIssue[] = [];
   const secretFindings: SecretScanFinding[] = [];
   let htmlFileCount = 0;
@@ -1429,12 +1501,14 @@ const RawDemoBootstrapInputSchema = z.union([
   z
     .object({
       stage: DemoStageSchema.optional(),
+      confirmOverwriteExisting: z.boolean().optional(),
     })
     .strict(),
 ]);
 
 export interface DemoBootstrapInput {
   stage?: DemoStage;
+  confirmOverwriteExisting?: boolean;
 }
 
 export function validateDemoBootstrapInput(raw: unknown): DemoBootstrapInput {
@@ -1446,19 +1520,26 @@ export function validateDemoBootstrapInput(raw: unknown): DemoBootstrapInput {
   if (typeof parsed.data === 'string') {
     return { stage: parsed.data };
   }
-  return parsed.data?.stage ? { stage: parsed.data.stage } : {};
+  return {
+    ...(parsed.data?.stage ? { stage: parsed.data.stage } : {}),
+    ...(parsed.data?.confirmOverwriteExisting !== undefined
+      ? { confirmOverwriteExisting: parsed.data.confirmOverwriteExisting }
+      : {}),
+  };
 }
 
 const RawDemoAcceptanceInputSchema = z
   .object({
     userConfirmations: UserConfirmationsSchema.partial().strict().optional(),
     rejectedReason: z.string().max(500).nullable().optional(),
+    mode: z.enum(['full', 'machine_only', 'user_only']).optional(),
   })
   .strict();
 
 export interface DemoAcceptanceInput {
   userConfirmations?: Partial<UserExperienceConfirmations>;
   rejectedReason?: string | null;
+  mode?: DemoAcceptanceMode;
 }
 
 export function validateDemoAcceptanceInput(raw: unknown): UserTrackPatchInput | undefined {
@@ -1476,5 +1557,6 @@ export function validateDemoAcceptanceInput(raw: unknown): UserTrackPatchInput |
     ...(parsed.data.rejectedReason !== undefined
       ? { rejectedReason: parsed.data.rejectedReason }
       : {}),
+    ...(parsed.data.mode ? { mode: parsed.data.mode } : {}),
   };
 }

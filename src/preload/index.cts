@@ -230,6 +230,7 @@ interface RequirementDraftPatchInput {
 
 interface DemoBootstrapInput {
   stage?: 'demo_1_visual' | 'demo_2_interactive' | 'demo_3_candidate';
+  confirmOverwriteExisting?: boolean;
 }
 
 interface DemoAnnotationBoundingBoxInput {
@@ -258,6 +259,7 @@ interface DemoUserConfirmationsInput {
 interface DemoAcceptanceInput {
   userConfirmations?: DemoUserConfirmationsInput;
   rejectedReason?: string | null;
+  mode?: 'full' | 'machine_only' | 'user_only';
 }
 
 interface PublishCloudflareConfigInput {
@@ -281,6 +283,7 @@ interface PublishDnsProbeInput {
 interface PublishDeployInput {
   confirmDeploy: boolean;
   projectName?: string;
+  expectedProjectName?: string;
 }
 
 interface PublishRollbackInput {

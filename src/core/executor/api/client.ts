@@ -234,6 +234,13 @@ function decodeOpenAiResponse(json: Record<string, unknown>, secret?: string | n
   const rawUsage = json.usage as Record<string, unknown> | undefined;
   const inputTokens = typeof rawUsage?.prompt_tokens === 'number' && Number.isFinite(rawUsage.prompt_tokens) ? rawUsage.prompt_tokens : undefined;
   const outputTokens = typeof rawUsage?.completion_tokens === 'number' && Number.isFinite(rawUsage.completion_tokens) ? rawUsage.completion_tokens : undefined;
+  if (!text.trim() && toolCalls.length === 0) {
+    return {
+      ok: false,
+      category: 'service_unavailable',
+      message: '模型返回了空响应内容（无文本回复且未调用工具），无法判定为成功。',
+    };
+  }
   const usage: ModelTurnUsage | undefined =
     inputTokens !== undefined || outputTokens !== undefined
       ? { ...(inputTokens !== undefined ? { inputTokens } : {}), ...(outputTokens !== undefined ? { outputTokens } : {}) }
@@ -288,7 +295,14 @@ function decodeAnthropicResponse(json: Record<string, unknown>, secret?: string 
   if (json.type === 'error' || json.error) {
     return { ok: false, ...classifyHttpFailure(400, JSON.stringify(json), secret) };
   }
-  const content = Array.isArray(json.content) ? (json.content as Record<string, unknown>[]) : [];
+  if (!Array.isArray(json.content)) {
+    return {
+      ok: false,
+      category: 'service_unavailable',
+      message: '模型返回了空响应内容（缺少 content 数组），无法判定为成功。',
+    };
+  }
+  const content = json.content as Record<string, unknown>[];
   const textParts: string[] = [];
   const toolCalls: AgentToolCall[] = [];
   for (const b of content) {
@@ -300,6 +314,14 @@ function decodeAnthropicResponse(json: Record<string, unknown>, secret?: string 
         arguments: safeParseArgs(b.input),
       });
     }
+  }
+  const text = textParts.join('');
+  if (!text.trim() && toolCalls.length === 0) {
+    return {
+      ok: false,
+      category: 'service_unavailable',
+      message: '模型返回了空响应内容（无文本回复且未调用工具），无法判定为成功。',
+    };
   }
   const rawUsage = json.usage as Record<string, unknown> | undefined;
   const inputTokens = typeof rawUsage?.input_tokens === 'number' && Number.isFinite(rawUsage.input_tokens) ? rawUsage.input_tokens : undefined;
@@ -315,7 +337,7 @@ function decodeAnthropicResponse(json: Record<string, unknown>, secret?: string 
       : undefined;
   return {
     ok: true,
-    text: textParts.join(''),
+    text,
     toolCalls,
     ...(typeof json.stop_reason === 'string' ? { stopReason: json.stop_reason } : {}),
     ...(typeof json.model === 'string' && json.model ? { model: json.model } : {}),
@@ -366,9 +388,24 @@ function decodeGeminiResponse(json: Record<string, unknown>, secret?: string | n
   if (json.error) {
     return { ok: false, ...classifyHttpFailure(400, JSON.stringify(json), secret) };
   }
+  const feedback = json.promptFeedback as { blockReason?: unknown } | undefined;
+  if (typeof feedback?.blockReason === 'string' && feedback.blockReason.trim()) {
+    return {
+      ok: false,
+      category: 'service_unavailable',
+      message: `模型拒绝返回内容（原因：${feedback.blockReason.trim()}）。`,
+    };
+  }
   const candidates = Array.isArray(json.candidates) ? (json.candidates as Record<string, unknown>[]) : [];
   const first = candidates[0];
-  const content = (first?.content ?? {}) as { parts?: Record<string, unknown>[] };
+  if (!first || typeof first !== 'object') {
+    return {
+      ok: false,
+      category: 'service_unavailable',
+      message: '模型返回了空响应（缺少 candidates 候选内容），无法判定为成功。',
+    };
+  }
+  const content = (first.content ?? {}) as { parts?: Record<string, unknown>[] };
   const parts = Array.isArray(content.parts) ? content.parts : [];
   const textParts: string[] = [];
   const toolCalls: AgentToolCall[] = [];
@@ -383,6 +420,14 @@ function decodeGeminiResponse(json: Record<string, unknown>, secret?: string | n
       });
     }
   }
+  const text = textParts.join('');
+  if (!text.trim() && toolCalls.length === 0) {
+    return {
+      ok: false,
+      category: 'service_unavailable',
+      message: '模型返回了空响应内容（无文本回复且未调用工具），无法判定为成功。',
+    };
+  }
   const usageMeta = json.usageMetadata as Record<string, unknown> | undefined;
   const inputTokens = typeof usageMeta?.promptTokenCount === 'number' && Number.isFinite(usageMeta.promptTokenCount) ? usageMeta.promptTokenCount : undefined;
   const outputTokens = typeof usageMeta?.candidatesTokenCount === 'number' && Number.isFinite(usageMeta.candidatesTokenCount) ? usageMeta.candidatesTokenCount : undefined;
@@ -392,9 +437,9 @@ function decodeGeminiResponse(json: Record<string, unknown>, secret?: string | n
       : undefined;
   return {
     ok: true,
-    text: textParts.join(''),
+    text,
     toolCalls,
-    ...(typeof first?.finishReason === 'string' ? { stopReason: first.finishReason } : {}),
+    ...(typeof first.finishReason === 'string' ? { stopReason: first.finishReason } : {}),
     ...(typeof json.modelVersion === 'string' && json.modelVersion ? { model: json.modelVersion } : {}),
     ...(usage ? { usage } : {}),
   };
@@ -443,6 +488,9 @@ function estimateUsageCostCny(parsed: Record<string, unknown>, fallback: number)
 
 /** 对三大协议发起单轮模型调用（纯 Node fetch，不缓存任何密钥）。 */
 export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTurnResponse> {
+  if (req.signal?.aborted) {
+    return { ok: false, category: 'network_error', message: '请求已手动取消。' };
+  }
   let releaseBudget: (() => void) | undefined;
   if (req.budgetGuard) {
     let check: BudgetCheckResult;
@@ -465,6 +513,10 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
     releaseBudget = check.release;
   }
   try {
+    // 等待预算检查期间若已触发取消，立即释放预占配额并退出，绝不继续发出外部网络请求
+    if (req.signal?.aborted) {
+      return { ok: false, category: 'network_error', message: '请求已手动取消。' };
+    }
     const doFetch = req.fetchImpl ?? globalThis.fetch;
     if (typeof doFetch !== 'function') {
       return { ok: false, category: 'service_unavailable', message: '当前运行环境不支持 fetch 请求。' };
@@ -482,6 +534,11 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     const onParentAbort = () => ac.abort();
     req.signal?.addEventListener('abort', onParentAbort, { once: true });
+    if (req.signal?.aborted) {
+      clearTimeout(timer);
+      req.signal.removeEventListener('abort', onParentAbort);
+      return { ok: false, category: 'network_error', message: '请求已手动取消。' };
+    }
 
     let res: Response;
     let rawText: string;
@@ -501,6 +558,10 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
     } finally {
       clearTimeout(timer);
       req.signal?.removeEventListener('abort', onParentAbort);
+    }
+
+    if (req.signal?.aborted) {
+      return { ok: false, category: 'network_error', message: '请求已手动取消。' };
     }
 
     const defaultCost =
@@ -545,14 +606,14 @@ const PING_TOOL: AgentToolSpec = {
 
 /**
  * 两步最小连接测试（先验证鉴权/模型可用，再验证 Tool Calling 支持）：
- * 仅两步都通过才可作为可执行任务的后台执行者。
- * 说明（CONTROL 豁免）：本函数为设置页用户手动触发的连通性诊断探针，不纳入自动执行预算熔断，避免超限后无法验证新密钥。
+ * 仅两步都通过才可作为可执行任务的后台执行者；传入 budgetGuard 时两步请求均纳入本地月度预算熔断与计数。
  */
 export async function testProviderConnection(opts: {
   protocol: ApiProtocol;
   endpoint: string;
   model: string;
   secret?: string | null;
+  budgetGuard?: BudgetGuardHook;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<ProviderConnectionTestResult> {
@@ -564,6 +625,7 @@ export async function testProviderConnection(opts: {
     secret: opts.secret,
     messages: [{ role: 'user', content: 'ok' }],
     maxTokens: 16,
+    ...(opts.budgetGuard ? { budgetGuard: opts.budgetGuard } : {}),
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     timeoutMs,
   });
@@ -579,10 +641,14 @@ export async function testProviderConnection(opts: {
     messages: [{ role: 'user', content: 'Reply with OK without calling tools.' }],
     tools: [PING_TOOL],
     maxTokens: 48,
+    ...(opts.budgetGuard ? { budgetGuard: opts.budgetGuard } : {}),
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     timeoutMs,
   });
   if (!step2.ok) {
+    if (step2.category === 'budget_exceeded') {
+      return { ok: false, category: 'budget_exceeded', message: step2.message };
+    }
     if (step2.category === 'tools_unsupported' || (step2.status !== undefined && (step2.status === 400 || step2.status === 422))) {
       return {
         ok: true,
@@ -612,11 +678,31 @@ export async function fetchProviderModels(opts: {
   protocol: ApiProtocol;
   endpoint: string;
   secret?: string | null;
+  budgetGuard?: BudgetGuardHook;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<{ ok: true; models: string[] } | { ok: false; message: string }> {
+  let releaseBudget: (() => void) | undefined;
+  if (opts.budgetGuard) {
+    let check: BudgetCheckResult;
+    try {
+      check = await opts.budgetGuard.checkBeforeRequest();
+    } catch (err) {
+      return {
+        ok: false,
+        message: `本地预算保护检查失败，已安全拦截本次请求：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    if (!check.allowed) {
+      return { ok: false, message: `${check.reason} ${check.disclosure}` };
+    }
+    releaseBudget = check.release;
+  }
   const doFetch = opts.fetchImpl ?? globalThis.fetch;
-  if (typeof doFetch !== 'function') return { ok: false, message: '当前环境不支持网络请求。' };
+  if (typeof doFetch !== 'function') {
+    releaseBudget?.();
+    return { ok: false, message: '当前环境不支持网络请求。' };
+  }
   const url = buildUrl(opts.protocol, opts.endpoint, '', 'models');
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? 15_000);
@@ -633,6 +719,9 @@ export async function fetchProviderModels(opts: {
   try {
     const res = await doFetch(url, { method: 'GET', headers, signal: ac.signal });
     const raw = await res.text().catch(() => '');
+    if (opts.budgetGuard) {
+      await opts.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: 0 }).catch(() => undefined);
+    }
     if (!res.ok) {
       return { ok: false, message: classifyHttpFailure(res.status, raw, opts.secret).message };
     }
@@ -657,5 +746,6 @@ export async function fetchProviderModels(opts: {
     return { ok: false, message: '拉取模型列表失败：无法连接该地址，可手动直接填写模型 ID。' };
   } finally {
     clearTimeout(timer);
+    releaseBudget?.();
   }
 }

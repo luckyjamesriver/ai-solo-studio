@@ -44,11 +44,50 @@ export interface CloudflareEnsureProjectResult {
   created: boolean;
 }
 
+export type CloudflareDeploymentStageStatus =
+  | 'success'
+  | 'active'
+  | 'idle'
+  | 'queued'
+  | 'failure'
+  | 'canceled'
+  | 'unknown';
+
+export type CloudflareDeploymentOutcome = 'succeeded' | 'in_progress' | 'accepted';
+
+export class CloudflareDeploymentFailedError extends Error {
+  constructor(
+    message: string,
+    readonly deploymentId: string,
+    readonly stageName: string,
+    readonly stageStatus: CloudflareDeploymentStageStatus,
+  ) {
+    super(message);
+    this.name = 'CloudflareDeploymentFailedError';
+  }
+}
+
+export class CloudflareDeploymentPendingError extends Error {
+  constructor(
+    message: string,
+    readonly deploymentId: string,
+    readonly deploymentDomain: string,
+    readonly stageName: string,
+    readonly stageStatus: CloudflareDeploymentStageStatus,
+    readonly outcome: 'in_progress' | 'accepted',
+  ) {
+    super(message);
+    this.name = 'CloudflareDeploymentPendingError';
+  }
+}
+
 export interface CloudflareDeployResult {
   deploymentId: string;
   deploymentDomain: string;
   projectName: string;
   stageName: string;
+  stageStatus: CloudflareDeploymentStageStatus;
+  deploymentOutcome: CloudflareDeploymentOutcome;
 }
 
 export interface CloudflareRollbackResult {
@@ -137,21 +176,114 @@ interface CloudflareApiEnvelope<T> {
 export interface CloudflarePagesClientOptions {
   fetchFn?: typeof fetch;
   timeoutMs?: number;
+  /** 当部署处于 active/queued/idle 时轮询状态查询间隔（毫秒，默认 1500；测试可设为 0） */
+  pollIntervalMs?: number;
+  /** 轮询最大次数（默认 6；0 表示不轮询） */
+  maxPollAttempts?: number;
+}
+
+interface CloudflareDeploymentStagePayload {
+  name?: string;
+  status?: string;
+}
+
+interface CloudflareDeploymentPayload {
+  id?: string;
+  url?: string;
+  aliases?: string[];
+  latest_stage?: CloudflareDeploymentStagePayload;
+  stages?: CloudflareDeploymentStagePayload[];
+}
+
+function normalizeStageStatus(raw: unknown): CloudflareDeploymentStageStatus {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (
+    s === 'success' ||
+    s === 'active' ||
+    s === 'idle' ||
+    s === 'queued' ||
+    s === 'failure' ||
+    s === 'canceled'
+  ) {
+    return s;
+  }
+  if (s === 'failed' || s === 'error') return 'failure';
+  if (s === 'cancelled') return 'canceled';
+  return 'unknown';
+}
+
+function evaluateDeploymentPayload(payload: CloudflareDeploymentPayload | undefined): {
+  outcome: 'succeeded' | 'failed' | 'in_progress' | 'accepted';
+  stageName: string;
+  stageStatus: CloudflareDeploymentStageStatus;
+} {
+  const stages = Array.isArray(payload?.stages) ? payload.stages : [];
+  const latest = payload?.latest_stage;
+
+  // 1. 任何阶段或 latest_stage 出现 failure / canceled 立即判定失败
+  const latestStatus = normalizeStageStatus(latest?.status);
+  const latestName = (typeof latest?.name === 'string' && latest.name.trim()) || 'deploy';
+  if (latestStatus === 'failure' || latestStatus === 'canceled') {
+    return { outcome: 'failed', stageName: latestName, stageStatus: latestStatus };
+  }
+  for (const st of stages) {
+    const s = normalizeStageStatus(st?.status);
+    if (s === 'failure' || s === 'canceled') {
+      return {
+        outcome: 'failed',
+        stageName: (typeof st?.name === 'string' && st.name.trim()) || latestName,
+        stageStatus: s,
+      };
+    }
+  }
+
+  // 2. 只有明确确认 deploy 阶段（或未提供阶段名时的 latest_stage）为 success，且 stages 中 deploy 阶段已成功，才算正式上线成功
+  const deployStage = stages.find((st) => st?.name?.trim().toLowerCase() === 'deploy');
+  if (deployStage) {
+    const ds = normalizeStageStatus(deployStage.status);
+    if (ds === 'success') {
+      return { outcome: 'succeeded', stageName: 'deploy', stageStatus: 'success' };
+    }
+    if (ds === 'active' || ds === 'idle' || ds === 'queued') {
+      return { outcome: 'in_progress', stageName: 'deploy', stageStatus: ds };
+    }
+    return { outcome: 'accepted', stageName: 'deploy', stageStatus: ds };
+  }
+
+  if (latestStatus === 'success') {
+    const lowerName = latestName.toLowerCase();
+    if (lowerName === 'deploy' || !latest?.name) {
+      return { outcome: 'succeeded', stageName: latestName, stageStatus: 'success' };
+    }
+    // 前置阶段（如 queued / initialize / clone_repo / build）成功不代表生产已上线
+    return { outcome: 'in_progress', stageName: latestName, stageStatus: 'active' };
+  }
+
+  if (latestStatus === 'active' || latestStatus === 'idle' || latestStatus === 'queued') {
+    return { outcome: 'in_progress', stageName: latestName, stageStatus: latestStatus };
+  }
+
+  return { outcome: 'accepted', stageName: latestName, stageStatus: 'unknown' };
 }
 
 /**
  * 受控 Cloudflare Pages 官方 API 适配器：
  * - 固定通信官方基址 `https://api.cloudflare.com/client/v4` 并强制 `redirect: 'error'`（杜绝重定向泄露 Bearer 头）；
  * - 按 Cloudflare Pages 官方 Direct Upload 协议执行：`upload-token` → `check-missing` → `upload` → `upsert-hashes` → `deployments(manifest)`；
+ * - 严格核验 `latest_stage` 与 `stages` 部署状态：失败/取消直接报错，处理中轮询确认，未确认生产上线成功绝不伪造成功；
  * - 一切异常消息均经 `redactCloudflareToken` 脱敏，绝不回显 API Token 或短期上传 JWT。
  */
 export class CloudflarePagesClient {
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly pollIntervalMs: number;
+  private readonly maxPollAttempts: number;
 
   constructor(opts: CloudflarePagesClientOptions = {}) {
     this.fetchFn = opts.fetchFn ?? globalThis.fetch;
     this.timeoutMs = opts.timeoutMs ?? 30_000;
+    this.pollIntervalMs = opts.pollIntervalMs ?? 1_500;
+    this.maxPollAttempts = opts.maxPollAttempts ?? 6;
   }
 
   private async requestJson<T>(
@@ -420,12 +552,7 @@ export class CloudflarePagesClient {
     const form = new FormData();
     form.append('manifest', JSON.stringify(manifest));
 
-    const res = await this.requestJson<{
-      id?: string;
-      url?: string;
-      aliases?: string[];
-      latest_stage?: { name?: string; status?: string };
-    }>(
+    const res = await this.requestJson<CloudflareDeploymentPayload>(
       `/accounts/${creds.accountId}/pages/projects/${creds.projectName}/deployments`,
       creds.apiToken,
       { method: 'POST', body: form },
@@ -441,12 +568,58 @@ export class CloudflarePagesClient {
       throw new Error('Cloudflare Pages 返回了格式异常的部署编号。');
     }
 
-    const deploymentDomain = extractSafeHostname(res.data.result.url, project.subdomain);
+    let latestPayload: CloudflareDeploymentPayload = res.data.result;
+    let evaluation = evaluateDeploymentPayload(latestPayload);
+
+    // 若接口已返回失败或取消，立即拒绝登记成功
+    if (evaluation.outcome === 'failed') {
+      throw new CloudflareDeploymentFailedError(
+        `Cloudflare Pages 部署失败（部署编号 ${deploymentId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}），未登记为成功发布版本。`,
+        deploymentId,
+        evaluation.stageName,
+        evaluation.stageStatus,
+      );
+    }
+
+    // 若尚未确认上线成功（active / idle / queued / accepted），轮询官方部署状态接口等待进入终态
+    if (evaluation.outcome !== 'succeeded' && this.maxPollAttempts > 0) {
+      for (let attempt = 0; attempt < this.maxPollAttempts; attempt++) {
+        if (this.pollIntervalMs > 0) {
+          await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+        }
+        const statusRes = await this.requestJson<CloudflareDeploymentPayload>(
+          `/accounts/${creds.accountId}/pages/projects/${creds.projectName}/deployments/${deploymentId}`,
+          creds.apiToken,
+          { method: 'GET' },
+          [uploadJwt],
+        ).catch(() => null);
+        if (!statusRes || statusRes.status < 200 || statusRes.status >= 300 || statusRes.data.success !== true || !statusRes.data.result) {
+          break;
+        }
+        latestPayload = statusRes.data.result;
+        evaluation = evaluateDeploymentPayload(latestPayload);
+        if (evaluation.outcome === 'failed') {
+          throw new CloudflareDeploymentFailedError(
+            `Cloudflare Pages 部署失败（部署编号 ${deploymentId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}），未登记为成功发布版本。`,
+            deploymentId,
+            evaluation.stageName,
+            evaluation.stageStatus,
+          );
+        }
+        if (evaluation.outcome === 'succeeded') {
+          break;
+        }
+      }
+    }
+
+    const deploymentDomain = extractSafeHostname(latestPayload.url, project.subdomain);
     return {
       deploymentId,
       deploymentDomain,
       projectName: creds.projectName,
-      stageName: res.data.result.latest_stage?.name ?? 'deploy',
+      stageName: evaluation.stageName,
+      stageStatus: evaluation.stageStatus,
+      deploymentOutcome: evaluation.outcome,
     };
   }
 
@@ -460,7 +633,7 @@ export class CloudflarePagesClient {
       throw new Error('无效的 Cloudflare Pages 部署编号。');
     }
 
-    const res = await this.requestJson<{ id?: string; url?: string }>(
+    const res = await this.requestJson<CloudflareDeploymentPayload>(
       `/accounts/${creds.accountId}/pages/projects/${creds.projectName}/deployments/${cleanId}/rollback`,
       creds.apiToken,
       { method: 'POST' },
@@ -475,6 +648,20 @@ export class CloudflarePagesClient {
     }
 
     const activeId = res.data.result?.id?.trim() || cleanId;
+    if (!CLOUDFLARE_DEPLOYMENT_ID_RE.test(activeId)) {
+      throw new Error('Cloudflare Pages 回滚响应包含非法的部署编号。');
+    }
+    if (res.data.result) {
+      const evaluation = evaluateDeploymentPayload(res.data.result);
+      if (evaluation.outcome === 'failed') {
+        throw new CloudflareDeploymentFailedError(
+          `Cloudflare Pages 部署回滚失败（部署编号 ${activeId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}）。`,
+          activeId,
+          evaluation.stageName,
+          evaluation.stageStatus,
+        );
+      }
+    }
     const deploymentDomain = extractSafeHostname(
       res.data.result?.url,
       `${creds.projectName}.pages.dev`,

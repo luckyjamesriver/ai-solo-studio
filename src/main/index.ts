@@ -121,7 +121,8 @@ const safeStorageVault: SecretVault = {
     return res.result;
   },
 };
-const providerProfileStore = () => new ProviderProfileStore(dataDir(), safeStorageVault, STORE_OPTS);
+const providerProfileStore = () =>
+  new ProviderProfileStore(dataDir(), safeStorageVault, STORE_OPTS, getBudgetGuard());
 const subscriptionCliStore = () => new SubscriptionCliStore(dataDir(), STORE_OPTS);
 const aiSettingsStore = () => new AiSettingsStore(dataDir(), STORE_OPTS);
 let legacyClaudeMigrationPromise: Promise<void> | null = null;
@@ -977,7 +978,12 @@ async function handleFetchModels(raw: unknown) {
   if (!secret && typeof obj.savedId === 'string' && PROVIDER_PROFILE_ID_RE.test(obj.savedId)) {
     secret = await providerProfileStore().getSecret(obj.savedId).catch(() => null);
   }
-  return fetchProviderModels({ protocol: preset.protocol, endpoint: norm.endpoint, secret });
+  return fetchProviderModels({
+    protocol: preset.protocol,
+    endpoint: norm.endpoint,
+    secret,
+    budgetGuard: getBudgetGuard(),
+  });
 }
 
 async function handleSaveProvider(raw: unknown) {

@@ -4,10 +4,14 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { run, isSuccess } from '../proc/run.js';
 import { hostEnv } from '../env/host-env.js';
-import { ensureLine, makeDir, removeFile } from '../persistence/files.js';
+import { atomicWrite, ensureLine, makeDir, removeFile } from '../persistence/files.js';
 
 export class GitError extends Error {
-  constructor(message: string, public readonly stderr: string) {
+  constructor(
+    message: string,
+    public readonly stderr: string,
+    public readonly truncated = false,
+  ) {
     super(message);
   }
 }
@@ -82,7 +86,13 @@ export interface GitOptions {
   /** 追加的环境变量（例如 GIT_INDEX_FILE 指向临时索引） */
   env?: Record<string, string>;
   stdin?: string;
+  /** 允许覆盖默认输出字节上限（默认 16MB，防止大型仓库文件清单静默截断） */
+  maxOutputBytes?: number;
+  /** 仅人类预览类文本 diff 可显式允许截断；默认 false（截断即 fail-closed 报错，防止机器解析漏文件） */
+  allowTruncated?: boolean;
 }
+
+const DEFAULT_GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export async function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<string> {
   // R3-04：宿主传入的路径一律按**字面路径**解释。默认 pathspec 会把 `*`/`?` 当通配、
@@ -91,10 +101,38 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
     cwd,
     env: hostGitEnv(opts.env),
     timeoutMs: 60_000,
+    maxOutputBytes: opts.maxOutputBytes ?? DEFAULT_GIT_MAX_OUTPUT_BYTES,
     ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
   });
   if (!isSuccess(r)) throw new GitError(`git ${args[0]} 失败`, r.stderr || r.stdout);
+  if (r.stdoutTruncated && !opts.allowTruncated) {
+    throw new GitError(
+      `git ${args[0]} 输出超出上限被截断，已中止操作以防止文件清单或差异核对不完整`,
+      r.stderr,
+      true,
+    );
+  }
   return r.stdout;
+}
+
+async function gitBuffer(cwd: string, args: string[], opts: GitOptions = {}): Promise<Buffer> {
+  const r = await run('git', ['--literal-pathspecs', ...SAFE_GIT_CONFIG, ...decorate(args)], {
+    cwd,
+    env: hostGitEnv(opts.env),
+    timeoutMs: 60_000,
+    maxOutputBytes: opts.maxOutputBytes ?? DEFAULT_GIT_MAX_OUTPUT_BYTES,
+    captureStdoutBuffer: true,
+    ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
+  });
+  if (!isSuccess(r)) throw new GitError(`git ${args[0]} 失败`, r.stderr);
+  if (r.stdoutTruncated && !opts.allowTruncated) {
+    throw new GitError(
+      `git ${args[0]} 输出超出上限被截断，已中止操作以防止二进制数据不完整`,
+      r.stderr,
+      true,
+    );
+  }
+  return r.stdoutBuffer ?? Buffer.alloc(0);
 }
 
 async function gitOk(cwd: string, args: string[]): Promise<boolean> {
@@ -162,6 +200,15 @@ export async function dirtyFiles(dir: string): Promise<string[]> {
     files.push(p);
   }
   return files;
+}
+
+/** 列出指定已提交版本（40 位 SHA 或 HEAD）中全部已跟踪的相对 POSIX 文件路径（零未跟踪、零 .gitignore 文件）。 */
+export async function listTrackedPathsAtCommit(dir: string, rev: string): Promise<string[]> {
+  if (rev !== 'HEAD' && !/^[0-9a-f]{40}$/.test(rev)) {
+    throw new Error(`非法的 Git 提交版本：${rev}`);
+  }
+  const out = await git(dir, ['ls-tree', '-r', '-z', '--name-only', rev]);
+  return out.split('\0').filter(Boolean);
 }
 
 export async function isClean(dir: string): Promise<boolean> {
@@ -508,9 +555,86 @@ export async function diffTreePaths(dir: string, fromRev: string, toRev: string,
   return out.split('\0').filter(Boolean);
 }
 
+/** 二进制安全读取某个提交/tree 里的普通文件 blob：先核验 ls-tree mode 严格为 100644/100755，拒绝 120000 符号链接与 040000 目录，并按原始 Buffer 返回，不经过 UTF-8 解码。 */
+export type RegularBlobBufferRead =
+  | { kind: 'missing' }
+  | { kind: 'forbidden_entry'; mode: string }
+  | { kind: 'too_large'; size: number }
+  | { kind: 'ok'; size: number; data: Buffer };
+
+export async function readRegularBlobBuffer(
+  dir: string,
+  rev: string,
+  filePath: string,
+  maxBytes: number,
+): Promise<RegularBlobBufferRead> {
+  if (!/^[0-9a-f]{40}$/.test(rev)) throw new Error('无效的版本。');
+  const norm = filePath.split(path.sep).join('/');
+  if (!norm || norm.includes('\0') || norm.startsWith('/') || norm.split('/').includes('..')) {
+    return { kind: 'missing' };
+  }
+
+  const listed = await git(dir, ['ls-tree', '-z', rev, '--', norm]).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
+  const entries = listed.split('\0').filter(Boolean);
+  let matchedMode: string | null = null;
+  let matchedType: string | null = null;
+  let matchedObject: string | null = null;
+
+  for (const entry of entries) {
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx === -1) continue;
+    const entryPath = entry.slice(tabIdx + 1);
+    if (entryPath !== norm) continue;
+    const [mode, type, objectSha] = entry.slice(0, tabIdx).split(' ');
+    if (mode && type && objectSha) {
+      matchedMode = mode;
+      matchedType = type;
+      matchedObject = objectSha;
+      break;
+    }
+  }
+
+  if (!matchedMode || !matchedType || !matchedObject) {
+    return { kind: 'missing' };
+  }
+  if (matchedType !== 'blob' || (matchedMode !== '100644' && matchedMode !== '100755')) {
+    return { kind: 'forbidden_entry', mode: matchedMode };
+  }
+  if (!/^[0-9a-f]{40}$/.test(matchedObject)) {
+    return { kind: 'missing' };
+  }
+
+  let size: number;
+  try {
+    size = Number((await git(dir, ['cat-file', '-s', matchedObject])).trim());
+  } catch {
+    return { kind: 'missing' };
+  }
+  if (!Number.isFinite(size) || size < 0) return { kind: 'missing' };
+  if (size > maxBytes) return { kind: 'too_large', size };
+
+  try {
+    const data = await gitBuffer(dir, ['cat-file', 'blob', matchedObject], {
+      maxOutputBytes: maxBytes,
+    });
+    if (data.byteLength > maxBytes) {
+      return { kind: 'too_large', size: data.byteLength };
+    }
+    return { kind: 'ok', size: data.byteLength, data };
+  } catch (err) {
+    if (err instanceof GitError && err.truncated) {
+      return { kind: 'too_large', size };
+    }
+    throw err;
+  }
+}
+
 export async function diffText(wt: Worktree, maxBytes = 200_000): Promise<string> {
   await git(wt.path, ['add', '-A', '--intent-to-add']).catch(() => undefined);
-  const out = await git(wt.path, ['diff', '-M', wt.baseSha]);
+  const out = await git(wt.path, ['diff', '-M', wt.baseSha], { allowTruncated: true });
   return out.length > maxBytes ? out.slice(0, maxBytes) + '\n…（差异过长，已截断）' : out;
 }
 
@@ -726,11 +850,34 @@ export async function savePointsWithParents(dir: string, limit = 100): Promise<C
   }
 }
 
+export interface RestoreExpectedState {
+  branch?: string;
+  headSha?: string;
+}
+
 /**
  * 回到某个保存点：以一个新提交恢复该保存点的文件内容，不改写历史。
+ * 写入前核对主项目干净、以及（若提供）当前分支与预期 HEAD，防并发或外部变更造成成果丢失。
  * 中途失败时把工作区与索引恢复到调用前的 HEAD（调用前已核验工作区干净，所以其中的改动都是本函数造成的）。
  */
-export async function restoreTo(repo: string, sha: string, message?: string): Promise<string> {
+export async function restoreTo(
+  repo: string,
+  sha: string,
+  message?: string,
+  expected?: RestoreExpectedState,
+): Promise<string> {
+  if (expected?.branch !== undefined) {
+    const curBranch = await currentBranch(repo);
+    if (curBranch !== expected.branch) {
+      throw new Error(`主项目分支已变更（当前 ${curBranch}，预期 ${expected.branch}），已拒绝回退以保护项目内容。`);
+    }
+  }
+  if (expected?.headSha !== undefined) {
+    const curHead = await headSha(repo);
+    if (curHead !== expected.headSha) {
+      throw new Error(`主项目版本已推进（当前 ${curHead.slice(0, 7)}，预期 ${expected.headSha.slice(0, 7)}），已拒绝回退以防止覆盖后续保存成果。`);
+    }
+  }
   if (!(await isClean(repo))) throw new Error('主项目中有未保存的改动，无法回退。');
   await ensureIdentity(repo);
   await git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]);
@@ -742,6 +889,102 @@ export async function restoreTo(repo: string, sha: string, message?: string): Pr
   } catch (e) {
     await git(repo, ['read-tree', '-u', '--reset', 'HEAD']).catch(() => undefined);
     throw e;
+  }
+}
+
+export interface IdenticalDirtyFile {
+  relPath: string;
+  content: string;
+}
+
+/**
+ * 将独立临时工作副本生成并验证通过的候选提交（父提交必须严格为 expectedHead）原子快进应用到主项目。
+ * 若主项目存在预先核准且与候选提交内容逐字节一致的未提交规格文件，会在受保护恢复窗口内切换并快进；
+ * 任一步骤校验不通过或失败时原样保留/恢复主项目文件，绝不覆盖用户未保存工作。
+ */
+export async function applyCandidateCommit(
+  repo: string,
+  candidateSha: string,
+  opts: {
+    expectedBranch: string;
+    expectedHead: string;
+    identicalDirtyFiles?: readonly IdenticalDirtyFile[];
+  },
+): Promise<string> {
+  if (!/^[0-9a-f]{40}$/i.test(candidateSha)) {
+    throw new Error('无效的候选提交版本号。');
+  }
+  const curBranch = await currentBranch(repo);
+  if (curBranch !== opts.expectedBranch) {
+    throw new Error(`主项目分支已变更（当前 ${curBranch}，预期 ${opts.expectedBranch}），已取消应用候选提交。`);
+  }
+  const curHead = await headSha(repo);
+  if (curHead !== opts.expectedHead) {
+    throw new Error(`主项目版本已变化（当前 ${curHead.slice(0, 7)}，预期 ${opts.expectedHead.slice(0, 7)}），已取消应用候选提交。`);
+  }
+  if (await mergeInProgress(repo)) {
+    throw new Error('主项目存在未完成的合并状态，已取消应用候选提交。');
+  }
+
+  const parentLine = (await git(repo, ['rev-list', '--parents', '-n', '1', candidateSha])).trim();
+  const [, firstParent] = parentLine.split(' ');
+  if (firstParent !== opts.expectedHead) {
+    throw new Error('候选提交父版本与主项目当前 HEAD 不一致，已取消应用。');
+  }
+
+  const allowedMap = new Map<string, string>();
+  for (const item of opts.identicalDirtyFiles ?? []) {
+    const norm = item.relPath.split(path.sep).join('/');
+    if (!norm || path.isAbsolute(norm) || norm.startsWith('-') || norm.split('/').includes('..')) {
+      throw new Error(`非法的待核对文件路径：${item.relPath}`);
+    }
+    allowedMap.set(norm, item.content);
+  }
+
+  const curDirty = await dirtyFiles(repo);
+  const unexpectedDirty = curDirty.filter((p) => !allowedMap.has(p));
+  if (unexpectedDirty.length > 0) {
+    throw new Error(`应用前检测到主项目存在未保存改动（${unexpectedDirty.slice(0, 5).join('、')}），已取消写入。`);
+  }
+
+  // 逐文件复核：主工作区里待切换的规格文件必须与内存快照及候选提交完全一致
+  for (const rel of curDirty) {
+    const expectedText = allowedMap.get(rel)!;
+    const diskText = await fs.readFile(path.join(repo, rel), 'utf8');
+    if (diskText !== expectedText) {
+      throw new Error(`文件 ${rel} 在生成期间发生了变化，已取消写入以保护最新内容。`);
+    }
+    const blob = await readBlob(repo, candidateSha, rel, Buffer.byteLength(expectedText, 'utf8') + 1024);
+    if (blob.kind !== 'ok' || blob.text !== expectedText) {
+      throw new Error(`候选提交中的 ${rel} 与主工作区文件不一致，已取消写入。`);
+    }
+  }
+
+  const tracked = curDirty.length > 0 ? await headTrackedPaths(repo, {}) : new Set<string>();
+  const movedDirty: IdenticalDirtyFile[] = [];
+
+  try {
+    for (const rel of curDirty) {
+      const content = allowedMap.get(rel)!;
+      movedDirty.push({ relPath: rel, content });
+      if (tracked.has(rel)) {
+        await git(repo, ['checkout', 'HEAD', '--', rel]);
+      } else {
+        await removeFile(path.join(repo, rel));
+      }
+    }
+    await git(repo, ['merge', '--ff-only', candidateSha]);
+    const afterHead = await headSha(repo);
+    if (afterHead !== candidateSha) {
+      throw new Error(`快进应用后 HEAD（${afterHead}）与候选提交（${candidateSha}）不一致。`);
+    }
+    return afterHead;
+  } catch (err) {
+    await git(repo, ['merge', '--abort']).catch(() => undefined);
+    for (const item of movedDirty) {
+      await atomicWrite(path.join(repo, item.relPath), item.content).catch(() => undefined);
+    }
+    throw err;
   }
 }
 
@@ -842,19 +1085,28 @@ export async function hasCustomCommitChecks(dir: string): Promise<boolean> {
 
 /** 当前工作区处于未解决合并冲突（stage 1-3）的文件相对路径列表。 */
 export async function conflictedFiles(dir: string): Promise<string[]> {
-  const out = await git(dir, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
+  const out = await git(dir, ['diff', '--name-only', '--diff-filter=U', '-z']).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
   return [...new Set(out.split('\0').filter(Boolean))].sort();
 }
 
 /** 两个提交 / tree 之间发生变更的文件列表。 */
 export async function changedFilesBetween(repo: string, fromRev: string, toRev: string): Promise<string[]> {
-  const out = await git(repo, ['diff', '--name-only', '-z', fromRev, toRev]).catch(() => '');
+  const out = await git(repo, ['diff', '--name-only', '-z', fromRev, toRev]).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
   return [...new Set(out.split('\0').filter(Boolean))];
 }
 
 /** 单个提交（含 --no-ff 合并提交，相对其第一父提交）改动过的文件列表。 */
 export async function changedFilesInCommit(repo: string, sha: string): Promise<string[]> {
-  const out = await git(repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', '-m', '--first-parent', sha]).catch(() => '');
+  const out = await git(repo, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', '-m', '--first-parent', sha]).catch((err) => {
+    if (err instanceof GitError && err.truncated) throw err;
+    return '';
+  });
   return [...new Set(out.split('\0').filter(Boolean))];
 }
 

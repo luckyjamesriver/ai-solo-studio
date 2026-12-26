@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
+import { withProjectWriteLock } from '../git/project-lock.js';
 import { writeWorktreeTextFile } from '../persistence/worktree-fs.js';
 import {
   FrozenSpecDocumentSchema,
@@ -32,6 +33,17 @@ export const MANAGED_SCAFFOLD_REL_PATHS: readonly string[] = Object.freeze([
   'scripts/test-site.mjs',
 ]);
 
+/** 首次初始化时若主项目已存在下列文件，则视为已有用户项目冲突，默认拒绝覆盖 */
+const CONFLICT_SENSITIVE_SCAFFOLD_PATHS: readonly string[] = Object.freeze([
+  'LICENSE',
+  'package.json',
+  'index.html',
+  'styles.css',
+  'app.js',
+  'scripts/build-site.mjs',
+  'scripts/test-site.mjs',
+]);
+
 export class DemoSpecNotFrozenError extends Error {
   constructor(message: string) {
     super(message);
@@ -42,9 +54,18 @@ export class DemoSpecNotFrozenError extends Error {
 export class DemoScaffoldDirtyWorkspaceError extends Error {
   constructor(readonly dirtyPaths: readonly string[]) {
     super(
-      `主项目中存在未保存的其他文件改动（${dirtyPaths.slice(0, 5).join('、')}），为避免覆盖你的工作内容，请先处理后再初始化或切换 Demo 阶段。`,
+      `主项目中存在未保存的文件改动（${dirtyPaths.slice(0, 5).join('、')}），为避免覆盖你的工作内容，请先处理后再初始化或切换 Demo 阶段。`,
     );
     this.name = 'DemoScaffoldDirtyWorkspaceError';
+  }
+}
+
+export class DemoScaffoldFileConflictError extends Error {
+  constructor(readonly conflictPaths: readonly string[]) {
+    super(
+      `主项目中已存在同名站点文件（${conflictPaths.slice(0, 5).join('、')}），为避免覆盖你的已有项目内容，已停止自动初始化；请确认备份后再明确允许覆盖。`,
+    );
+    this.name = 'DemoScaffoldFileConflictError';
   }
 }
 
@@ -126,15 +147,23 @@ async function readSafeFileInsideRoot(
   }
 }
 
+export interface ExpectedFrozenSpecDigest {
+  expectedSpecJsonSha256?: string | null;
+  expectedSpecMdSha256?: string | null;
+  expectedTemplateId?: string | null;
+}
+
 /**
  * 校验并加载已冻结的 `docs/requirements/spec.v1.0.json`（fail-closed）：
  * - 未生成或不存在 `spec.v1.0.json` 时直接抛出 `DemoSpecNotFrozenError`；
  * - 若同时指定更高修订冻结版本（如 `v1.1`），仍首先核实 `spec.v1.0.json` 存在，再读取指定冻结版本；
- * - 校验 `status === 'approved'` 且所选模板存在于 `template-catalog.ts` 并符合 MIT / Apache-2.0 许可。
+ * - 强制核验文件名版本号与内部 `specVersion` 一致、模板元数据（ID/许可证/作者/版权署名）与目录一致；
+ * - 若调用方传入冻结时落盘记录的 SHA-256 指纹，逐字节复核 JSON 与配套 Markdown 文件摘要，杜绝篡改绕过。
  */
 export async function loadVerifiedFrozenSpec(
   projectRoot: string,
   preferredVersion?: string | null,
+  expected?: ExpectedFrozenSpecDigest,
 ): Promise<LoadedFrozenSpec> {
   let realRoot: string;
   try {
@@ -152,6 +181,7 @@ export async function loadVerifiedFrozenSpec(
 
   let activeText = v1Text;
   let activeRelPath = FROZEN_SPEC_V1_REL_PATH;
+  let expectedFileVersion = 'v1.0';
   if (preferredVersion && preferredVersion !== 'v1.0') {
     if (!/^v1\.\d{1,3}$/.test(preferredVersion)) {
       throw new DemoSpecNotFrozenError(`非法的冻结规格版本号：${preferredVersion}`);
@@ -165,6 +195,30 @@ export async function loadVerifiedFrozenSpec(
     }
     activeText = preferredText;
     activeRelPath = candidateRel;
+    expectedFileVersion = preferredVersion;
+  }
+
+  if (expected?.expectedSpecJsonSha256) {
+    const actualJsonSha = sha256Hex(activeText);
+    if (actualJsonSha !== expected.expectedSpecJsonSha256) {
+      throw new DemoSpecNotFrozenError(
+        `冻结规格文件（${activeRelPath}）的内容摘要与冻结记录指纹不一致，可能已被修改，请重新修订并冻结规格。`,
+      );
+    }
+  }
+  if (expected?.expectedSpecMdSha256) {
+    const mdRelPath = `docs/requirements/spec.${expectedFileVersion}.md`;
+    const mdText = await readSafeFileInsideRoot(realRoot, mdRelPath);
+    if (mdText === null) {
+      throw new DemoSpecNotFrozenError(
+        `缺少与冻结规格配套的 Markdown 说明文档（${mdRelPath}），冻结完整性核验失败。`,
+      );
+    }
+    if (sha256Hex(mdText) !== expected.expectedSpecMdSha256) {
+      throw new DemoSpecNotFrozenError(
+        `冻结规格说明文档（${mdRelPath}）的内容摘要与冻结记录指纹不一致，可能已被修改。`,
+      );
+    }
   }
 
   let rawJson: unknown;
@@ -184,7 +238,18 @@ export async function loadVerifiedFrozenSpec(
   }
 
   const spec = parsed.data;
+  if (spec.specVersion !== expectedFileVersion) {
+    throw new DemoSpecNotFrozenError(
+      `冻结规格文件名版本（${expectedFileVersion}）与文档内部声明版本（${spec.specVersion}）不一致，拒绝加载。`,
+    );
+  }
+
   const tplInfo = spec.chapters.ch8_visualAndTemplate.template;
+  if (expected?.expectedTemplateId && tplInfo.id !== expected.expectedTemplateId) {
+    throw new DemoSpecNotFrozenError(
+      `冻结规格引用的模板（${tplInfo.id}）与已批准冻结记录（${expected.expectedTemplateId}）不一致，拒绝加载。`,
+    );
+  }
   const template = findNoviceTemplate(tplInfo.id);
   if (!template) {
     throw new DemoSpecNotFrozenError(
@@ -194,6 +259,15 @@ export async function loadVerifiedFrozenSpec(
   if (!ALLOWED_TEMPLATE_LICENSES.includes(template.license)) {
     throw new DemoSpecNotFrozenError(
       `所选模板许可证不合规（${template.license}），仅允许 MIT 或 Apache-2.0。`,
+    );
+  }
+  if (
+    tplInfo.license !== template.license ||
+    tplInfo.author !== template.author ||
+    tplInfo.copyrightNotice !== template.copyrightNotice
+  ) {
+    throw new DemoSpecNotFrozenError(
+      `冻结规格中的模板署名或开源协议信息与受审模板目录不一致（${template.id}），拒绝加载。`,
     );
   }
 
@@ -208,9 +282,10 @@ export async function loadVerifiedFrozenSpec(
 export async function hasVerifiedFrozenSpec(
   projectRoot: string,
   preferredVersion?: string | null,
+  expected?: ExpectedFrozenSpecDigest,
 ): Promise<boolean> {
   try {
-    await loadVerifiedFrozenSpec(projectRoot, preferredVersion);
+    await loadVerifiedFrozenSpec(projectRoot, preferredVersion, expected);
     return true;
   } catch {
     return false;
@@ -312,23 +387,26 @@ function renderIndexHtml(
     })
     .join('\n            ');
 
-  const pageSectionsHtml = template.previewLayout.sections
-    .map((sec, idx) => {
-      const matchedPageTitle = pages[idx + 1] ?? sec.heading;
-      const anchorId = `page-sec-${idx + 1}`;
-      const cardsCount = Math.min(Math.max(sec.itemCount, 1), 4);
-      const cardsHtml = Array.from({ length: cardsCount }, (_, cIdx) => {
-        const featText =
-          mustFeatures[(idx + cIdx) % Math.max(mustFeatures.length, 1)] ??
-          goals[(idx + cIdx) % Math.max(goals.length, 1)] ??
-          sec.summary;
-        const imgUri = renderGalleryCardDataUri(
-          template.previewPalette.surface,
-          template.previewPalette.accent,
-          cIdx + 1,
-        );
-        return `
-          <article class="feature-card" data-section-card="${escapeHtml(sec.id)}-${cIdx + 1}">
+  const baseSections = template.previewLayout.sections;
+  const sectionCount = Math.max(baseSections.length, Math.max(pages.length - 1, 0));
+  const pageSectionsHtml = Array.from({ length: sectionCount }, (_, idx) => {
+    const baseSec = baseSections[idx % Math.max(baseSections.length, 1)]!;
+    const secId = idx < baseSections.length ? baseSec.id : `extra-page-${idx + 1}`;
+    const matchedPageTitle = pages[idx + 1] ?? baseSec.heading;
+    const anchorId = `page-sec-${idx + 1}`;
+    const cardsCount = Math.min(Math.max(baseSec.itemCount, 1), 4);
+    const cardsHtml = Array.from({ length: cardsCount }, (_, cIdx) => {
+      const featText =
+        mustFeatures[(idx + cIdx) % Math.max(mustFeatures.length, 1)] ??
+        goals[(idx + cIdx) % Math.max(goals.length, 1)] ??
+        baseSec.summary;
+      const imgUri = renderGalleryCardDataUri(
+        template.previewPalette.surface,
+        template.previewPalette.accent,
+        cIdx + 1,
+      );
+      return `
+          <article class="feature-card" data-section-card="${escapeHtml(secId)}-${cIdx + 1}">
             <img
               src="${imgUri}"
               alt="${escapeHtml(`${siteName} ${matchedPageTitle} 示意配图 ${cIdx + 1}`)}"
@@ -341,20 +419,19 @@ function renderIndexHtml(
               <p class="card-text">${escapeHtml(featText)}</p>
             </div>
           </article>`;
-      }).join('\n');
+    }).join('\n');
 
-      return `
-      <section id="${anchorId}" class="content-section" aria-labelledby="heading-${escapeHtml(sec.id)}">
+    return `
+      <section id="${anchorId}" class="content-section" aria-labelledby="heading-${escapeHtml(secId)}">
         <div class="section-header">
-          <h2 id="heading-${escapeHtml(sec.id)}" class="section-title">${escapeHtml(matchedPageTitle)}</h2>
-          <p class="section-summary">${escapeHtml(sec.summary)}</p>
+          <h2 id="heading-${escapeHtml(secId)}" class="section-title">${escapeHtml(matchedPageTitle)}</h2>
+          <p class="section-summary">${escapeHtml(baseSec.summary)}</p>
         </div>
         <div class="card-grid">
           ${cardsHtml}
         </div>
       </section>`;
-    })
-    .join('\n');
+  }).join('\n');
 
   const isDisabledStatic = stage === 'demo_1_visual';
   const disabledAttr = isDisabledStatic ? ' disabled aria-disabled="true"' : '';
@@ -999,6 +1076,16 @@ for (const imgTag of html.matchAll(/<img\\b([^>]*)>/gi)) {
   assertCondition(/(?<![A-Za-z0-9_:-])alt\\s*=/i.test(attrs), '存在缺少 alt 文字说明的图片');
 }
 
+// 站内锚点死链接核验：所有 href="#<id>" 导航或按钮必须指向页面中真实存在的 id
+const declaredIds = new Set();
+for (const idMatch of html.matchAll(/\\bid\\s*=\\s*["']([^"']+)["']/gi)) {
+  declaredIds.add(idMatch[1]);
+}
+for (const hrefMatch of html.matchAll(/\\bhref\\s*=\\s*["']#([^"'\\s]+)["']/gi)) {
+  const targetId = hrefMatch[1];
+  assertCondition(declaredIds.has(targetId), '页面存在指向不存在区块的死链接：#' + targetId);
+}
+
 console.log('展示站自动化结构与合规自检全部通过（阶段：' + ${JSON.stringify(stage)} + '）。');
 `;
 }
@@ -1021,9 +1108,8 @@ function mergeGitignoreContent(existing: string | null): string {
 
 function isAllowedPreScaffoldDirtyPath(relPath: string): boolean {
   const norm = relPath.split(path.sep).join('/');
-  if (MANAGED_SCAFFOLD_REL_PATHS.includes(norm)) return true;
-  if (/^docs\/requirements\/spec\.v\d+\.\d+\.(?:json|md)$/.test(norm)) return true;
-  return false;
+  // 仅允许尚未入库的冻结规格文档随首次/修订脚手架一起提交；严禁放行任何脚手架同名脏文件，防覆写用户未保存改动
+  return /^docs\/requirements\/spec\.v\d+\.\d+\.(?:json|md)$/.test(norm);
 }
 
 /**
@@ -1072,8 +1158,13 @@ export interface ScaffoldSiteOptions {
   projectRoot: string;
   stage: DemoStage;
   preferredSpecVersion?: string | null;
+  expectedSpecDigest?: ExpectedFrozenSpecDigest;
   /** 若当前项目已完成首次初始化且冻结规格版本未变，则保留已保存的页面/样式定制，仅升级阶段受控区块 */
   preserveCustomizations?: boolean;
+  /** 当前项目是否已由 Studio Demo 初始化管理（非首次初始化） */
+  allowExistingManagedFiles?: boolean;
+  /** 首次初始化且主项目存在同名已提交文件时，是否已获用户明确确认允许覆盖（绝不绕过未保存脏文件阻断） */
+  confirmOverwriteExisting?: boolean;
 }
 
 export interface ScaffoldSiteResult {
@@ -1093,7 +1184,8 @@ export interface ScaffoldSiteResult {
 
 /**
  * 基于已冻结的 `docs/requirements/spec.v1.0.json` 与 `template-catalog.ts` 合规模板，
- * 确定性生成纯本地可运行、零外网 CDN 依赖的三级 Demo 展示站文件并提交真实 Git 基线/阶段保存点。
+ * 在独立临时 Git worktree 中确定性生成纯本地可运行、零外网 CDN 依赖的三级 Demo 展示站候选提交，
+ * 验证通过后再经受控快进应用到主项目；任何校验失败或写入异常均保持主工作区零污染。
  */
 export async function scaffoldNoviceSite(
   opts: ScaffoldSiteOptions,
@@ -1101,84 +1193,137 @@ export async function scaffoldNoviceSite(
   const loaded = await loadVerifiedFrozenSpec(
     opts.projectRoot,
     opts.preferredSpecVersion,
+    opts.expectedSpecDigest,
   );
   const realRoot = await fsp.realpath(opts.projectRoot);
   if (containsDotGit(realRoot)) {
     throw new Error('非法的项目根目录（包含 .git）。');
   }
 
-  // 检查是否存在无关的未提交用户文件，杜绝静默覆盖或误提交用户工作区其他改动
-  const dirty = await G.dirtyFiles(realRoot);
-  const unexpectedDirty = dirty.filter((p) => !isAllowedPreScaffoldDirtyPath(p));
-  if (unexpectedDirty.length > 0) {
-    throw new DemoScaffoldDirtyWorkspaceError(unexpectedDirty);
-  }
+  return withProjectWriteLock(realRoot, async () => {
+    const drivers = await G.detectExternalDrivers(realRoot);
+    if (!drivers.supported) {
+      throw new Error(`${G.EXTERNAL_DRIVER_MESSAGE}（${drivers.drivers.join('；')}）`);
+    }
 
-  const existingGitignore = await readSafeFileInsideRoot(realRoot, '.gitignore').catch(
-    () => null,
-  );
-  const existingHtml = opts.preserveCustomizations
-    ? await readSafeFileInsideRoot(realRoot, 'index.html').catch(() => null)
-    : null;
-  const existingCss = opts.preserveCustomizations
-    ? await readSafeFileInsideRoot(realRoot, 'styles.css').catch(() => null)
-    : null;
+    // 严格检查工作区未保存改动：除尚未入库的冻结规格文档外，禁止覆盖任何未保存文件（含同名脚手架文件）
+    const dirty = await G.dirtyFiles(realRoot);
+    const unexpectedDirty = dirty.filter((p) => !isAllowedPreScaffoldDirtyPath(p));
+    if (unexpectedDirty.length > 0) {
+      throw new DemoScaffoldDirtyWorkspaceError(unexpectedDirty);
+    }
 
-  const siteName = loaded.spec.chapters.ch0_overview.siteName.trim();
-  const freshHtml = renderIndexHtml(loaded.spec, loaded.template, opts.stage);
-  const nextHtml =
-    existingHtml !== null
-      ? upgradeExistingHtmlStage(existingHtml, freshHtml, opts.stage)
-      : freshHtml;
-  const nextCss =
-    existingCss !== null ? existingCss : renderStylesCss(loaded.template);
-  const buildScript = renderBuildSiteScript();
-  const testScript = renderTestSiteScript(opts.stage, loaded.template);
+    // 首次初始化时若主项目已存在同名文件（即使已提交），默认拒绝静默覆盖，保护用户原有项目
+    const managedAlready = Boolean(opts.allowExistingManagedFiles || opts.preserveCustomizations);
+    if (!managedAlready && !opts.confirmOverwriteExisting) {
+      const existingConflicts: string[] = [];
+      for (const rel of CONFLICT_SENSITIVE_SCAFFOLD_PATHS) {
+        const exists = await fsp.lstat(path.join(realRoot, rel)).then(
+          () => true,
+          (err: NodeJS.ErrnoException) => err.code !== 'ENOENT',
+        );
+        if (exists) existingConflicts.push(rel);
+      }
+      if (existingConflicts.length > 0) {
+        throw new DemoScaffoldFileConflictError(existingConflicts);
+      }
+    }
 
-  const filesToWrite: readonly [string, string][] = [
-    ['.gitignore', mergeGitignoreContent(existingGitignore)],
-    ['LICENSE', renderLicenseFile(loaded.template)],
-    ['package.json', renderPackageJson(siteName)],
-    ['index.html', nextHtml],
-    ['styles.css', nextCss],
-    ['app.js', renderAppJs(loaded.spec, opts.stage)],
-    ['scripts/build-site.mjs', buildScript],
-    ['scripts/test-site.mjs', testScript],
-  ];
+    const specDirtyPaths = dirty.filter((p) => isAllowedPreScaffoldDirtyPath(p));
+    const identicalDirtyFiles: G.IdenticalDirtyFile[] = [];
+    for (const rel of specDirtyPaths) {
+      const content = await readSafeFileInsideRoot(realRoot, rel);
+      if (content === null) {
+        throw new DemoSpecNotFrozenError(`无法读取待提交的冻结规格文件：${rel}`);
+      }
+      identicalDirtyFiles.push({ relPath: rel, content });
+    }
 
-  for (const [rel, content] of filesToWrite) {
-    const targetAbs = path.join(realRoot, rel);
-    await writeWorktreeTextFile(targetAbs, content, { allowedRoots: [realRoot] });
-  }
+    const existingGitignore = await readSafeFileInsideRoot(realRoot, '.gitignore').catch(
+      () => null,
+    );
+    const existingHtml = opts.preserveCustomizations
+      ? await readSafeFileInsideRoot(realRoot, 'index.html').catch(() => null)
+      : null;
+    const existingCss = opts.preserveCustomizations
+      ? await readSafeFileInsideRoot(realRoot, 'styles.css').catch(() => null)
+      : null;
 
-  // 将冻结规格文档（若尚未入库）与本次脚手架受控文件一并作为保存点提交，确保真实 Git SHA 完整可回退
-  const stagePaths = [
-    ...MANAGED_SCAFFOLD_REL_PATHS,
-    ...dirty.filter((p) => /^docs\/requirements\/spec\.v\d+\.\d+\.(?:json|md)$/.test(p)),
-  ];
-  const uniqueStagePaths = [...new Set(stagePaths)];
-  const honesty = getDemoStageHonesty(opts.stage);
-  const commitRes = await G.commitPaths(
-    realRoot,
-    uniqueStagePaths,
-    `studio(novice-demo): 生成 ${honesty.title}（${siteName}）`,
-  );
+    const siteName = loaded.spec.chapters.ch0_overview.siteName.trim();
+    const freshHtml = renderIndexHtml(loaded.spec, loaded.template, opts.stage);
+    const nextHtml =
+      existingHtml !== null
+        ? upgradeExistingHtmlStage(existingHtml, freshHtml, opts.stage)
+        : freshHtml;
+    const nextCss =
+      existingCss !== null ? existingCss : renderStylesCss(loaded.template);
+    const buildScript = renderBuildSiteScript();
+    const testScript = renderTestSiteScript(opts.stage, loaded.template);
 
-  return {
-    stage: opts.stage,
-    specVersion: loaded.spec.specVersion,
-    siteName,
-    template: loaded.template,
-    contactFormEnabled: loaded.spec.chapters.ch4_coreUserJourney.contactFormEnabled,
-    contactFormDelivery: loaded.spec.chapters.ch4_coreUserJourney.contactFormDelivery.trim(),
-    scaffoldScriptsDigest: {
-      buildSha256: sha256Hex(buildScript),
-      testSha256: sha256Hex(testScript),
-    },
-    beforeCommitSha: commitRes.beforeSha,
-    afterCommitSha: commitRes.afterSha,
-    committed: commitRes.committed,
-    changedFiles: commitRes.changedFiles,
-    writtenFiles: filesToWrite.map(([rel]) => rel),
-  };
+    const filesToWrite: readonly [string, string][] = [
+      ['.gitignore', mergeGitignoreContent(existingGitignore)],
+      ['LICENSE', renderLicenseFile(loaded.template)],
+      ['package.json', renderPackageJson(siteName)],
+      ['index.html', nextHtml],
+      ['styles.css', nextCss],
+      ['app.js', renderAppJs(loaded.spec, opts.stage)],
+      ['scripts/build-site.mjs', buildScript],
+      ['scripts/test-site.mjs', testScript],
+    ];
+
+    const beforeSha = await G.headSha(realRoot);
+    const branch = await G.currentBranch(realRoot);
+    const trialPath = G.trialWorktreePath(realRoot, 'novice-scaffold');
+    let commitRes: G.CommitPathsResult;
+    try {
+      await G.createTrialWorktree(realRoot, trialPath, beforeSha);
+      const realTrial = await fsp.realpath(trialPath);
+
+      for (const item of identicalDirtyFiles) {
+        const targetAbs = path.join(realTrial, item.relPath);
+        await writeWorktreeTextFile(targetAbs, item.content, { allowedRoots: [realTrial] });
+      }
+      for (const [rel, content] of filesToWrite) {
+        const targetAbs = path.join(realTrial, rel);
+        await writeWorktreeTextFile(targetAbs, content, { allowedRoots: [realTrial] });
+      }
+
+      const uniqueStagePaths = [...new Set([...MANAGED_SCAFFOLD_REL_PATHS, ...specDirtyPaths])];
+      const honesty = getDemoStageHonesty(opts.stage);
+      commitRes = await G.commitPaths(
+        realTrial,
+        uniqueStagePaths,
+        `studio(novice-demo): 生成 ${honesty.title}（${siteName}）`,
+      );
+    } finally {
+      await G.removeTrialWorktree(realRoot, trialPath).catch(() => undefined);
+    }
+
+    let finalAfterSha = beforeSha;
+    if (commitRes.committed) {
+      finalAfterSha = await G.applyCandidateCommit(realRoot, commitRes.afterSha, {
+        expectedBranch: branch,
+        expectedHead: beforeSha,
+        identicalDirtyFiles,
+      });
+    }
+
+    return {
+      stage: opts.stage,
+      specVersion: loaded.spec.specVersion,
+      siteName,
+      template: loaded.template,
+      contactFormEnabled: loaded.spec.chapters.ch4_coreUserJourney.contactFormEnabled,
+      contactFormDelivery: loaded.spec.chapters.ch4_coreUserJourney.contactFormDelivery.trim(),
+      scaffoldScriptsDigest: {
+        buildSha256: sha256Hex(buildScript),
+        testSha256: sha256Hex(testScript),
+      },
+      beforeCommitSha: beforeSha,
+      afterCommitSha: finalAfterSha,
+      committed: commitRes.committed,
+      changedFiles: commitRes.changedFiles,
+      writtenFiles: filesToWrite.map(([rel]) => rel),
+    };
+  });
 }

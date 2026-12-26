@@ -13,6 +13,7 @@ import {
 } from './api.js';
 import { DemoDiffCard, formatShortSha } from './DemoDiffCard.js';
 import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
+import { DemoAnnotationSection } from './novice/DemoAnnotationSection.js';
 
 export type PreviewViewportMode = 'desktop' | 'mobile';
 
@@ -193,9 +194,11 @@ export function NoviceDemoPage({
   // 点选批注模式（Pin & Edit）本地态
   const [pinMode, setPinMode] = useState(false);
   const [pinPoint, setPinPoint] = useState<PinDraftPoint | null>(null);
+  const [pickedPagePath, setPickedPagePath] = useState('/');
   const [selectorInput, setSelectorInput] = useState('h1');
   const [elementTextInput, setElementTextInput] = useState('');
   const [commentInput, setCommentInput] = useState('');
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [createdTaskBanner, setCreatedTaskBanner] = useState<{
     annotation: VisualAnnotation;
     task: TaskView;
@@ -215,6 +218,58 @@ export function NoviceDemoPage({
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  // 监听来自当前受控预览 iframe 的真实 DOM 元素拾取回传（严格校验 event.source 与安全字段范围）
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onMessage = (event: MessageEvent) => {
+      if (!previewIframeRef.current || event.source !== previewIframeRef.current.contentWindow) {
+        return;
+      }
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || typeof data !== 'object' || data.type !== 'studio:element_picked') return;
+      if (typeof data.selector === 'string' && data.selector.trim() && data.selector.length <= 200) {
+        setSelectorInput(data.selector.trim());
+      }
+      if (typeof data.elementText === 'string') {
+        setElementTextInput(data.elementText.trim().slice(0, 160));
+      }
+      if (
+        typeof data.pagePath === 'string' &&
+        data.pagePath.startsWith('/') &&
+        !data.pagePath.startsWith('//') &&
+        !data.pagePath.includes('\\') &&
+        !data.pagePath.includes('..') &&
+        data.pagePath.length <= 120
+      ) {
+        setPickedPagePath(data.pagePath);
+      }
+      const box = data.boundingBox as Record<string, unknown> | undefined;
+      if (
+        box &&
+        typeof box.x === 'number' &&
+        typeof box.y === 'number' &&
+        typeof box.width === 'number' &&
+        typeof box.height === 'number'
+      ) {
+        setPinPoint((prev) =>
+          prev
+            ? {
+                ...prev,
+                boundingBox: {
+                  x: Math.max(0, Math.round(box.x as number)),
+                  y: Math.max(0, Math.round(box.y as number)),
+                  width: Math.max(12, Math.round(box.width as number)),
+                  height: Math.max(12, Math.round(box.height as number)),
+                },
+              }
+            : prev,
+        );
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
   }, []);
 
   const loadState = useCallback(
@@ -347,14 +402,16 @@ export function NoviceDemoPage({
   const handleOverlayClick = (e: MouseEvent<HTMLDivElement>) => {
     if (!pinMode || busy) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const point = computeRelativeBoundingBox(
-      e.clientX - rect.left,
-      e.clientY - rect.top,
-      rect.width,
-      rect.height,
-    );
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    const point = computeRelativeBoundingBox(localX, localY, rect.width, rect.height);
     setPinPoint(point);
     setError(null);
+    // 向同源只读预览脚本请求该坐标下的真实 DOM 元素选择器、文本与当前路由
+    previewIframeRef.current?.contentWindow?.postMessage(
+      { type: 'studio:pick_at_point', x: localX, y: localY },
+      '*',
+    );
   };
 
   const handleSubmitAnnotation = async () => {
@@ -371,7 +428,7 @@ export function NoviceDemoPage({
     }
     const payload: DemoAnnotationInput = {
       demoStage: state.currentStage,
-      route: '/',
+      route: pickedPagePath || '/',
       selector,
       elementText: elementTextInput.trim(),
       boundingBox: pinPoint.boundingBox,
@@ -391,6 +448,7 @@ export function NoviceDemoPage({
         setCreatedTaskBanner({ annotation: res.annotation, task: res.task });
         setCommentInput('');
         setElementTextInput('');
+        setPickedPagePath('/');
         setPinPoint(null);
         setPinMode(false);
         setNotice(`批注已提交并生成标准施工任务（${res.task.id}）。`);
@@ -413,7 +471,7 @@ export function NoviceDemoPage({
       setError,
       run: () =>
         studio().demoRunAcceptance(effectiveProjectId, {
-          userConfirmations: state.acceptance.userTrack.confirmations,
+          mode: 'machine_only',
         }),
       onSuccess: (next) => {
         setState(next);
@@ -440,6 +498,7 @@ export function NoviceDemoPage({
       setError,
       run: () =>
         studio().demoRunAcceptance(effectiveProjectId, {
+          mode: 'user_only',
           userConfirmations: nextConfirmations,
         }),
       onSuccess: (next) => {
@@ -489,7 +548,7 @@ export function NoviceDemoPage({
 
   const nextAdvance = state ? resolveNextAdvanceStage(state.currentStage) : null;
   const pendingAnnotationCount =
-    state?.annotations.filter((a) => a.resolvedCommitSha === null).length ?? 0;
+    state?.annotations.filter((a) => a.resolvedCommitSha === null && a.status !== 'discarded').length ?? 0;
   const runningMachine = activeAction === 'machine_acceptance';
   const reverting = activeAction === 'revert';
 
@@ -786,6 +845,7 @@ export function NoviceDemoPage({
                   {safePreviewUrl ? (
                     <div className="demo-iframe-shell">
                       <iframe
+                        ref={previewIframeRef}
                         key={`${safePreviewUrl}-${previewReloadKey}`}
                         title="站点本地受控预览"
                         src={safePreviewUrl}
@@ -845,167 +905,26 @@ export function NoviceDemoPage({
                 </div>
               </div>
 
-              {/* 点选批注气泡表单 */}
-              {pinMode && pinPoint && (
-                <div className="box demo-annotation-bubble stack-tight" data-testid="demo-annotation-bubble">
-                  <div className="row sb">
-                    <strong>新建画面批注（Pin &amp; Edit）</strong>
-                    <span className="muted" data-testid="demo-annotation-coords">
-                      相对区域：x={pinPoint.boundingBox.x}, y={pinPoint.boundingBox.y}, 宽={pinPoint.boundingBox.width}, 高={pinPoint.boundingBox.height}
-                    </span>
-                  </div>
-
-                  <div className="demo-selector-presets">
-                    <span className="muted">快速选区：</span>
-                    {PIN_SELECTOR_PRESETS.map((preset) => (
-                      <button
-                        key={preset.value}
-                        type="button"
-                        className={`secondary demo-preset-chip${selectorInput === preset.value ? ' is-picked' : ''}`}
-                        data-testid={`demo-selector-preset-${preset.value.replace(/[^a-zA-Z0-9_-]/g, '')}`}
-                        onClick={() => setSelectorInput(preset.value)}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="wizard-form-grid">
-                    <label>
-                      <strong>页面区域选择器（可手填）</strong>
-                      <input
-                        type="text"
-                        data-testid="demo-annotation-selector"
-                        value={selectorInput}
-                        disabled={busy}
-                        placeholder="例如：header、h1、#gallery、#contact-form"
-                        onChange={(e) => setSelectorInput(e.target.value)}
-                      />
-                    </label>
-                    <label>
-                      <strong>当前可见文字摘录（选填）</strong>
-                      <input
-                        type="text"
-                        data-testid="demo-annotation-element-text"
-                        value={elementTextInput}
-                        disabled={busy}
-                        placeholder="例如：首页大标题或按钮文字"
-                        onChange={(e) => setElementTextInput(e.target.value)}
-                      />
-                    </label>
-                  </div>
-
-                  <label>
-                    <strong>大白话修改意见（必填）</strong>
-                    <textarea
-                      rows={3}
-                      data-testid="demo-annotation-comment"
-                      value={commentInput}
-                      disabled={busy}
-                      placeholder="例如：把主标题改成「光影瞬间摄影馆」，并让手机端字体稍微柔和一点"
-                      onChange={(e) => setCommentInput(e.target.value)}
-                    />
-                  </label>
-
-                  <div className="row">
-                    <button
-                      type="button"
-                      data-testid="demo-annotation-submit"
-                      disabled={busy || !commentInput.trim() || !selectorInput.trim()}
-                      onClick={() => void handleSubmitAnnotation()}
-                    >
-                      {activeAction === 'annotate' ? '正在提交并生成任务…' : '提交批注并生成修改任务'}
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary"
-                      data-testid="demo-annotation-cancel"
-                      disabled={busy}
-                      onClick={() => setPinPoint(null)}
-                    >
-                      取消此图钉
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* 刚刚生成的标准 Task 联动入口 */}
-              {createdTaskBanner && (
-                <div
-                  className="box novice-banner novice-banner-ready"
-                  data-testid="demo-annotation-created"
-                >
-                  <div className="row sb">
-                    <div className="grow">
-                      <strong>
-                        已生成标准施工任务：<code data-testid="demo-created-task-id">{createdTaskBanner.task.id}</code>
-                      </strong>
-                      <div className="muted">
-                        当前状态：{createdTaskBanner.task.layer.statusTag} · 目标选区：
-                        <code>{createdTaskBanner.annotation.selector}</code>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="secondary"
-                      data-testid="demo-open-linked-task"
-                      onClick={() => onOpenTask(effectiveProjectId, createdTaskBanner.task.id)}
-                    >
-                      前往专业工作台查看任务
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* 全部批注历史与解决状态 */}
-              <div className="stack-tight" data-testid="demo-annotations-list">
-                <div className="row sb">
-                  <h3>批注历史记录（{state.annotations.length}）</h3>
-                  <span className="muted">
-                    待解决 {pendingAnnotationCount} 条 · 已合入{' '}
-                    {state.annotations.length - pendingAnnotationCount} 条
-                  </span>
-                </div>
-                {state.annotations.length === 0 ? (
-                  <p className="muted">还没有提交过画面批注。启动预览并开启批注模式即可在页面上直接提修改意见。</p>
-                ) : (
-                  <div className="stack-tight">
-                    {[...state.annotations].reverse().map((ann) => (
-                      <div
-                        key={ann.id}
-                        className="demo-annotation-row"
-                        data-testid={`demo-annotation-item-${ann.id}`}
-                        data-resolved={Boolean(ann.resolvedCommitSha)}
-                      >
-                        <div className="row sb">
-                          <div className="row">
-                            <span className={ann.resolvedCommitSha ? 'tag ok' : 'tag warn'}>
-                              {ann.resolvedCommitSha
-                                ? `已落实（${formatShortSha(ann.resolvedCommitSha)}）`
-                                : '待施工与保存'}
-                            </span>
-                            <code>{ann.selector}</code>
-                            <span className="muted">
-                              ({Math.round(ann.boundingBox.x)}, {Math.round(ann.boundingBox.y)})
-                            </span>
-                          </div>
-                          {ann.linkedTaskId && (
-                            <button
-                              type="button"
-                              className="link"
-                              data-testid={`demo-annotation-task-${ann.id}`}
-                              onClick={() => onOpenTask(effectiveProjectId, ann.linkedTaskId!)}
-                            >
-                              查看任务 {ann.linkedTaskId}
-                            </button>
-                          )}
-                        </div>
-                        <p>{ann.comment}</p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <DemoAnnotationSection
+                projectId={effectiveProjectId}
+                pinMode={pinMode}
+                pinPoint={pinPoint}
+                selectorPresets={PIN_SELECTOR_PRESETS}
+                selectorInput={selectorInput}
+                elementTextInput={elementTextInput}
+                commentInput={commentInput}
+                busy={busy}
+                annotating={activeAction === 'annotate'}
+                createdTaskBanner={createdTaskBanner}
+                annotations={state.annotations}
+                pendingAnnotationCount={pendingAnnotationCount}
+                onSelectorChange={setSelectorInput}
+                onElementTextChange={setElementTextInput}
+                onCommentChange={setCommentInput}
+                onSubmitAnnotation={() => void handleSubmitAnnotation()}
+                onCancelPin={() => setPinPoint(null)}
+                onOpenTask={onOpenTask}
+              />
             </section>
           )}
 
@@ -1015,6 +934,7 @@ export function NoviceDemoPage({
               snapshots={state.snapshots}
               allStagesMeta={state.allStagesMeta}
               currentCommitSha={state.currentCommitSha}
+              safePreviewOrigin={safePreviewUrl}
               busy={busy}
               reverting={reverting}
               lastRevertNotice={lastRevertNotice}

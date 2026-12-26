@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as G from '../git/git.js';
+import { withProjectWriteLock } from '../git/project-lock.js';
 import { exportTask, importReport, saveImportRecord, type ImportResult } from '../thinking/handoff/index.js';
 import { next, canFire, type TaskEvent } from './state.js';
 import { MESSAGES, uncheckedReasonText } from './messages.js';
@@ -311,7 +312,11 @@ export class TaskRunner extends EventEmitter {
     return t;
   }
 
-  async setPlan(id: string, input: Omit<Plan, 'capabilities'> & { capabilities?: Partial<Capabilities> }): Promise<Task> {
+  async setPlan(
+    id: string,
+    input: Omit<Plan, 'capabilities'> & { capabilities?: Partial<Capabilities> },
+    opts: { preserveApprovedOrigin?: boolean } = {},
+  ): Promise<Task> {
     const t = await this.load(id);
     const prevCriteria = t.criteria.map((c) => c.text);
     const capabilities = resolveCapabilities(input.capabilities);
@@ -327,6 +332,11 @@ export class TaskRunner extends EventEmitter {
       prevCriteria.length !== plan.criteria.length || prevCriteria.some((c, i) => c !== plan.criteria[i]);
     const wasApproved = t.state === 'approved';
     t.plan = plan;
+    if (!opts.preserveApprovedOrigin) {
+      // 手工保存或修改计划后，不再沿用旧讨论的独立评审归属，明确标记为未经独立评审
+      delete t.approvedPlanPath;
+      t.planUnreviewed = true;
+    }
     delete t.fullTrustConfirmedAt; // 确认只对“被批准的那一版计划”有效：计划一改就必须重新确认
     delete t.checkAuth;
     if (wasApproved && criteriaChanged) t.reapproveNotice = '改了验收标准，需要重新确认后才能开工';
@@ -480,61 +490,83 @@ export class TaskRunner extends EventEmitter {
     t.denied = [];
     t.deniedAcks = [];
     const liveDenied: DeniedOperation[] = [];
-    const run = activeExecutor.start({
-      cwd: t.worktree.path,
-      prompt: effectivePrompt,
-      timeoutMs: this.opts.timeoutMs ?? 20 * 60_000,
-      capabilities: effectiveCaps,
-      taskId: t.id,
-      fullTrustRecords: this.store,
-    });
+    let run: ExecutorRun;
+    try {
+      run = activeExecutor.start({
+        cwd: t.worktree.path,
+        prompt: effectivePrompt,
+        timeoutMs: this.opts.timeoutMs ?? 20 * 60_000,
+        capabilities: effectiveCaps,
+        taskId: t.id,
+        fullTrustRecords: this.store,
+      });
+    } catch (startErr) {
+      const msg = startErr instanceof Error ? startErr.message : String(startErr);
+      t.exit = { kind: 'spawn_error', message: msg };
+      this.log(t, 'message', `启动执行体失败：${msg}`, 'host');
+      await this.fire(t, 'exec_exit_fail').catch(() => undefined);
+      throw startErr;
+    }
     this.runs.set(t.id, run);
-    // 执行体启动期间（或启动的同一时刻）到来的停止请求：登记后立刻补发给执行体
-    if (this.stopRequested.has(id)) await run.stop();
-    const rule = this.opts.autoApprove ?? { autoLow: false };
+    let superseded = false;
+    try {
+      // 执行体启动期间（或启动的同一时刻）到来的停止请求：登记后立刻补发给执行体
+      if (this.stopRequested.has(id)) await run.stop();
+      const rule = this.opts.autoApprove ?? { autoLow: false };
 
-    for await (const ev of run.events) {
-      // 执行体进程一旦启动就记下它的进程号与可执行文件名，供启动核对判断它是否仍在运行
-      if (!t.execProc && run.pid) t.execProc = await recordProcess(run.pid, this.opts.processProbe);
-      if (ev.type === 'message') this.log(t, 'message', ev.text, ev.source);
-      else if (ev.type === 'isolation') {
-        if (ev.info.permissions) t.effectivePermissions = ev.info.permissions; // 以启动后核验得到的实际生效权限为准
-        t.isolationWarnings = [...(t.isolationWarnings ?? []), ...ev.info.warnings];
-        if (ev.info.model) t.model = ev.info.model;
-        this.log(t, 'isolation', `隔离已核验：审批=${ev.info.approvalPolicy}，沙箱=${ev.info.sandbox}，模型=${ev.info.model ?? '未知'}，授予的 MCP=${ev.info.grantedMcp.join('、') || '无'}，指令来源=${ev.info.instructionSources.join('、') || '无'}${ev.info.permissions ? `；权限：${ev.info.permissions.summary}` : ''}${ev.info.warnings.length ? `；警告：${ev.info.warnings.join('；')}` : ''}`);
-      }
-      else if (ev.type === 'tool') this.log(t, 'tool', `${ev.name}: ${ev.summary}`);
-      else if (ev.type === 'blocked') {
-        liveDenied.push(ev.operation);
-        t.denied = [...liveDenied];
-        t.deniedAcks = t.denied.map(() => false);
-        this.log(t, 'permission', `已拦下：${deniedText(ev.operation)}`);
-      }
-      else if (ev.type === 'permission_request') {
-        const risk = assess(ev.request, t.worktree.path);
-        if (canAutoApprove(risk, rule)) {
-          this.log(t, 'permission', `自动允许（低风险）：${ev.request.description}`);
-          await run.respond(ev.request.id, 'allow');
-        } else {
-          this.log(t, 'permission', `等待你决定：${ev.request.description}`);
-          this.emit('permission', { taskId: t.id, request: ev.request, risk } satisfies PendingPermission);
+      for await (const ev of run.events) {
+        // 执行体进程一旦启动就记下它的进程号与可执行文件名，供启动核对判断它是否仍在运行
+        if (!t.execProc && run.pid) t.execProc = await recordProcess(run.pid, this.opts.processProbe);
+        if (ev.type === 'message') this.log(t, 'message', ev.text, ev.source);
+        else if (ev.type === 'isolation') {
+          if (ev.info.permissions) t.effectivePermissions = ev.info.permissions; // 以启动后核验得到的实际生效权限为准
+          t.isolationWarnings = [...(t.isolationWarnings ?? []), ...ev.info.warnings];
+          if (ev.info.model) t.model = ev.info.model;
+          this.log(t, 'isolation', `隔离已核验：审批=${ev.info.approvalPolicy}，沙箱=${ev.info.sandbox}，模型=${ev.info.model ?? '未知'}，授予的 MCP=${ev.info.grantedMcp.join('、') || '无'}，指令来源=${ev.info.instructionSources.join('、') || '无'}${ev.info.permissions ? `；权限：${ev.info.permissions.summary}` : ''}${ev.info.warnings.length ? `；警告：${ev.info.warnings.join('；')}` : ''}`);
         }
-      } else if (ev.type === 'exit') {
-        t.exit = ev.outcome;
-        t.denied = ev.denied?.length ? ev.denied : liveDenied;
-        t.deniedAcks = t.denied.map(() => false);
+        else if (ev.type === 'tool') this.log(t, 'tool', `${ev.name}: ${ev.summary}`);
+        else if (ev.type === 'blocked') {
+          liveDenied.push(ev.operation);
+          t.denied = [...liveDenied];
+          t.deniedAcks = t.denied.map(() => false);
+          this.log(t, 'permission', `已拦下：${deniedText(ev.operation)}`);
+        }
+        else if (ev.type === 'permission_request') {
+          const risk = assess(ev.request, t.worktree.path);
+          if (canAutoApprove(risk, rule)) {
+            this.log(t, 'permission', `自动允许（低风险）：${ev.request.description}`);
+            await run.respond(ev.request.id, 'allow');
+          } else {
+            this.log(t, 'permission', `等待你决定：${ev.request.description}`);
+            this.emit('permission', { taskId: t.id, request: ev.request, risk } satisfies PendingPermission);
+          }
+        } else if (ev.type === 'exit') {
+          t.exit = ev.outcome;
+          t.denied = ev.denied?.length ? ev.denied : liveDenied;
+          t.deniedAcks = t.denied.map(() => false);
+        }
+        try {
+          await this.persist(t);
+        } catch (e) {
+          if (e instanceof StaleRunError) {
+            // 这次运行已被取代（任务已经重新开工）：不能再写入，停掉它
+            superseded = true;
+            await run.stop().catch(() => undefined);
+            return t;
+          }
+          // 任何其他写盘失败（磁盘满 ENOSPC、锁丢失等）：交由外层 catch 统一停掉执行体并抛出
+          throw e;
+        }
       }
-      try {
-        await this.persist(t);
-      } catch (e) {
-        if (!(e instanceof StaleRunError)) throw e;
-        // 这次运行已被取代（任务已经重新开工）：不能再写入，停掉它
-        await run.stop().catch(() => undefined);
+    } catch (err) {
+      await run.stop().catch(() => undefined);
+      throw err;
+    } finally {
+      if (this.runs.get(t.id) === run) {
         this.runs.delete(t.id);
-        return t;
       }
     }
-    this.runs.delete(t.id);
+    if (superseded) return t;
 
     const o = t.exit ?? { kind: 'spawn_error', message: '执行体未报告结束状态' };
     t.exit = o;
@@ -1666,7 +1698,7 @@ export class TaskRunner extends EventEmitter {
   async save(id: string, opts: SaveTaskOptions = {}): Promise<SaveResult> {
     if (!this.enter(id)) return this.busyFail();
     try {
-      return await this.doSave(id, opts);
+      return await withProjectWriteLock(this.opts.repo, () => this.doSave(id, opts));
     } finally {
       this.leave(id);
     }
@@ -2208,7 +2240,12 @@ export class TaskRunner extends EventEmitter {
           return { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal, files: drift };
         }
 
-        await G.restoreTo(repo, preHead, `studio: 保存后核对失败，已恢复「${t.plan?.goal ?? t.request}」`);
+        await G.restoreTo(
+          repo,
+          preHead,
+          `studio: 保存后核对失败，已恢复「${t.plan?.goal ?? t.request}」`,
+          { branch: binding.branch, headSha: mergeCommit },
+        );
         delete t.uncheckedConfirm;
         delete t.trialChecks;
         this.opStep(t, '保存后核对任务内容', false, drift.join(','));
@@ -2425,56 +2462,63 @@ export class TaskRunner extends EventEmitter {
   async undo(id: string): Promise<UndoResult> {
     if (!this.enter(id)) return this.busyFail();
     try {
-      const t = await this.load(id);
-      const repo = this.opts.repo;
-      if (t.manualReview) return { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal };
-      const rec = t.saveRecord;
-      if (!['saved', 'undo_failed'].includes(t.state) || !rec) return { ok: false, reason: 'not_allowed', detail: '这个任务没有可以撤销的保存。' };
-      const lock = await this.findProjectLock(id);
-      if (lock) return this.projectLockFail(lock);
-      const d = await G.detectExternalDrivers(repo);
-      if (!d.supported) return { ok: false, reason: 'external_driver', detail: MESSAGES.externalDriver, files: d.drivers };
-      const branch = await G.currentBranch(repo);
-      if (branch !== rec.branch) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
-      if ((await G.headSha(repo)) !== rec.mergeCommit) return this.undoHeadMismatchFail(t);
-      const dirty = await G.dirtyFiles(repo);
-      if (dirty.length) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused, files: dirty };
+      return await withProjectWriteLock(this.opts.repo, async () => {
+        const t = await this.load(id);
+        const repo = this.opts.repo;
+        if (t.manualReview) return { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal };
+        const rec = t.saveRecord;
+        if (!['saved', 'undo_failed'].includes(t.state) || !rec) return { ok: false, reason: 'not_allowed', detail: '这个任务没有可以撤销的保存。' };
+        const lock = await this.findProjectLock(id);
+        if (lock) return this.projectLockFail(lock);
+        const d = await G.detectExternalDrivers(repo);
+        if (!d.supported) return { ok: false, reason: 'external_driver', detail: MESSAGES.externalDriver, files: d.drivers };
+        const branch = await G.currentBranch(repo);
+        if (branch !== rec.branch) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
+        if ((await G.headSha(repo)) !== rec.mergeCommit) return this.undoHeadMismatchFail(t);
+        const dirty = await G.dirtyFiles(repo);
+        if (dirty.length) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused, files: dirty };
 
-      // R3-04：恢复前核实“要撤销的这次写入”确实是本任务的保存提交（父提交身份 + trialCommit 绑定）
-      const writeIdentity = await this.verifyMergeIdentity(repo, {
-        ...(rec.preMergeHead ? { preHead: rec.preMergeHead } : {}),
-        ...(rec.taskCommit ? { taskCommit: rec.taskCommit } : {}),
-        ...(rec.trialCommit ? { trialCommit: rec.trialCommit } : {}),
-      }, rec.mergeCommit);
-      if (writeIdentity) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
-      this.beginOp(t, 'undo', { preHead: rec.mergeCommit });
-      await this.persist(t);
-      try {
-        const undoCommit = await G.restoreTo(repo, rec.preMergeHead, `studio: 撤销「${t.plan?.goal ?? t.request}」`);
-        this.opStep(t, '恢复到保存之前', true, undoCommit);
-        this.endOp(t, 'finished');
-        t.op!.undoCommit = undoCommit;
-        t.undoRecord = { commit: undoCommit, undoneAt: new Date().toISOString() };
-        await this.fire(t, 'undo');
-        return { ok: true, task: t, message: MESSAGES.undone };
-      } catch (e) {
-        const postDirty = await G.dirtyFiles(repo).catch(() => ['?']);
-        const intact = (await G.headSha(repo).catch(() => '')) === rec.mergeCommit && postDirty.length === 0;
-        const affected = postDirty.filter((x) => x !== '?').map(safeRelPath).filter((x): x is string => !!x);
-        this.opStep(t, '撤销失败', false, e instanceof G.GitError ? e.stderr.trim().slice(0, 500) : String(e));
-        this.endOp(t, 'interrupted');
-        if (!intact) {
-          t.manualReview = {
-            reason: '撤销失败后，主项目的版本或文件与撤销前不一致。',
-            at: new Date().toISOString(),
-            ...(affected.length ? { files: affected } : {}),
-          };
+        // R3-04：恢复前核实“要撤销的这次写入”确实是本任务的保存提交（父提交身份 + trialCommit 绑定）
+        const writeIdentity = await this.verifyMergeIdentity(repo, {
+          ...(rec.preMergeHead ? { preHead: rec.preMergeHead } : {}),
+          ...(rec.taskCommit ? { taskCommit: rec.taskCommit } : {}),
+          ...(rec.trialCommit ? { trialCommit: rec.trialCommit } : {}),
+        }, rec.mergeCommit);
+        if (writeIdentity) return { ok: false, reason: 'undo_refused', detail: MESSAGES.undoRefused };
+        this.beginOp(t, 'undo', { preHead: rec.mergeCommit });
+        await this.persist(t);
+        try {
+          const undoCommit = await G.restoreTo(
+            repo,
+            rec.preMergeHead,
+            `studio: 撤销「${t.plan?.goal ?? t.request}」`,
+            { branch: rec.branch, headSha: rec.mergeCommit },
+          );
+          this.opStep(t, '恢复到保存之前', true, undoCommit);
+          this.endOp(t, 'finished');
+          t.op!.undoCommit = undoCommit;
+          t.undoRecord = { commit: undoCommit, undoneAt: new Date().toISOString() };
+          await this.fire(t, 'undo');
+          return { ok: true, task: t, message: MESSAGES.undone };
+        } catch (e) {
+          const postDirty = await G.dirtyFiles(repo).catch(() => ['?']);
+          const intact = (await G.headSha(repo).catch(() => '')) === rec.mergeCommit && postDirty.length === 0;
+          const affected = postDirty.filter((x) => x !== '?').map(safeRelPath).filter((x): x is string => !!x);
+          this.opStep(t, '撤销失败', false, e instanceof G.GitError ? e.stderr.trim().slice(0, 500) : String(e));
+          this.endOp(t, 'interrupted');
+          if (!intact) {
+            t.manualReview = {
+              reason: '撤销失败后，主项目的版本或文件与撤销前不一致。',
+              at: new Date().toISOString(),
+              ...(affected.length ? { files: affected } : {}),
+            };
+          }
+          await this.fire(t, 'undo_failed');
+          return intact
+            ? { ok: false, reason: 'failed', detail: '撤销没有成功，项目保持原样。你可以稍后重试。' }
+            : { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal, ...(affected.length ? { files: affected } : {}) };
         }
-        await this.fire(t, 'undo_failed');
-        return intact
-          ? { ok: false, reason: 'failed', detail: '撤销没有成功，项目保持原样。你可以稍后重试。' }
-          : { ok: false, reason: 'abnormal', detail: MESSAGES.abnormal, ...(affected.length ? { files: affected } : {}) };
-      }
+      });
     } finally {
       this.leave(id);
     }
@@ -2966,15 +3010,19 @@ export class TaskRunner extends EventEmitter {
     t.planUnreviewed = payload.planUnreviewed;
     t.approvedPlanPath = payload.approvedPlanPath;
     await this.store.save(t);
-    return this.setPlan(t.id, {
-      goal: payload.goal,
-      inScope: [],
-      outOfScope: [],
-      criteria: payload.criteria,
-      risks: [],
-      irreversible: [],
-      capabilities: payload.capabilities,
-    });
+    return this.setPlan(
+      t.id,
+      {
+        goal: payload.goal,
+        inScope: [],
+        outOfScope: [],
+        criteria: payload.criteria,
+        risks: [],
+        irreversible: [],
+        capabilities: payload.capabilities,
+      },
+      { preserveApprovedOrigin: true },
+    );
   }
 }
 

@@ -151,6 +151,8 @@ function makePassedAcceptance(contactFormEnabled = true): DualTrackAcceptance {
       rejectedReason: null,
       contactFormEnabled,
       contactFormHonestyReminder: contactFormEnabled ? CONTACT_FORM_EMAIL_HONESTY_REMINDER : null,
+      confirmedCommitSha: SHA_2,
+      confirmedStage: 'demo_3_candidate',
       updatedAt: '2026-12-23T12:31:00.000Z',
     },
   );

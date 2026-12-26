@@ -1,9 +1,11 @@
 import { constants as fsConstants } from 'node:fs';
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import { z } from 'zod';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
+import * as G from '../git/git.js';
 import {
   DemoStageSchema,
   HEX40_SHA_RE,
@@ -13,7 +15,11 @@ import {
   type DemoStage,
   type DualTrackAcceptance,
 } from './demo-state.js';
-import { loadVerifiedFrozenSpec, type LoadedFrozenSpec } from './site-scaffold.js';
+import {
+  loadVerifiedFrozenSpec,
+  type ExpectedFrozenSpecDigest,
+  type LoadedFrozenSpec,
+} from './site-scaffold.js';
 
 export const RELEASE_TAG_RE = /^release-v\d+\.\d+(?:-\d+)?$/;
 export const PUBLISH_RELEASE_ID_RE = /^rel-[a-z0-9][a-z0-9-]{1,63}$/;
@@ -338,6 +344,60 @@ const MAX_PREFLIGHT_FILE_BYTES = 2 * 1024 * 1024;
 const EXTERNAL_ASSET_REF_RE =
   /<(?:script|link|img|iframe|source)\b[^>]*\b(?:src|href)\s*=\s*["']\s*(?:https?:)?\/\//i;
 const PLACEHOLDER_DELIVERY_RE = /^(?:tbd|todo|placeholder|待定|待填|未配置|none|null)$/i;
+const FORM_ENDPOINT_CANDIDATE_RE = /https:\/\/[^\s<>"'()（）[\]【】,，。;；]+/gi;
+const LOCAL_OR_PRIVATE_HOST_RE =
+  /^(?:localhost|.*\.localhost|.*\.local|.*\.internal|.*\.home\.arpa|.*\.lan)$/i;
+const PLACEHOLDER_ENDPOINT_RE =
+  /(?:your[-_]?form[-_]?id|placeholder|xxx{2,}|replace[-_]?me|example\.com\/?$|待填写|待配置)/i;
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean || LOCAL_OR_PRIVATE_HOST_RE.test(clean)) return true;
+  const ipVer = net.isIP(clean);
+  if (ipVer === 4) {
+    const parts = clean.split('.').map(Number);
+    const [a = 0, b = 0] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (ipVer === 6) {
+    if (clean === '::1' || clean === '::' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd') || clean.includes('127.0.0.1')) {
+      return true;
+    }
+    return false;
+  }
+  return !clean.includes('.');
+}
+
+/**
+ * 从需求方案配置的「留言接收方式」文本中提取并严格校验可用于真实表单投递的 HTTPS 网关地址：
+ * - 必须为 `https://` 协议，禁止内嵌账密凭据、回环/私网地址与占位符；
+ * - 仅填写纯文字或邮箱地址（无真实 HTTPS 接口）时返回 `null`，由 Pre-flight 与打包器硬阻断发布。
+ */
+export function extractValidContactFormEndpoint(rawDelivery: string): string | null {
+  const trimmed = rawDelivery.trim();
+  if (!trimmed || PLACEHOLDER_DELIVERY_RE.test(trimmed)) return null;
+  const matches = trimmed.match(FORM_ENDPOINT_CANDIDATE_RE);
+  if (!matches || matches.length === 0) return null;
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?。，；：！？）)]+$/, '');
+    if (PLACEHOLDER_ENDPOINT_RE.test(cleaned)) continue;
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== 'https:') continue;
+      if (parsed.username || parsed.password) continue;
+      if (isPrivateOrLoopbackHost(parsed.hostname)) continue;
+      return parsed.toString();
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 export const POST_LAUNCH_EMAIL_VERIFICATION_NOTE =
   '上线后必做实测：请使用手机或外部网络访问正式域名并提交一次测试留言，亲眼确认你的接收邮箱真实收到通知邮件后，方可判定留言功能闭环生效。';
@@ -412,6 +472,7 @@ export interface RunPublishPreflightInput {
   demoStage: DemoStage | null;
   acceptance: DualTrackAcceptance;
   preferredSpecVersion?: string | null;
+  expectedSpecDigest?: ExpectedFrozenSpecDigest;
   reopenedRequirementDraft?: boolean;
   now?: Date;
 }
@@ -438,7 +499,11 @@ export async function runPublishPreflight(
     specError = '当前需求方案已重新打开为修订草稿，尚未重新冻结正式规格版本。';
   } else {
     try {
-      loadedSpec = await loadVerifiedFrozenSpec(input.projectRoot, input.preferredSpecVersion);
+      loadedSpec = await loadVerifiedFrozenSpec(
+        input.projectRoot,
+        input.preferredSpecVersion,
+        input.expectedSpecDigest,
+      );
     } catch (err) {
       specError = err instanceof Error ? err.message : String(err);
     }
@@ -621,16 +686,22 @@ export async function runPublishPreflight(
   let contactFormSuggestion: string | null = null;
   let postLaunchEmailCheckRequired = false;
   let postLaunchEmailCheckNote: string | null = null;
+  let contactFormEndpoint: string | null = null;
   if (contactFormEnabled) {
+    contactFormEndpoint = extractValidContactFormEndpoint(contactFormDelivery);
     if (!contactFormDelivery || PLACEHOLDER_DELIVERY_RE.test(contactFormDelivery)) {
       contactFormOk = false;
-      contactFormSummary = '站点已启用留言表单，但尚未填写明确的数据接收去向（如 Formspree / 邮箱转发网关）。';
-      contactFormSuggestion = '请在需求方案中明确配置留言表单接收去向并重新冻结规格与验收。';
+      contactFormSummary = '站点已启用留言表单，但尚未填写明确的数据接收去向（如 Formspree / Cloudflare Worker HTTPS 投递接口）。';
+      contactFormSuggestion = '请在需求方案第 2 步中填写完整的 HTTPS 表单投递地址并重新冻结规格与验收。';
+    } else if (!contactFormEndpoint) {
+      contactFormOk = false;
+      contactFormSummary = '站点已启用留言表单，但仅填写了文字或邮箱说明，缺少真实可用的 HTTPS 表单投递接口地址，无法在纯静态网站中实际发送留言。';
+      contactFormSuggestion = '请在需求方案第 2 步的「留言接收方式」中填入完整的 HTTPS 表单接收接口（例如 Formspree 表单提交地址），重新冻结规格并重新通过双轨验收后再发布。';
     } else {
       contactFormOk = true;
       postLaunchEmailCheckRequired = true;
       postLaunchEmailCheckNote = POST_LAUNCH_EMAIL_VERIFICATION_NOTE;
-      contactFormSummary = `表单数据接收去向已配置为「${contactFormDelivery}」。注意：本地预检无法替你验证外网收信，上线后须真实提交一次测试留言确认收件箱收到邮件。`;
+      contactFormSummary = `表单真实投递地址已配置为「${contactFormEndpoint}」（说明：${contactFormDelivery}）。正式打包会自动注入真实投递请求；注意本地预检无法替你验证外网收信，上线后须真实提交一次测试留言确认收件箱收到邮件。`;
     }
   }
   addItem({
@@ -639,7 +710,9 @@ export async function runPublishPreflight(
       ? contactFormEnabled
         ? 'contact_form_configured_manual_check'
         : 'contact_form_not_enabled'
-      : 'contact_form_delivery_missing',
+      : !contactFormDelivery || PLACEHOLDER_DELIVERY_RE.test(contactFormDelivery)
+        ? 'contact_form_delivery_missing'
+        : 'contact_form_endpoint_missing',
     label: '留言表单数据去向与上线收信核验',
     status: contactFormOk ? 'passed' : 'failed',
     plainSummary: contactFormSummary,
@@ -682,9 +755,23 @@ export async function runPublishPreflight(
   });
 
   // 复用 runStaticSiteInspection（含 scanContentForSecrets 与基础无障碍检查）
+  // 在 Git 仓库中限定仅扫描已跟踪及非忽略变更文件，与发布打包边界保持一致，避免 .gitignore 私有草稿误触发或干扰预检
+  let allowedInspectPaths: Set<string> | undefined;
+  if (realRoot && (await G.isRepo(realRoot).catch(() => false))) {
+    const [tracked, dirty] = await Promise.all([
+      G.listTrackedPathsAtCommit(realRoot, liveHeadValid && input.liveHeadSha ? input.liveHeadSha : 'HEAD').catch(() => null),
+      G.dirtyFiles(realRoot).catch(() => []),
+    ]);
+    if (tracked !== null) {
+      allowedInspectPaths = new Set([...tracked, ...dirty]);
+    }
+  }
   let staticResult;
   try {
-    staticResult = await runStaticSiteInspection(input.projectRoot);
+    staticResult = await runStaticSiteInspection(
+      input.projectRoot,
+      allowedInspectPaths ? { allowedRelPaths: allowedInspectPaths } : {},
+    );
   } catch {
     staticResult = {
       htmlFileCount: 0,
@@ -879,12 +966,14 @@ const DeployCloudflareInputSchema = z
   .object({
     confirmDeploy: z.boolean(),
     projectName: z.string().max(64).optional(),
+    expectedProjectName: z.string().max(64).optional(),
   })
   .strict();
 
 export interface PublishDeployInput {
   confirmDeploy: boolean;
   projectName?: string;
+  expectedProjectName?: string;
 }
 
 export function validatePublishDeployInput(raw: unknown): PublishDeployInput {
@@ -903,9 +992,18 @@ export function validatePublishDeployInput(raw: unknown): PublishDeployInput {
     }
     projectName = p;
   }
+  let expectedProjectName: string | undefined;
+  if (parsed.data.expectedProjectName !== undefined && parsed.data.expectedProjectName.trim()) {
+    const ep = parsed.data.expectedProjectName.trim().toLowerCase();
+    if (!CLOUDFLARE_PROJECT_NAME_RE.test(ep)) {
+      throw new Error('预期部署目标项目名格式无效。');
+    }
+    expectedProjectName = ep;
+  }
   return {
     confirmDeploy: true,
     ...(projectName ? { projectName } : {}),
+    ...(expectedProjectName ? { expectedProjectName } : {}),
   };
 }
 
