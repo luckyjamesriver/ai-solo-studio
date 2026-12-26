@@ -147,15 +147,23 @@ async function readSafeFileInsideRoot(
   }
 }
 
+export interface ExpectedFrozenSpecDigest {
+  expectedSpecJsonSha256?: string | null;
+  expectedSpecMdSha256?: string | null;
+  expectedTemplateId?: string | null;
+}
+
 /**
  * 校验并加载已冻结的 `docs/requirements/spec.v1.0.json`（fail-closed）：
  * - 未生成或不存在 `spec.v1.0.json` 时直接抛出 `DemoSpecNotFrozenError`；
  * - 若同时指定更高修订冻结版本（如 `v1.1`），仍首先核实 `spec.v1.0.json` 存在，再读取指定冻结版本；
- * - 校验 `status === 'approved'` 且所选模板存在于 `template-catalog.ts` 并符合 MIT / Apache-2.0 许可。
+ * - 强制核验文件名版本号与内部 `specVersion` 一致、模板元数据（ID/许可证/作者/版权署名）与目录一致；
+ * - 若调用方传入冻结时落盘记录的 SHA-256 指纹，逐字节复核 JSON 与配套 Markdown 文件摘要，杜绝篡改绕过。
  */
 export async function loadVerifiedFrozenSpec(
   projectRoot: string,
   preferredVersion?: string | null,
+  expected?: ExpectedFrozenSpecDigest,
 ): Promise<LoadedFrozenSpec> {
   let realRoot: string;
   try {
@@ -173,6 +181,7 @@ export async function loadVerifiedFrozenSpec(
 
   let activeText = v1Text;
   let activeRelPath = FROZEN_SPEC_V1_REL_PATH;
+  let expectedFileVersion = 'v1.0';
   if (preferredVersion && preferredVersion !== 'v1.0') {
     if (!/^v1\.\d{1,3}$/.test(preferredVersion)) {
       throw new DemoSpecNotFrozenError(`非法的冻结规格版本号：${preferredVersion}`);
@@ -186,6 +195,30 @@ export async function loadVerifiedFrozenSpec(
     }
     activeText = preferredText;
     activeRelPath = candidateRel;
+    expectedFileVersion = preferredVersion;
+  }
+
+  if (expected?.expectedSpecJsonSha256) {
+    const actualJsonSha = sha256Hex(activeText);
+    if (actualJsonSha !== expected.expectedSpecJsonSha256) {
+      throw new DemoSpecNotFrozenError(
+        `冻结规格文件（${activeRelPath}）的内容摘要与冻结记录指纹不一致，可能已被修改，请重新修订并冻结规格。`,
+      );
+    }
+  }
+  if (expected?.expectedSpecMdSha256) {
+    const mdRelPath = `docs/requirements/spec.${expectedFileVersion}.md`;
+    const mdText = await readSafeFileInsideRoot(realRoot, mdRelPath);
+    if (mdText === null) {
+      throw new DemoSpecNotFrozenError(
+        `缺少与冻结规格配套的 Markdown 说明文档（${mdRelPath}），冻结完整性核验失败。`,
+      );
+    }
+    if (sha256Hex(mdText) !== expected.expectedSpecMdSha256) {
+      throw new DemoSpecNotFrozenError(
+        `冻结规格说明文档（${mdRelPath}）的内容摘要与冻结记录指纹不一致，可能已被修改。`,
+      );
+    }
   }
 
   let rawJson: unknown;
@@ -205,7 +238,18 @@ export async function loadVerifiedFrozenSpec(
   }
 
   const spec = parsed.data;
+  if (spec.specVersion !== expectedFileVersion) {
+    throw new DemoSpecNotFrozenError(
+      `冻结规格文件名版本（${expectedFileVersion}）与文档内部声明版本（${spec.specVersion}）不一致，拒绝加载。`,
+    );
+  }
+
   const tplInfo = spec.chapters.ch8_visualAndTemplate.template;
+  if (expected?.expectedTemplateId && tplInfo.id !== expected.expectedTemplateId) {
+    throw new DemoSpecNotFrozenError(
+      `冻结规格引用的模板（${tplInfo.id}）与已批准冻结记录（${expected.expectedTemplateId}）不一致，拒绝加载。`,
+    );
+  }
   const template = findNoviceTemplate(tplInfo.id);
   if (!template) {
     throw new DemoSpecNotFrozenError(
@@ -215,6 +259,15 @@ export async function loadVerifiedFrozenSpec(
   if (!ALLOWED_TEMPLATE_LICENSES.includes(template.license)) {
     throw new DemoSpecNotFrozenError(
       `所选模板许可证不合规（${template.license}），仅允许 MIT 或 Apache-2.0。`,
+    );
+  }
+  if (
+    tplInfo.license !== template.license ||
+    tplInfo.author !== template.author ||
+    tplInfo.copyrightNotice !== template.copyrightNotice
+  ) {
+    throw new DemoSpecNotFrozenError(
+      `冻结规格中的模板署名或开源协议信息与受审模板目录不一致（${template.id}），拒绝加载。`,
     );
   }
 
@@ -229,9 +282,10 @@ export async function loadVerifiedFrozenSpec(
 export async function hasVerifiedFrozenSpec(
   projectRoot: string,
   preferredVersion?: string | null,
+  expected?: ExpectedFrozenSpecDigest,
 ): Promise<boolean> {
   try {
-    await loadVerifiedFrozenSpec(projectRoot, preferredVersion);
+    await loadVerifiedFrozenSpec(projectRoot, preferredVersion, expected);
     return true;
   } catch {
     return false;
@@ -333,23 +387,26 @@ function renderIndexHtml(
     })
     .join('\n            ');
 
-  const pageSectionsHtml = template.previewLayout.sections
-    .map((sec, idx) => {
-      const matchedPageTitle = pages[idx + 1] ?? sec.heading;
-      const anchorId = `page-sec-${idx + 1}`;
-      const cardsCount = Math.min(Math.max(sec.itemCount, 1), 4);
-      const cardsHtml = Array.from({ length: cardsCount }, (_, cIdx) => {
-        const featText =
-          mustFeatures[(idx + cIdx) % Math.max(mustFeatures.length, 1)] ??
-          goals[(idx + cIdx) % Math.max(goals.length, 1)] ??
-          sec.summary;
-        const imgUri = renderGalleryCardDataUri(
-          template.previewPalette.surface,
-          template.previewPalette.accent,
-          cIdx + 1,
-        );
-        return `
-          <article class="feature-card" data-section-card="${escapeHtml(sec.id)}-${cIdx + 1}">
+  const baseSections = template.previewLayout.sections;
+  const sectionCount = Math.max(baseSections.length, Math.max(pages.length - 1, 0));
+  const pageSectionsHtml = Array.from({ length: sectionCount }, (_, idx) => {
+    const baseSec = baseSections[idx % Math.max(baseSections.length, 1)]!;
+    const secId = idx < baseSections.length ? baseSec.id : `extra-page-${idx + 1}`;
+    const matchedPageTitle = pages[idx + 1] ?? baseSec.heading;
+    const anchorId = `page-sec-${idx + 1}`;
+    const cardsCount = Math.min(Math.max(baseSec.itemCount, 1), 4);
+    const cardsHtml = Array.from({ length: cardsCount }, (_, cIdx) => {
+      const featText =
+        mustFeatures[(idx + cIdx) % Math.max(mustFeatures.length, 1)] ??
+        goals[(idx + cIdx) % Math.max(goals.length, 1)] ??
+        baseSec.summary;
+      const imgUri = renderGalleryCardDataUri(
+        template.previewPalette.surface,
+        template.previewPalette.accent,
+        cIdx + 1,
+      );
+      return `
+          <article class="feature-card" data-section-card="${escapeHtml(secId)}-${cIdx + 1}">
             <img
               src="${imgUri}"
               alt="${escapeHtml(`${siteName} ${matchedPageTitle} 示意配图 ${cIdx + 1}`)}"
@@ -362,20 +419,19 @@ function renderIndexHtml(
               <p class="card-text">${escapeHtml(featText)}</p>
             </div>
           </article>`;
-      }).join('\n');
+    }).join('\n');
 
-      return `
-      <section id="${anchorId}" class="content-section" aria-labelledby="heading-${escapeHtml(sec.id)}">
+    return `
+      <section id="${anchorId}" class="content-section" aria-labelledby="heading-${escapeHtml(secId)}">
         <div class="section-header">
-          <h2 id="heading-${escapeHtml(sec.id)}" class="section-title">${escapeHtml(matchedPageTitle)}</h2>
-          <p class="section-summary">${escapeHtml(sec.summary)}</p>
+          <h2 id="heading-${escapeHtml(secId)}" class="section-title">${escapeHtml(matchedPageTitle)}</h2>
+          <p class="section-summary">${escapeHtml(baseSec.summary)}</p>
         </div>
         <div class="card-grid">
           ${cardsHtml}
         </div>
       </section>`;
-    })
-    .join('\n');
+  }).join('\n');
 
   const isDisabledStatic = stage === 'demo_1_visual';
   const disabledAttr = isDisabledStatic ? ' disabled aria-disabled="true"' : '';
@@ -1020,6 +1076,16 @@ for (const imgTag of html.matchAll(/<img\\b([^>]*)>/gi)) {
   assertCondition(/(?<![A-Za-z0-9_:-])alt\\s*=/i.test(attrs), '存在缺少 alt 文字说明的图片');
 }
 
+// 站内锚点死链接核验：所有 href="#<id>" 导航或按钮必须指向页面中真实存在的 id
+const declaredIds = new Set();
+for (const idMatch of html.matchAll(/\\bid\\s*=\\s*["']([^"']+)["']/gi)) {
+  declaredIds.add(idMatch[1]);
+}
+for (const hrefMatch of html.matchAll(/\\bhref\\s*=\\s*["']#([^"'\\s]+)["']/gi)) {
+  const targetId = hrefMatch[1];
+  assertCondition(declaredIds.has(targetId), '页面存在指向不存在区块的死链接：#' + targetId);
+}
+
 console.log('展示站自动化结构与合规自检全部通过（阶段：' + ${JSON.stringify(stage)} + '）。');
 `;
 }
@@ -1092,6 +1158,7 @@ export interface ScaffoldSiteOptions {
   projectRoot: string;
   stage: DemoStage;
   preferredSpecVersion?: string | null;
+  expectedSpecDigest?: ExpectedFrozenSpecDigest;
   /** 若当前项目已完成首次初始化且冻结规格版本未变，则保留已保存的页面/样式定制，仅升级阶段受控区块 */
   preserveCustomizations?: boolean;
   /** 当前项目是否已由 Studio Demo 初始化管理（非首次初始化） */
@@ -1126,6 +1193,7 @@ export async function scaffoldNoviceSite(
   const loaded = await loadVerifiedFrozenSpec(
     opts.projectRoot,
     opts.preferredSpecVersion,
+    opts.expectedSpecDigest,
   );
   const realRoot = await fsp.realpath(opts.projectRoot);
   if (containsDotGit(realRoot)) {

@@ -5,6 +5,8 @@ export interface DemoDiffCardProps {
   snapshots: readonly DemoDiffSnapshot[];
   allStagesMeta: readonly DemoStageHonestyMeta[];
   currentCommitSha: string | null;
+  /** 已经过 127.0.0.1 回环白名单校验的本地预览源（启用时在前后对比栏直接渲染真实两版页面画面） */
+  safePreviewOrigin?: string | null;
   busy?: boolean;
   reverting?: boolean;
   lastRevertNotice?: {
@@ -69,6 +71,7 @@ export function DemoDiffCard({
   snapshots,
   allStagesMeta,
   currentCommitSha,
+  safePreviewOrigin = null,
   busy = false,
   reverting = false,
   lastRevertNotice = null,
@@ -227,9 +230,19 @@ export function DemoDiffCard({
                     <span className="tag">修改前（Before）</span>
                     <code data-testid="demo-diff-before-sha">{formatShortSha(selected.beforeCommitSha)}</code>
                   </div>
-                  <p className="muted">
-                    改动前基线版本，点击下方「恢复上一版」即可无损回到此版本的站点内容。
-                  </p>
+                  {safePreviewOrigin ? (
+                    <iframe
+                      title={`修改前页面预览 ${formatShortSha(selected.beforeCommitSha)}`}
+                      src={`${safePreviewOrigin}/__studio_rev/${selected.beforeCommitSha}/index.html`}
+                      sandbox="allow-scripts allow-forms"
+                      className="demo-diff-preview-frame"
+                      data-testid="demo-diff-before-iframe"
+                    />
+                  ) : (
+                    <p className="muted">
+                      启动上方本地预览服务后，可直接在此查看并对比修改前后的真实页面渲染画面。
+                    </p>
+                  )}
                   <div className="demo-diff-meta-rows">
                     <div>
                       <span className="muted">完整版本前 12 位：</span>
@@ -247,6 +260,15 @@ export function DemoDiffCard({
                     <span className="tag ok">修改后（After）</span>
                     <code data-testid="demo-diff-after-sha">{formatShortSha(selected.afterCommitSha)}</code>
                   </div>
+                  {safePreviewOrigin && (
+                    <iframe
+                      title={`修改后页面预览 ${formatShortSha(selected.afterCommitSha)}`}
+                      src={`${safePreviewOrigin}/__studio_rev/${selected.afterCommitSha}/index.html`}
+                      sandbox="allow-scripts allow-forms"
+                      className="demo-diff-preview-frame"
+                      data-testid="demo-diff-after-iframe"
+                    />
+                  )}
                   <strong>{selected.summary}</strong>
                   <div className="demo-diff-meta-rows">
                     <div>

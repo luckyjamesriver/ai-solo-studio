@@ -25,8 +25,10 @@ import {
   buildDualTrackAcceptance,
   createDemoDiffSnapshot,
   createDemoEntityId,
+  createInitialDualTrackAcceptance,
   createInitialMachineTrack,
   createInitialNoviceDemoRecord,
+  createInitialUserTrack,
   DEMO_ENTITY_ID_RE,
   DemoStageSchema,
   evaluateMachineTrackAcceptance,
@@ -34,6 +36,7 @@ import {
   getDemoStageHonesty,
   HEX40_SHA_RE,
   listAllDemoStageHonesty,
+  MAX_VISUAL_ANNOTATIONS,
   NoviceDemoRecordSchema,
   resolveNextDemoStage,
   runStaticSiteInspection,
@@ -47,12 +50,15 @@ import {
   type NoviceDemoRecord,
   type VisualAnnotation,
 } from './demo-state.js';
+import type { RequirementFreezeSnapshot } from './requirements-store.js';
 import {
   DemoSpecNotFrozenError,
   hasVerifiedFrozenSpec,
   scaffoldNoviceSite,
   verifyAuthenticScaffoldScripts,
 } from './site-scaffold.js';
+
+export type { RequirementFreezeSnapshot };
 
 export const NOVICE_DEMO_COLLECTION: CollectionDef<NoviceDemoRecord> = {
   name: 'novice-demo',
@@ -108,11 +114,6 @@ export interface RevertDemoSnapshotResult {
   targetSnapshotId: string;
   revertedToBeforeSha: string;
   newHeadCommitSha: string;
-}
-
-export interface RequirementFreezeSnapshot {
-  reopenedDraft: boolean;
-  approvedVersion: string | null;
 }
 
 export interface DemoStoreOptions {
@@ -310,47 +311,90 @@ export class DemoStore {
     const nextAnnotations = cur.annotations.map((a) => ({ ...a }));
     const nextSnapshots = cur.snapshots.map((s) => ({ ...s }));
     let nextCurrentSha = cur.currentCommitSha;
+    let nextAcceptance = cur.acceptance;
 
-    const unresolvedWithTask = nextAnnotations.filter(
-      (a) => a.linkedTaskId !== null && a.resolvedCommitSha === null,
-    );
-    if (unresolvedWithTask.length > 0 && this.listTasksFn) {
-      const tasks = await this.listTasksFn().catch(() => []);
-      const taskById = new Map(tasks.map((t) => [t.id, t]));
-      for (const ann of nextAnnotations) {
-        if (!ann.linkedTaskId || ann.resolvedCommitSha !== null) continue;
-        const matched = taskById.get(ann.linkedTaskId);
-        const mergeSha = matched?.saveRecord?.mergeCommit;
-        if (matched?.state === 'saved' && mergeSha && HEX40_SHA_RE.test(mergeSha)) {
-          ann.resolvedCommitSha = mergeSha;
-          mutated = true;
-          nextCurrentSha = mergeSha;
-          const parentSha =
-            (await G.resolveCommit(this.projectRoot, `${mergeSha}^1`)) ??
-            matched.worktree?.baseSha ??
-            cur.currentCommitSha;
-          if (
-            parentSha &&
-            HEX40_SHA_RE.test(parentSha) &&
-            parentSha !== mergeSha &&
-            !nextSnapshots.some((s) => s.afterCommitSha === mergeSha)
+    const linkedAnnotations = nextAnnotations.filter((a) => a.linkedTaskId !== null);
+    if (linkedAnnotations.length > 0 && this.listTasksFn) {
+      let tasks: Task[] | null = null;
+      try {
+        tasks = await this.listTasksFn();
+      } catch {
+        // 读取任务列表异常时不按“空列表”误删或篡改已有批注状态，保守跳过本轮任务同步
+        tasks = null;
+      }
+      if (tasks !== null) {
+        const taskById = new Map(tasks.map((t) => [t.id, t]));
+        for (const ann of nextAnnotations) {
+          if (!ann.linkedTaskId) continue;
+          const matched = taskById.get(ann.linkedTaskId);
+          if (!matched) continue;
+
+          const mergeSha = matched.saveRecord?.mergeCommit;
+          if (matched.state === 'saved' && mergeSha && HEX40_SHA_RE.test(mergeSha)) {
+            if (ann.resolvedCommitSha !== mergeSha || ann.status !== 'resolved') {
+              ann.resolvedCommitSha = mergeSha;
+              ann.status = 'resolved';
+              mutated = true;
+              nextCurrentSha = mergeSha;
+              const parentSha =
+                (await G.resolveCommit(this.projectRoot, `${mergeSha}^1`)) ??
+                matched.worktree?.baseSha ??
+                cur.currentCommitSha;
+              if (
+                parentSha &&
+                HEX40_SHA_RE.test(parentSha) &&
+                parentSha !== mergeSha &&
+                !nextSnapshots.some((s) => s.afterCommitSha === mergeSha)
+              ) {
+                const changedFiles = await G.changedFilesBetween(
+                  this.projectRoot,
+                  parentSha,
+                  mergeSha,
+                );
+                if (changedFiles.length > 0) {
+                  nextSnapshots.push(
+                    createDemoDiffSnapshot({
+                      demoStage: ann.demoStage,
+                      beforeCommitSha: parentSha,
+                      afterCommitSha: mergeSha,
+                      changedFiles,
+                      summary: `完成视觉批注修改：${ann.comment.slice(0, 80)}`,
+                      annotationIds: [ann.id],
+                      createdAt: now.toISOString(),
+                    }),
+                  );
+                }
+              }
+            }
+          } else if (
+            matched.state === 'discarded' ||
+            matched.state === 'discard_cleanup_pending'
           ) {
-            const changedFiles = await G.changedFilesBetween(
-              this.projectRoot,
-              parentSha,
-              mergeSha,
-            );
-            if (changedFiles.length > 0) {
-              nextSnapshots.push(
-                createDemoDiffSnapshot({
-                  demoStage: ann.demoStage,
-                  beforeCommitSha: parentSha,
-                  afterCommitSha: mergeSha,
-                  changedFiles,
-                  summary: `完成视觉批注修改：${ann.comment.slice(0, 80)}`,
-                  annotationIds: [ann.id],
-                  createdAt: now.toISOString(),
-                }),
+            // 关联任务已放弃：批注标记为已放弃，不再永久阻断发布确认
+            if (ann.status !== 'discarded' || ann.resolvedCommitSha !== null) {
+              ann.status = 'discarded';
+              ann.resolvedCommitSha = null;
+              mutated = true;
+            }
+          } else if (matched.state === 'undone') {
+            // 已保存的关联任务被撤销：重新打开批注为 pending，避免冒充已解决
+            if (ann.resolvedCommitSha !== null || ann.status !== 'pending') {
+              ann.resolvedCommitSha = null;
+              ann.status = 'pending';
+              mutated = true;
+              nextAcceptance = buildDualTrackAcceptance(
+                nextAcceptance.machineTrack,
+                applyUserTrackPatch(
+                  nextAcceptance.userTrack,
+                  { confirmations: { annotationsResolved: false } },
+                  {
+                    contactFormEnabled: cur.contactFormEnabled,
+                    hasPendingAnnotations: true,
+                    currentCommitSha: nextCurrentSha,
+                    currentStage: cur.currentStage,
+                    now,
+                  },
+                ),
               );
             }
           }
@@ -362,22 +406,34 @@ export class DemoStore {
       G.headSha(this.projectRoot).catch(() => null),
       G.isClean(this.projectRoot).catch(() => false),
     ]);
-    let nextAcceptance = cur.acceptance;
     if (liveHead && HEX40_SHA_RE.test(liveHead)) {
       if (nextCurrentSha !== liveHead) {
         nextCurrentSha = liveHead;
         mutated = true;
       }
-      const headDrifted =
-        cur.acceptance.machineTrack.checkedCommitSha !== null &&
-        cur.acceptance.machineTrack.checkedCommitSha !== liveHead;
-      if (
-        (headDrifted || !workspaceClean) &&
-        cur.acceptance.machineTrack.status !== 'not_run'
-      ) {
+      const machineDrifted =
+        nextAcceptance.machineTrack.checkedCommitSha !== null &&
+        nextAcceptance.machineTrack.checkedCommitSha !== liveHead;
+      const userDrifted =
+        nextAcceptance.userTrack.confirmedCommitSha !== null &&
+        nextAcceptance.userTrack.confirmedCommitSha !== liveHead;
+      const userStageDrifted =
+        nextAcceptance.userTrack.confirmedStage !== null &&
+        nextAcceptance.userTrack.confirmedStage !== cur.currentStage;
+      const userHasConfirm =
+        nextAcceptance.userTrack.status !== 'pending' ||
+        Object.values(nextAcceptance.userTrack.confirmations).some(Boolean);
+      const shouldResetMachine =
+        (machineDrifted || !workspaceClean) && nextAcceptance.machineTrack.status !== 'not_run';
+      const shouldResetUser =
+        (machineDrifted || userDrifted || userStageDrifted || !workspaceClean) && userHasConfirm;
+
+      if (shouldResetMachine || shouldResetUser) {
         nextAcceptance = buildDualTrackAcceptance(
-          createInitialMachineTrack(),
-          cur.acceptance.userTrack,
+          shouldResetMachine ? createInitialMachineTrack() : nextAcceptance.machineTrack,
+          shouldResetUser
+            ? createInitialUserTrack(cur.contactFormEnabled)
+            : nextAcceptance.userTrack,
         );
         mutated = true;
       }
@@ -406,6 +462,11 @@ export class DemoStore {
       : await hasVerifiedFrozenSpec(
           this.projectRoot,
           freezeSnap.approvedVersion ?? rec.specVersion,
+          {
+            expectedSpecJsonSha256: freezeSnap.expectedSpecJsonSha256 ?? null,
+            expectedSpecMdSha256: freezeSnap.expectedSpecMdSha256 ?? null,
+            expectedTemplateId: freezeSnap.expectedTemplateId ?? null,
+          },
         );
     const honestyMeta = rec.currentStage ? getDemoStageHonesty(rec.currentStage) : null;
     const previewInfo = this.previewRegistry.getInfo(this.projectRoot);
@@ -456,7 +517,9 @@ export class DemoStore {
   }
 
   private hasPendingAnnotations(annotations: readonly VisualAnnotation[]): boolean {
-    return annotations.some((a) => a.linkedTaskId !== null && a.resolvedCommitSha === null);
+    return annotations.some(
+      (a) => a.linkedTaskId !== null && a.resolvedCommitSha === null && a.status !== 'discarded',
+    );
   }
 
   async getState(now: Date = new Date()): Promise<NoviceDemoStateView> {
@@ -495,6 +558,11 @@ export class DemoStore {
           projectRoot: this.projectRoot,
           stage: targetStage,
           preferredSpecVersion: targetSpecVersion,
+          expectedSpecDigest: {
+            expectedSpecJsonSha256: freezeSnap.expectedSpecJsonSha256 ?? null,
+            expectedSpecMdSha256: freezeSnap.expectedSpecMdSha256 ?? null,
+            expectedTemplateId: freezeSnap.expectedTemplateId ?? null,
+          },
           preserveCustomizations: current.initialized && !specChanged,
           allowExistingManagedFiles: current.initialized,
           ...(parsedInput.confirmOverwriteExisting !== undefined
@@ -526,12 +594,18 @@ export class DemoStore {
           );
         }
 
-        const nextUserTrack = applyUserTrackPatch(current.acceptance.userTrack, undefined, {
-          contactFormEnabled: scaffolded.contactFormEnabled,
-          hasPendingAnnotations: this.hasPendingAnnotations(current.annotations),
-          now,
-        });
-        const nextMachineTrack = scaffolded.committed
+        const stageOrCommitChanged =
+          scaffolded.committed || targetStage !== current.currentStage || !current.initialized;
+        const nextUserTrack = stageOrCommitChanged
+          ? createInitialUserTrack(scaffolded.contactFormEnabled)
+          : applyUserTrackPatch(current.acceptance.userTrack, undefined, {
+              contactFormEnabled: scaffolded.contactFormEnabled,
+              hasPendingAnnotations: this.hasPendingAnnotations(current.annotations),
+              currentCommitSha: scaffolded.afterCommitSha,
+              currentStage: targetStage,
+              now,
+            });
+        const nextMachineTrack = stageOrCommitChanged
           ? createInitialMachineTrack()
           : current.acceptance.machineTrack;
         const nextAcceptance = buildDualTrackAcceptance(nextMachineTrack, nextUserTrack);
@@ -634,6 +708,11 @@ export class DemoStore {
       }
 
       const validated = validateVisualAnnotationInput(rawInput, cur.currentStage);
+      if (cur.annotations.length >= MAX_VISUAL_ANNOTATIONS) {
+        throw new Error(
+          `当前项目的视觉批注记录已达到上限（${MAX_VISUAL_ANNOTATIONS} 条），已拒绝新增，未创建孤儿任务。`,
+        );
+      }
       const annotationId = createDemoEntityId('ann');
       const taskRequest = formatVisualAnnotationTaskRequest(
         {
@@ -658,6 +737,7 @@ export class DemoStore {
         createdAt: iso,
         linkedTaskId: createdTask.id,
         resolvedCommitSha: null,
+        status: 'pending',
       };
 
       const nextAnnotations = [...cur.annotations, annotation];
@@ -667,6 +747,8 @@ export class DemoStore {
         {
           contactFormEnabled: cur.contactFormEnabled,
           hasPendingAnnotations: this.hasPendingAnnotations(nextAnnotations),
+          currentCommitSha: cur.currentCommitSha,
+          currentStage: cur.currentStage,
           now,
         },
       );
@@ -774,77 +856,107 @@ export class DemoStore {
     now: Date = new Date(),
   ): Promise<NoviceDemoStateView> {
     const userPatch = validateDemoAcceptanceInput(rawInput);
-    return this.withGate(async () => {
-      const { store, stored } = await this.loadOrCreateLocked(now);
-      const reconciled = await this.reconcileLocked(store, stored, now);
-      const cur = reconciled.value;
-      if (!cur.initialized || !cur.currentStage) {
-        throw new Error('请先初始化站点 Demo 后，再运行双轨阶段验收。');
-      }
+    const mode = userPatch?.mode ?? 'full';
+    return this.trackActiveOperation(() =>
+      this.withGate(async () => {
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const reconciled = await this.reconcileLocked(store, stored, now);
+        const cur = reconciled.value;
+        if (!cur.initialized || !cur.currentStage) {
+          throw new Error('请先初始化站点 Demo 后，再运行双轨阶段验收。');
+        }
 
-      const [headSha, workspaceClean, sandboxRunner, authenticScaffoldTestScript] =
-        await Promise.all([
+        const [headSha, workspaceClean] = await Promise.all([
           G.headSha(this.projectRoot),
           G.isClean(this.projectRoot),
-          this.getSandboxRunner(),
-          verifyAuthenticScaffoldScripts(this.projectRoot, cur.currentStage, cur.templateId),
         ]);
-      const testedTree = await G.treeOf(this.projectRoot, headSha).catch(() => '');
+        const effectiveCommitSha = workspaceClean ? headSha : null;
+        const hasPending = this.hasPendingAnnotations(cur.annotations);
 
-      // 严格传入 bootstrap 固化的 authorizedScriptsDigest，绝不在运行前一刻现场自签，防止未经授权的篡改脚本绕过门禁
-      const checksOutcome = await runProjectChecks(this.projectRoot, sandboxRunner, {
-        ...(cur.authorizedScriptsDigest
-          ? { authorizedDigest: cur.authorizedScriptsDigest }
-          : {}),
-        identity: {
-          projectRoot: this.projectRoot,
-          taskId: 'novice-demo-acceptance',
-          round: 1,
-          acceptanceRev: reconciled.revision,
-          testedTree,
-        },
-      });
-      const staticInspection = await runStaticSiteInspection(this.projectRoot);
+        let machineTrack = cur.acceptance.machineTrack;
+        if (mode === 'user_only') {
+          // 仅更新人工体验确认：不重复执行整套机器构建/测试检查，按同一干净提交版本核验已有机器检查结果是否仍有效
+          const machineStillValid =
+            workspaceClean &&
+            cur.acceptance.machineTrack.checkedCommitSha === headSha &&
+            cur.acceptance.machineTrack.status !== 'not_run';
+          if (!machineStillValid) {
+            machineTrack = createInitialMachineTrack();
+          }
+        } else {
+          const [sandboxRunner, authenticScaffoldTestScript, testedTree] = await Promise.all([
+            this.getSandboxRunner(),
+            verifyAuthenticScaffoldScripts(this.projectRoot, cur.currentStage, cur.templateId),
+            G.treeOf(this.projectRoot, headSha).catch(() => ''),
+          ]);
 
-      const machineTrack = evaluateMachineTrackAcceptance({
-        demoStage: cur.currentStage,
-        checksOutcome,
-        staticInspection,
-        checkedCommitSha: workspaceClean ? headSha : null,
-        workspaceClean,
-        authenticScaffoldTestScript,
-        now,
-      });
-      const userTrack = applyUserTrackPatch(cur.acceptance.userTrack, userPatch, {
-        contactFormEnabled: cur.contactFormEnabled,
-        hasPendingAnnotations: this.hasPendingAnnotations(cur.annotations),
-        now,
-      });
-      const acceptance = buildDualTrackAcceptance(machineTrack, userTrack);
+          // 严格传入 bootstrap 固化的 authorizedScriptsDigest，绝不在运行前一刻现场自签，防止未经授权的篡改脚本绕过门禁
+          const checksOutcome = await runProjectChecks(this.projectRoot, sandboxRunner, {
+            ...(cur.authorizedScriptsDigest
+              ? { authorizedDigest: cur.authorizedScriptsDigest }
+              : {}),
+            identity: {
+              projectRoot: this.projectRoot,
+              taskId: 'novice-demo-acceptance',
+              round: 1,
+              acceptanceRev: reconciled.revision,
+              testedTree,
+            },
+          });
+          const staticInspection = await runStaticSiteInspection(this.projectRoot);
 
-      const nextRecord: NoviceDemoRecord = {
-        ...cur,
-        currentCommitSha: headSha,
-        acceptance,
-        updatedAt: now.toISOString(),
-      };
+          machineTrack = evaluateMachineTrackAcceptance({
+            demoStage: cur.currentStage,
+            checksOutcome,
+            staticInspection,
+            checkedCommitSha: effectiveCommitSha,
+            workspaceClean,
+            authenticScaffoldTestScript,
+            now,
+          });
+        }
 
-      const saved = await this.commitRecordLocked(
-        store,
-        reconciled.revision,
-        nextRecord,
-        'novice_demo_run_acceptance',
-      );
-      await store.appendEvent('novice_demo_acceptance_ran', {
-        recordId: this.recordId,
-        checkedCommitSha: workspaceClean ? headSha : null,
-        workspaceClean,
-        machineStatus: machineTrack.status,
-        userStatus: userTrack.status,
-        publishUnlocked: acceptance.publishUnlocked,
-      });
-      return this.toStateView(saved);
-    });
+        const baseUserTrack =
+          cur.acceptance.userTrack.confirmedCommitSha !== null &&
+          cur.acceptance.userTrack.confirmedCommitSha !== effectiveCommitSha
+            ? createInitialUserTrack(cur.contactFormEnabled)
+            : cur.acceptance.userTrack;
+
+        const effectiveUserPatch = mode === 'machine_only' ? undefined : userPatch;
+        const userTrack = applyUserTrackPatch(baseUserTrack, effectiveUserPatch, {
+          contactFormEnabled: cur.contactFormEnabled,
+          hasPendingAnnotations: hasPending,
+          currentCommitSha: effectiveCommitSha,
+          currentStage: cur.currentStage,
+          now,
+        });
+        const acceptance = buildDualTrackAcceptance(machineTrack, userTrack);
+
+        const nextRecord: NoviceDemoRecord = {
+          ...cur,
+          currentCommitSha: headSha,
+          acceptance,
+          updatedAt: now.toISOString(),
+        };
+
+        const saved = await this.commitRecordLocked(
+          store,
+          reconciled.revision,
+          nextRecord,
+          mode === 'user_only' ? 'novice_demo_user_acceptance' : 'novice_demo_run_acceptance',
+        );
+        await store.appendEvent('novice_demo_acceptance_ran', {
+          recordId: this.recordId,
+          mode,
+          checkedCommitSha: effectiveCommitSha,
+          workspaceClean,
+          machineStatus: machineTrack.status,
+          userStatus: userTrack.status,
+          publishUnlocked: acceptance.publishUnlocked,
+        });
+        return this.toStateView(saved);
+      }),
+    );
   }
 
   async revertSnapshot(
@@ -924,7 +1036,14 @@ export class DemoStore {
 
       const iso = now.toISOString();
       const detectedStage = await detectStageFromIndexHtml(this.projectRoot);
-      const nextStage = detectedStage ?? cur.currentStage;
+      const indexExists = await fsp
+        .lstat(path.join(this.projectRoot, 'index.html'))
+        .then((st) => st.isFile() && !st.isSymbolicLink(), () => false);
+      const revertedBeforeInit = !indexExists && detectedStage === null;
+
+      const nextStage: DemoStage | null = revertedBeforeInit
+        ? null
+        : detectedStage ?? cur.currentStage;
       const nextSnapshots = cur.snapshots.map((s) => ({ ...s }));
       if (newHeadCommitSha !== preRevertHead) {
         const changedFiles = await G.changedFilesBetween(
@@ -932,14 +1051,16 @@ export class DemoStore {
           preRevertHead,
           newHeadCommitSha,
         );
-        if (changedFiles.length > 0 && nextStage) {
+        if (changedFiles.length > 0 && cur.currentStage) {
           nextSnapshots.push(
             createDemoDiffSnapshot({
-              demoStage: nextStage,
+              demoStage: nextStage ?? cur.currentStage,
               beforeCommitSha: preRevertHead,
               afterCommitSha: newHeadCommitSha,
               changedFiles,
-              summary: `一键恢复至快照 ${resolvedBefore.slice(0, 7)}`,
+              summary: revertedBeforeInit
+                ? `一键恢复至初始化前基线 ${resolvedBefore.slice(0, 7)}`
+                : `一键恢复至快照 ${resolvedBefore.slice(0, 7)}`,
               annotationIds: [],
               createdAt: iso,
             }),
@@ -947,14 +1068,24 @@ export class DemoStore {
         }
       }
 
-      const nextAcceptance = buildDualTrackAcceptance(
-        createInitialMachineTrack(),
-        cur.acceptance.userTrack,
-      );
+      // 回滚后无论是否回到建站前，均同时重置机器轨道与人工确认，杜绝沿用旧版本人工验收通过状态
+      const nextAcceptance = revertedBeforeInit
+        ? createInitialDualTrackAcceptance(false)
+        : buildDualTrackAcceptance(
+            createInitialMachineTrack(),
+            createInitialUserTrack(cur.contactFormEnabled),
+          );
+      const refreshedDigest = revertedBeforeInit
+        ? null
+        : (await scriptsDigest(this.projectRoot).catch(() => null)) ?? null;
 
       const nextRecord: NoviceDemoRecord = {
         ...cur,
+        initialized: !revertedBeforeInit,
         currentStage: nextStage,
+        baselineCommitSha: revertedBeforeInit ? null : cur.baselineCommitSha,
+        authorizedScriptsDigest: refreshedDigest,
+        scaffoldScriptsDigest: revertedBeforeInit ? null : cur.scaffoldScriptsDigest,
         currentCommitSha: newHeadCommitSha,
         snapshots: nextSnapshots,
         acceptance: nextAcceptance,

@@ -193,9 +193,11 @@ export function NoviceDemoPage({
   // 点选批注模式（Pin & Edit）本地态
   const [pinMode, setPinMode] = useState(false);
   const [pinPoint, setPinPoint] = useState<PinDraftPoint | null>(null);
+  const [pickedPagePath, setPickedPagePath] = useState('/');
   const [selectorInput, setSelectorInput] = useState('h1');
   const [elementTextInput, setElementTextInput] = useState('');
   const [commentInput, setCommentInput] = useState('');
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [createdTaskBanner, setCreatedTaskBanner] = useState<{
     annotation: VisualAnnotation;
     task: TaskView;
@@ -215,6 +217,56 @@ export function NoviceDemoPage({
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  // 监听来自当前受控预览 iframe 的真实 DOM 元素拾取回传（严格校验 event.source 与安全字段范围）
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onMessage = (event: MessageEvent) => {
+      if (!previewIframeRef.current || event.source !== previewIframeRef.current.contentWindow) {
+        return;
+      }
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || typeof data !== 'object' || data.type !== 'studio:element_picked') return;
+      if (typeof data.selector === 'string' && data.selector.trim() && data.selector.length <= 200) {
+        setSelectorInput(data.selector.trim());
+      }
+      if (typeof data.elementText === 'string') {
+        setElementTextInput(data.elementText.trim().slice(0, 160));
+      }
+      if (
+        typeof data.pagePath === 'string' &&
+        data.pagePath.startsWith('/') &&
+        !data.pagePath.includes('..') &&
+        data.pagePath.length <= 120
+      ) {
+        setPickedPagePath(data.pagePath);
+      }
+      const box = data.boundingBox as Record<string, unknown> | undefined;
+      if (
+        box &&
+        typeof box.x === 'number' &&
+        typeof box.y === 'number' &&
+        typeof box.width === 'number' &&
+        typeof box.height === 'number'
+      ) {
+        setPinPoint((prev) =>
+          prev
+            ? {
+                ...prev,
+                boundingBox: {
+                  x: Math.max(0, Math.round(box.x as number)),
+                  y: Math.max(0, Math.round(box.y as number)),
+                  width: Math.max(12, Math.round(box.width as number)),
+                  height: Math.max(12, Math.round(box.height as number)),
+                },
+              }
+            : prev,
+        );
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
   }, []);
 
   const loadState = useCallback(
@@ -347,14 +399,16 @@ export function NoviceDemoPage({
   const handleOverlayClick = (e: MouseEvent<HTMLDivElement>) => {
     if (!pinMode || busy) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const point = computeRelativeBoundingBox(
-      e.clientX - rect.left,
-      e.clientY - rect.top,
-      rect.width,
-      rect.height,
-    );
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    const point = computeRelativeBoundingBox(localX, localY, rect.width, rect.height);
     setPinPoint(point);
     setError(null);
+    // 向同源只读预览脚本请求该坐标下的真实 DOM 元素选择器、文本与当前路由
+    previewIframeRef.current?.contentWindow?.postMessage(
+      { type: 'studio:pick_at_point', x: localX, y: localY },
+      '*',
+    );
   };
 
   const handleSubmitAnnotation = async () => {
@@ -371,7 +425,7 @@ export function NoviceDemoPage({
     }
     const payload: DemoAnnotationInput = {
       demoStage: state.currentStage,
-      route: '/',
+      route: pickedPagePath || '/',
       selector,
       elementText: elementTextInput.trim(),
       boundingBox: pinPoint.boundingBox,
@@ -391,6 +445,7 @@ export function NoviceDemoPage({
         setCreatedTaskBanner({ annotation: res.annotation, task: res.task });
         setCommentInput('');
         setElementTextInput('');
+        setPickedPagePath('/');
         setPinPoint(null);
         setPinMode(false);
         setNotice(`批注已提交并生成标准施工任务（${res.task.id}）。`);
@@ -413,7 +468,7 @@ export function NoviceDemoPage({
       setError,
       run: () =>
         studio().demoRunAcceptance(effectiveProjectId, {
-          userConfirmations: state.acceptance.userTrack.confirmations,
+          mode: 'machine_only',
         }),
       onSuccess: (next) => {
         setState(next);
@@ -440,6 +495,7 @@ export function NoviceDemoPage({
       setError,
       run: () =>
         studio().demoRunAcceptance(effectiveProjectId, {
+          mode: 'user_only',
           userConfirmations: nextConfirmations,
         }),
       onSuccess: (next) => {
@@ -489,7 +545,7 @@ export function NoviceDemoPage({
 
   const nextAdvance = state ? resolveNextAdvanceStage(state.currentStage) : null;
   const pendingAnnotationCount =
-    state?.annotations.filter((a) => a.resolvedCommitSha === null).length ?? 0;
+    state?.annotations.filter((a) => a.resolvedCommitSha === null && a.status !== 'discarded').length ?? 0;
   const runningMachine = activeAction === 'machine_acceptance';
   const reverting = activeAction === 'revert';
 
@@ -786,6 +842,7 @@ export function NoviceDemoPage({
                   {safePreviewUrl ? (
                     <div className="demo-iframe-shell">
                       <iframe
+                        ref={previewIframeRef}
                         key={`${safePreviewUrl}-${previewReloadKey}`}
                         title="站点本地受控预览"
                         src={safePreviewUrl}
@@ -1015,6 +1072,7 @@ export function NoviceDemoPage({
               snapshots={state.snapshots}
               allStagesMeta={state.allStagesMeta}
               currentCommitSha={state.currentCommitSha}
+              safePreviewOrigin={safePreviewUrl}
               busy={busy}
               reverting={reverting}
               lastRevertNotice={lastRevertNotice}

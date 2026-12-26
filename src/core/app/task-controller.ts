@@ -55,8 +55,6 @@ import {
   type ProjectBriefView,
 } from '../thinking/flow/index.js';
 import {
-  DEFAULT_REQUIREMENT_RECORD_ID,
-  REQUIREMENTS_COLLECTION,
   RequirementsStore,
   type FreezeRequirementResult,
   type RequirementDraftView,
@@ -257,24 +255,7 @@ export class TaskController {
         }
         return null;
       },
-      resolveRequirementFreezeState: async () => {
-        const store = await this.openRecordStore();
-        const existing = await store.repo(REQUIREMENTS_COLLECTION).get(DEFAULT_REQUIREMENT_RECORD_ID);
-        if (!existing) {
-          return { reopenedDraft: false, approvedVersion: null };
-        }
-        const s6 = existing.value.step6;
-        if (s6.status !== 'approved') {
-          return {
-            reopenedDraft: s6.frozenHistory.length > 0,
-            approvedVersion: null,
-          };
-        }
-        return {
-          reopenedDraft: false,
-          approvedVersion: s6.frozenVersion ?? 'v1.0',
-        };
-      },
+      resolveRequirementFreezeState: () => this.reqStore().getFreezeSnapshot(),
     });
     return this.demo;
   }
@@ -341,24 +322,7 @@ export class TaskController {
         }
         return null;
       },
-      resolveRequirementFreezeState: async () => {
-        const store = await this.openRecordStore();
-        const existing = await store.repo(REQUIREMENTS_COLLECTION).get(DEFAULT_REQUIREMENT_RECORD_ID);
-        if (!existing) {
-          return { reopenedDraft: false, approvedVersion: null };
-        }
-        const s6 = existing.value.step6;
-        if (s6.status !== 'approved') {
-          return {
-            reopenedDraft: s6.frozenHistory.length > 0,
-            approvedVersion: null,
-          };
-        }
-        return {
-          reopenedDraft: false,
-          approvedVersion: s6.frozenVersion ?? 'v1.0',
-        };
-      },
+      resolveRequirementFreezeState: () => this.reqStore().getFreezeSnapshot(),
       ...(this.o.requireDisclosureAccepted
         ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
         : {}),

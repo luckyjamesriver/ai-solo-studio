@@ -431,6 +431,11 @@ export class PublishStore {
       demoStage: demoState.currentStage,
       acceptance: demoState.acceptance,
       preferredSpecVersion: freezeSnap.approvedVersion ?? demoState.specVersion,
+      expectedSpecDigest: {
+        expectedSpecJsonSha256: freezeSnap.expectedSpecJsonSha256 ?? null,
+        expectedSpecMdSha256: freezeSnap.expectedSpecMdSha256 ?? null,
+        expectedTemplateId: freezeSnap.expectedTemplateId ?? null,
+      },
       reopenedRequirementDraft: freezeSnap.reopenedDraft,
       now,
     });

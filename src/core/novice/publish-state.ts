@@ -15,7 +15,11 @@ import {
   type DemoStage,
   type DualTrackAcceptance,
 } from './demo-state.js';
-import { loadVerifiedFrozenSpec, type LoadedFrozenSpec } from './site-scaffold.js';
+import {
+  loadVerifiedFrozenSpec,
+  type ExpectedFrozenSpecDigest,
+  type LoadedFrozenSpec,
+} from './site-scaffold.js';
 
 export const RELEASE_TAG_RE = /^release-v\d+\.\d+(?:-\d+)?$/;
 export const PUBLISH_RELEASE_ID_RE = /^rel-[a-z0-9][a-z0-9-]{1,63}$/;
@@ -468,6 +472,7 @@ export interface RunPublishPreflightInput {
   demoStage: DemoStage | null;
   acceptance: DualTrackAcceptance;
   preferredSpecVersion?: string | null;
+  expectedSpecDigest?: ExpectedFrozenSpecDigest;
   reopenedRequirementDraft?: boolean;
   now?: Date;
 }
@@ -494,7 +499,11 @@ export async function runPublishPreflight(
     specError = '当前需求方案已重新打开为修订草稿，尚未重新冻结正式规格版本。';
   } else {
     try {
-      loadedSpec = await loadVerifiedFrozenSpec(input.projectRoot, input.preferredSpecVersion);
+      loadedSpec = await loadVerifiedFrozenSpec(
+        input.projectRoot,
+        input.preferredSpecVersion,
+        input.expectedSpecDigest,
+      );
     } catch (err) {
       specError = err instanceof Error ? err.message : String(err);
     }

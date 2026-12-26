@@ -259,6 +259,7 @@ interface DemoUserConfirmationsInput {
 interface DemoAcceptanceInput {
   userConfirmations?: DemoUserConfirmationsInput;
   rejectedReason?: string | null;
+  mode?: 'full' | 'machine_only' | 'user_only';
 }
 
 interface PublishCloudflareConfigInput {
