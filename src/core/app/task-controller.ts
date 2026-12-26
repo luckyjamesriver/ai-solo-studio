@@ -707,7 +707,8 @@ export class TaskController {
     ].join('\n');
     return {
       threadId: t.threadId ?? `manual-${t.id}`,
-      single: !!t.planUnreviewed,
+      // 手工计划、跳过讨论或无法核实已批准双思考者讨论记录时，绝不虚报已独立评审
+      single: true,
       requirements: [{ id: 'R1', text: t.plan.goal || t.request }],
       criteria,
       plan: {

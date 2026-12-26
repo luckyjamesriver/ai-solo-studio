@@ -312,7 +312,11 @@ export class TaskRunner extends EventEmitter {
     return t;
   }
 
-  async setPlan(id: string, input: Omit<Plan, 'capabilities'> & { capabilities?: Partial<Capabilities> }): Promise<Task> {
+  async setPlan(
+    id: string,
+    input: Omit<Plan, 'capabilities'> & { capabilities?: Partial<Capabilities> },
+    opts: { preserveApprovedOrigin?: boolean } = {},
+  ): Promise<Task> {
     const t = await this.load(id);
     const prevCriteria = t.criteria.map((c) => c.text);
     const capabilities = resolveCapabilities(input.capabilities);
@@ -328,6 +332,11 @@ export class TaskRunner extends EventEmitter {
       prevCriteria.length !== plan.criteria.length || prevCriteria.some((c, i) => c !== plan.criteria[i]);
     const wasApproved = t.state === 'approved';
     t.plan = plan;
+    if (!opts.preserveApprovedOrigin) {
+      // 手工保存或修改计划后，不再沿用旧讨论的独立评审归属，明确标记为未经独立评审
+      delete t.approvedPlanPath;
+      t.planUnreviewed = true;
+    }
     delete t.fullTrustConfirmedAt; // 确认只对“被批准的那一版计划”有效：计划一改就必须重新确认
     delete t.checkAuth;
     if (wasApproved && criteriaChanged) t.reapproveNotice = '改了验收标准，需要重新确认后才能开工';
@@ -490,52 +499,64 @@ export class TaskRunner extends EventEmitter {
       fullTrustRecords: this.store,
     });
     this.runs.set(t.id, run);
-    // 执行体启动期间（或启动的同一时刻）到来的停止请求：登记后立刻补发给执行体
-    if (this.stopRequested.has(id)) await run.stop();
-    const rule = this.opts.autoApprove ?? { autoLow: false };
+    let superseded = false;
+    try {
+      // 执行体启动期间（或启动的同一时刻）到来的停止请求：登记后立刻补发给执行体
+      if (this.stopRequested.has(id)) await run.stop();
+      const rule = this.opts.autoApprove ?? { autoLow: false };
 
-    for await (const ev of run.events) {
-      // 执行体进程一旦启动就记下它的进程号与可执行文件名，供启动核对判断它是否仍在运行
-      if (!t.execProc && run.pid) t.execProc = await recordProcess(run.pid, this.opts.processProbe);
-      if (ev.type === 'message') this.log(t, 'message', ev.text, ev.source);
-      else if (ev.type === 'isolation') {
-        if (ev.info.permissions) t.effectivePermissions = ev.info.permissions; // 以启动后核验得到的实际生效权限为准
-        t.isolationWarnings = [...(t.isolationWarnings ?? []), ...ev.info.warnings];
-        if (ev.info.model) t.model = ev.info.model;
-        this.log(t, 'isolation', `隔离已核验：审批=${ev.info.approvalPolicy}，沙箱=${ev.info.sandbox}，模型=${ev.info.model ?? '未知'}，授予的 MCP=${ev.info.grantedMcp.join('、') || '无'}，指令来源=${ev.info.instructionSources.join('、') || '无'}${ev.info.permissions ? `；权限：${ev.info.permissions.summary}` : ''}${ev.info.warnings.length ? `；警告：${ev.info.warnings.join('；')}` : ''}`);
-      }
-      else if (ev.type === 'tool') this.log(t, 'tool', `${ev.name}: ${ev.summary}`);
-      else if (ev.type === 'blocked') {
-        liveDenied.push(ev.operation);
-        t.denied = [...liveDenied];
-        t.deniedAcks = t.denied.map(() => false);
-        this.log(t, 'permission', `已拦下：${deniedText(ev.operation)}`);
-      }
-      else if (ev.type === 'permission_request') {
-        const risk = assess(ev.request, t.worktree.path);
-        if (canAutoApprove(risk, rule)) {
-          this.log(t, 'permission', `自动允许（低风险）：${ev.request.description}`);
-          await run.respond(ev.request.id, 'allow');
-        } else {
-          this.log(t, 'permission', `等待你决定：${ev.request.description}`);
-          this.emit('permission', { taskId: t.id, request: ev.request, risk } satisfies PendingPermission);
+      for await (const ev of run.events) {
+        // 执行体进程一旦启动就记下它的进程号与可执行文件名，供启动核对判断它是否仍在运行
+        if (!t.execProc && run.pid) t.execProc = await recordProcess(run.pid, this.opts.processProbe);
+        if (ev.type === 'message') this.log(t, 'message', ev.text, ev.source);
+        else if (ev.type === 'isolation') {
+          if (ev.info.permissions) t.effectivePermissions = ev.info.permissions; // 以启动后核验得到的实际生效权限为准
+          t.isolationWarnings = [...(t.isolationWarnings ?? []), ...ev.info.warnings];
+          if (ev.info.model) t.model = ev.info.model;
+          this.log(t, 'isolation', `隔离已核验：审批=${ev.info.approvalPolicy}，沙箱=${ev.info.sandbox}，模型=${ev.info.model ?? '未知'}，授予的 MCP=${ev.info.grantedMcp.join('、') || '无'}，指令来源=${ev.info.instructionSources.join('、') || '无'}${ev.info.permissions ? `；权限：${ev.info.permissions.summary}` : ''}${ev.info.warnings.length ? `；警告：${ev.info.warnings.join('；')}` : ''}`);
         }
-      } else if (ev.type === 'exit') {
-        t.exit = ev.outcome;
-        t.denied = ev.denied?.length ? ev.denied : liveDenied;
-        t.deniedAcks = t.denied.map(() => false);
+        else if (ev.type === 'tool') this.log(t, 'tool', `${ev.name}: ${ev.summary}`);
+        else if (ev.type === 'blocked') {
+          liveDenied.push(ev.operation);
+          t.denied = [...liveDenied];
+          t.deniedAcks = t.denied.map(() => false);
+          this.log(t, 'permission', `已拦下：${deniedText(ev.operation)}`);
+        }
+        else if (ev.type === 'permission_request') {
+          const risk = assess(ev.request, t.worktree.path);
+          if (canAutoApprove(risk, rule)) {
+            this.log(t, 'permission', `自动允许（低风险）：${ev.request.description}`);
+            await run.respond(ev.request.id, 'allow');
+          } else {
+            this.log(t, 'permission', `等待你决定：${ev.request.description}`);
+            this.emit('permission', { taskId: t.id, request: ev.request, risk } satisfies PendingPermission);
+          }
+        } else if (ev.type === 'exit') {
+          t.exit = ev.outcome;
+          t.denied = ev.denied?.length ? ev.denied : liveDenied;
+          t.deniedAcks = t.denied.map(() => false);
+        }
+        try {
+          await this.persist(t);
+        } catch (e) {
+          if (e instanceof StaleRunError) {
+            // 这次运行已被取代（任务已经重新开工）：不能再写入，停掉它
+            superseded = true;
+            await run.stop().catch(() => undefined);
+            return t;
+          }
+          // 任何其他写盘失败（磁盘满 ENOSPC、锁丢失等）：立即停止执行体子进程，绝不遗留孤儿进程或忙碌运行态
+          await run.stop().catch(() => undefined);
+          throw e;
+        }
       }
-      try {
-        await this.persist(t);
-      } catch (e) {
-        if (!(e instanceof StaleRunError)) throw e;
-        // 这次运行已被取代（任务已经重新开工）：不能再写入，停掉它
-        await run.stop().catch(() => undefined);
-        this.runs.delete(t.id);
-        return t;
-      }
+    } catch (err) {
+      await run.stop().catch(() => undefined);
+      throw err;
+    } finally {
+      this.runs.delete(t.id);
     }
-    this.runs.delete(t.id);
+    if (superseded) return t;
 
     const o = t.exit ?? { kind: 'spawn_error', message: '执行体未报告结束状态' };
     t.exit = o;
@@ -2979,15 +3000,19 @@ export class TaskRunner extends EventEmitter {
     t.planUnreviewed = payload.planUnreviewed;
     t.approvedPlanPath = payload.approvedPlanPath;
     await this.store.save(t);
-    return this.setPlan(t.id, {
-      goal: payload.goal,
-      inScope: [],
-      outOfScope: [],
-      criteria: payload.criteria,
-      risks: [],
-      irreversible: [],
-      capabilities: payload.capabilities,
-    });
+    return this.setPlan(
+      t.id,
+      {
+        goal: payload.goal,
+        inScope: [],
+        outOfScope: [],
+        criteria: payload.criteria,
+        risks: [],
+        irreversible: [],
+        capabilities: payload.capabilities,
+      },
+      { preserveApprovedOrigin: true },
+    );
   }
 }
 

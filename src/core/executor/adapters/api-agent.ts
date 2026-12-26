@@ -246,6 +246,7 @@ export class ApiAgentExecutor implements Executor {
       endpoint: this.opts.endpoint,
       model: this.opts.model,
       secret,
+      ...(this.opts.budgetGuard ? { budgetGuard: this.opts.budgetGuard } : {}),
       ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
     });
     if (!res.ok) {
@@ -795,9 +796,16 @@ export class ApiAgentExecutor implements Executor {
             }
 
             if (turn.toolCalls.length === 0) {
-              if (turn.text.trim()) {
-                queue.push({ type: 'message', text: redactApiSecrets(turn.text, secret) });
+              if (!turn.text.trim()) {
+                queue.push({
+                  type: 'message',
+                  text: '模型返回了空响应且未执行任何操作，无法确认任务完成。',
+                  source: 'host',
+                });
+                queue.push({ type: 'exit', outcome: { kind: 'exited', code: 1 }, denied });
+                return;
               }
+              queue.push({ type: 'message', text: redactApiSecrets(turn.text, secret) });
               finishedCleanly = true;
               break;
             }

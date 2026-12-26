@@ -82,7 +82,13 @@ export interface GitOptions {
   /** 追加的环境变量（例如 GIT_INDEX_FILE 指向临时索引） */
   env?: Record<string, string>;
   stdin?: string;
+  /** 允许覆盖默认输出字节上限（默认 16MB，防止大型仓库文件清单静默截断） */
+  maxOutputBytes?: number;
+  /** 仅人类预览类文本 diff 可显式允许截断；默认 false（截断即 fail-closed 报错，防止机器解析漏文件） */
+  allowTruncated?: boolean;
 }
+
+const DEFAULT_GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export async function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<string> {
   // R3-04：宿主传入的路径一律按**字面路径**解释。默认 pathspec 会把 `*`/`?` 当通配、
@@ -91,9 +97,16 @@ export async function git(cwd: string, args: string[], opts: GitOptions = {}): P
     cwd,
     env: hostGitEnv(opts.env),
     timeoutMs: 60_000,
+    maxOutputBytes: opts.maxOutputBytes ?? DEFAULT_GIT_MAX_OUTPUT_BYTES,
     ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
   });
   if (!isSuccess(r)) throw new GitError(`git ${args[0]} 失败`, r.stderr || r.stdout);
+  if (r.stdoutTruncated && !opts.allowTruncated) {
+    throw new GitError(
+      `git ${args[0]} 输出超出上限被截断，已中止操作以防止文件清单或差异核对不完整`,
+      r.stderr,
+    );
+  }
   return r.stdout;
 }
 
