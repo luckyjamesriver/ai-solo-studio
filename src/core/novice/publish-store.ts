@@ -392,7 +392,7 @@ export class PublishStore {
     }
 
     return {
-      demoInitialized: demoState.initialized,
+      demoInitialized: demoState.initialized && !demoState.specSyncRequired,
       demoStage: demoState.currentStage,
       publishUnlocked: demoState.acceptance.publishUnlocked,
       customDomain: rec.customDomain,
@@ -429,7 +429,7 @@ export class PublishStore {
       projectRoot: this.projectRoot,
       liveHeadSha,
       workspaceClean,
-      demoInitialized: demoState.initialized,
+      demoInitialized: demoState.initialized && !demoState.specSyncRequired,
       demoStage: demoState.currentStage,
       acceptance: demoState.acceptance,
       preferredSpecVersion: freezeSnap.approvedVersion ?? demoState.specVersion,

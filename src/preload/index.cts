@@ -241,12 +241,14 @@ interface DemoAnnotationBoundingBoxInput {
 }
 
 interface DemoAnnotationInput {
+  replaceAnnotationId?: string;
+  dismissAnnotationId?: string;
   demoStage?: 'demo_1_visual' | 'demo_2_interactive' | 'demo_3_candidate';
   route?: string;
-  selector: string;
+  selector?: string;
   elementText?: string;
-  boundingBox: DemoAnnotationBoundingBoxInput;
-  comment: string;
+  boundingBox?: DemoAnnotationBoundingBoxInput;
+  comment?: string;
 }
 
 interface DemoUserConfirmationsInput {

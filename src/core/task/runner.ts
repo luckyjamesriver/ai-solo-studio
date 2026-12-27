@@ -261,7 +261,7 @@ export class TaskRunner extends EventEmitter {
     return t;
   }
 
-  async create(request: string, initialExecutor?: { id: string; displayName: string }): Promise<Task> {
+  async create(request: string, initialExecutor?: { id: string; displayName: string }, reservedId?: string): Promise<Task> {
     if (!(await G.isRepo(this.opts.repo))) throw new Error('项目还不是 Git 仓库，请先在向导中初始化。');
     const now = new Date().toISOString();
     let executorId = initialExecutor?.id ?? this.opts.executor.id;
@@ -276,7 +276,7 @@ export class TaskRunner extends EventEmitter {
       }
     }
     const task: Task = {
-      id: TaskStore.newId(),
+      id: reservedId ?? TaskStore.newId(),
       request,
       state: 'draft',
       executorId,

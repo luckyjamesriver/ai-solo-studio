@@ -64,7 +64,7 @@ export class DemoScaffoldDirtyWorkspaceError extends Error {
 export class DemoScaffoldFileConflictError extends Error {
   constructor(readonly conflictPaths: readonly string[]) {
     super(
-      `主项目中已存在同名站点文件（${conflictPaths.slice(0, 5).join('、')}），为避免覆盖你的已有项目内容，已停止自动初始化；请确认备份后再明确允许覆盖。`,
+      `主项目中已存在同名站点文件（${conflictPaths.join('、')}），为避免覆盖你的已有项目内容，已停止自动初始化；请确认备份后再明确允许覆盖。`,
     );
     this.name = 'DemoScaffoldFileConflictError';
   }
@@ -1076,6 +1076,7 @@ export interface ScaffoldSiteOptions {
   expectedSpecDigest?: ExpectedFrozenSpecDigest;
   /** 若当前项目已完成首次初始化且冻结规格版本未变，则保留已保存的页面/样式定制，仅升级阶段受控区块 */
   preserveCustomizations?: boolean;
+  previousSpec?: { version: string; stage: DemoStage; digest?: string | null };
   /** 当前项目是否已由 Studio Demo 初始化管理（非首次初始化） */
   allowExistingManagedFiles?: boolean;
   /** 首次初始化且主项目存在同名已提交文件时，是否已获用户明确确认允许覆盖（绝不绕过未保存脏文件阻断） */
@@ -1169,12 +1170,18 @@ export async function scaffoldNoviceSite(
 
     const siteName = loaded.spec.chapters.ch0_overview.siteName.trim();
     const freshHtml = renderIndexHtml(loaded.spec, loaded.template, opts.stage);
-    const nextHtml =
-      existingHtml !== null
-        ? upgradeExistingHtmlStage(existingHtml, freshHtml, opts.stage)
-        : freshHtml;
+    // 仅对可逐字节还原的旧默认页面重新渲染。其余页面继续保留手工定制。
+    const previous = opts.previousSpec;
+    const old = previous && await loadVerifiedFrozenSpec(realRoot, previous.version, {
+      expectedSpecJsonSha256: previous.digest,
+    }).catch(() => null);
+    const defaultHtml = previous && old && renderIndexHtml(old.spec, old.template, previous.stage);
+    const nextHtml = existingHtml === null ? freshHtml
+      : defaultHtml && existingHtml.includes(defaultHtml)
+        ? existingHtml.replace(defaultHtml, () => freshHtml)
+        : upgradeExistingHtmlStage(existingHtml, freshHtml, opts.stage);
     const nextCss =
-      existingCss !== null ? existingCss : renderStylesCss(loaded.template);
+      existingCss !== null && (!old || existingCss !== renderStylesCss(old.template)) ? existingCss : renderStylesCss(loaded.template);
     const buildScript = renderBuildSiteScript();
     const testScript = renderTestSiteScript(opts.stage, loaded.template, contact.contactFormEnabled);
 

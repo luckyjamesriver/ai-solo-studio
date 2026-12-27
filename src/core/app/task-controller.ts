@@ -242,7 +242,7 @@ export class TaskController {
     this.demo ??= new DemoStore({
       projectRoot: this.o.repo,
       getRecordStore: () => this.openRecordStore(),
-      createTask: (request) => this.createTask(request),
+      createTask: (request, taskId) => this.create(request, taskId),
       listTasks: () => this.listTasksRaw(),
       getSandboxRunner: () => this.r().resolveProjectSandboxRunner(),
       checkProjectBlockingReason: async () => {
@@ -281,7 +281,9 @@ export class TaskController {
   }
 
   /** N3A：提交视觉点选批注并复用 TaskController.createTask 创建隔离 worktree 修改任务。 */
-  async demoSubmitAnnotation(input: unknown): Promise<SubmitDemoAnnotationResult> {
+  async demoSubmitAnnotation(input: { dismissAnnotationId: string }): Promise<SubmitDemoAnnotationResult<null>>;
+  async demoSubmitAnnotation(input: unknown): Promise<SubmitDemoAnnotationResult>;
+  async demoSubmitAnnotation(input: unknown): Promise<SubmitDemoAnnotationResult<TaskView | null>> {
     return this.demoStore().submitAnnotation(input);
   }
 
@@ -499,12 +501,12 @@ export class TaskController {
     return undefined;
   }
 
-  async create(request: unknown): Promise<TaskView> {
+  async create(request: unknown, reservedId?: string): Promise<TaskView> {
     if (typeof request !== 'string' || !request.trim()) throw new Error('请先写下你想让 AI 做什么。');
     if (request.length > 4000) throw new Error('需求太长了，请精简到 4000 字以内。');
     await this.ready();
     const initialExecutor = await this.resolveDefaultInitialExecutor();
-    const t = await this.r().create(request.trim(), initialExecutor);
+    const t = await this.r().create(request.trim(), initialExecutor, reservedId);
     const threadId = await this.d().ensureBoundThread(t);
     const bound = await this.r().bindThread(t.id, threadId);
     return this.view(bound);

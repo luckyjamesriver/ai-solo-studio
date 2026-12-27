@@ -93,3 +93,81 @@ describe('A 站点升级与发布', () => {
     }
   });
 });
+
+import { DemoStore, DemoScaffoldFileConflictError } from '../src/core/novice/index.js';
+import { DemoConflictCard, PIN_SELECTOR_PRESETS, NoviceDemoPage } from '../src/renderer/NoviceDemoPage.js';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { NoviceDemoStateView } from '../src/core/novice/index.js';
+
+function page(initialState: NoviceDemoStateView) {
+  const noop = () => {};
+  return renderToStaticMarkup(createElement(NoviceDemoPage, {
+    initialState, projectId: 'project', projects: [], onSelectProject: noop, onChooseProject: noop,
+    onJumpToWizardStep6: noop, onOpenTask: noop,
+  }));
+}
+const pin = { selector: 'h1', comment: '调大标题', boundingBox: { x: 1, y: 1, width: 20, height: 20 } };
+describe('B 批注与修订', () => {
+  it('P1-05 记录提交失败不创建孤儿任务，再提交只有一个关联任务', async () => {
+    const { ctl } = await project();
+    await ctl.demoBootstrap();
+    vi.spyOn(DemoStore.prototype as any, 'commitRecordLocked').mockRejectedValueOnce(new Error('ENOSPC'));
+    await expect(ctl.demoSubmitAnnotation(pin)).rejects.toThrow('ENOSPC');
+    expect(await ctl.listTasksRaw()).toHaveLength(0);
+    const res = await ctl.demoSubmitAnnotation(pin);
+    expect((await ctl.listTasksRaw()).map(t => t.id)).toEqual([res.annotation.linkedTaskId]);
+  });
+
+  it('P1-04 撤回后允许重派或忽略，禁止重复派发仍在处理的任务', async () => {
+    const { ctl } = await project();
+    await ctl.demoBootstrap();
+    const { annotation } = await ctl.demoSubmitAnnotation(pin);
+    const replace = { replaceAnnotationId: annotation.id };
+    await expect(ctl.demoSubmitAnnotation(replace)).rejects.toThrow();
+    const list = ctl.listTasksRaw.bind(ctl);
+    const undone = vi.spyOn(ctl, 'listTasksRaw').mockImplementation(async () =>
+      (await list()).map(task => ({ ...task, state: 'undone' as const })));
+    const state = await ctl.demoGetState();
+    expect(page(state)).toContain('重新生成修改任务');
+    expect(page(state)).toContain('忽略此条批注');
+    const dispatched = await ctl.demoSubmitAnnotation(replace);
+    expect(dispatched.annotation.linkedTaskId).not.toBe(annotation.linkedTaskId);
+    expect(dispatched.state.annotations).toHaveLength(1);
+    expect(dispatched.annotation.status).toBe('pending');
+    const closed = await ctl.demoSubmitAnnotation({ dismissAnnotationId: annotation.id });
+    expect(closed.annotation.status).toBe('discarded');
+    expect((await ctl.demoGetState()).annotations[0]?.status).toBe('discarded');
+    undone.mockRestore();
+    expect(await list()).toHaveLength(2);
+  });
+
+  it('P1-06 同名骨架先确认，Demo 3 同步 v1.1 保留定制', async () => {
+    const { repo, ctl } = await project({ 'app.js': 'original' });
+    const stage = 'demo_3_candidate';
+    const conflict = await ctl.demoBootstrap({ stage }).catch((e: Error) => e);
+    expect(conflict).toBeInstanceOf(DemoScaffoldFileConflictError);
+    const card = renderToStaticMarkup(createElement(DemoConflictCard, {
+      error: String(conflict), busy: false, confirm: () => {},
+    }));
+    expect(card).toContain('app.js');
+    expect(card).toContain('我已确认备份，允许覆盖同名骨架文件');
+    const app = path.join(repo, 'app.js');
+    expect(await fs.readFile(app, 'utf8')).toBe('original');
+    await ctl.demoBootstrap({ stage, confirmOverwriteExisting: true });
+    await fs.appendFile(app, '// gallery');
+    await G.commitPaths(repo, ['app.js'], 'gallery');
+    await ctl.saveRequirementDraft({ reopenForRevision: true, step1: { siteName: '新版站点' } });
+    await ctl.freezeRequirementSpec();
+    expect(page(await ctl.demoGetState())).toContain('按最新冻结规格同步更新 Demo');
+    const synced = await ctl.demoBootstrap({ stage });
+    expect(synced.specVersion).toBe('v1.1');
+    expect(page(synced)).not.toContain('按最新冻结规格同步更新 Demo');
+    expect(await fs.readFile(app, 'utf8')).toContain('// gallery');
+    const html = await fs.readFile(path.join(repo, 'index.html'), 'utf8');
+    expect(html).toContain('新版站点');
+    for (const { value } of PIN_SELECTOR_PRESETS) {
+      if (value.startsWith('#')) expect(html).toContain('id="' + value.slice(1) + '"');
+    }
+  });
+});

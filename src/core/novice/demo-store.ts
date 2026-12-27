@@ -1,3 +1,4 @@
+import { TaskStore } from '../task/store.js';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { TaskView } from '../app/task-view.js';
@@ -21,6 +22,7 @@ import {
   type DemoPreviewSessionInfo,
 } from './demo-preview-server.js';
 import {
+  AnnotationActionSchema,
   applyUserTrackPatch,
   buildDualTrackAcceptance,
   createDemoDiffSnapshot,
@@ -94,6 +96,8 @@ export interface DemoPreviewView extends DemoPreviewSessionInfo {
 export interface NoviceDemoStateView {
   initialized: boolean;
   specFrozen: boolean;
+  specSyncRequired?: boolean;
+  recoverableAnnotationIds?: string[];
   currentStage: DemoStage | null;
   honestyMeta: DemoStageHonestyMeta | null;
   allStagesMeta: DemoStageHonestyMeta[];
@@ -110,10 +114,10 @@ export interface NoviceDemoStateView {
   revision: number;
 }
 
-export interface SubmitDemoAnnotationResult {
+export interface SubmitDemoAnnotationResult<T = TaskView> {
   state: NoviceDemoStateView;
   annotation: VisualAnnotation;
-  task: TaskView;
+  task: T;
 }
 
 export interface RevertDemoSnapshotResult {
@@ -131,7 +135,7 @@ export interface DemoStoreOptions {
    */
   getRecordStore: () => Promise<RecordStore>;
   /** 100% 复用现有 TaskController.createTask 在独立 worktree 创建施工任务 */
-  createTask: (request: string) => Promise<TaskView>;
+  createTask: (request: string, taskId: string) => Promise<TaskView>;
   /** 读取当前项目任务列表，用于自动回填已保存批注任务的真实 mergeCommit 与对比快照 */
   listTasks?: () => Promise<Task[]>;
   /** 复用 TaskController / TaskRunner 的受限沙箱命令运行器，绝不宿主直跑脚本 */
@@ -170,7 +174,7 @@ async function detectStageFromIndexHtml(projectRoot: string): Promise<DemoStage 
 export class DemoStore {
   private readonly projectRoot: string;
   private readonly getRecordStore: () => Promise<RecordStore>;
-  private readonly createTaskFn: (request: string) => Promise<TaskView>;
+  private readonly createTaskFn: (request: string, taskId: string) => Promise<TaskView>;
   private readonly listTasksFn: (() => Promise<Task[]>) | undefined;
   private readonly getSandboxRunner: () => Promise<SandboxCommandRunner | undefined>;
   private readonly checkProjectBlockingReason: (() => Promise<string | null>) | undefined;
@@ -462,6 +466,22 @@ export class DemoStore {
     return this.commitRecordLocked(store, stored.revision, updated, 'novice_demo_reconcile');
   }
 
+  private async recoverableAnnotations(rec: NoviceDemoRecord): Promise<string[]> {
+    const pending = rec.annotations.filter(a => !a.resolvedCommitSha && a.status !== 'discarded');
+    if (!pending.length || !this.listTasksFn) return [];
+    const tasks = new Map((await this.listTasksFn()).map(t => [t.id, t.state]));
+    return pending.filter(a => !a.linkedTaskId || !tasks.has(a.linkedTaskId) ||
+      tasks.get(a.linkedTaskId) === 'undone').map(a => a.id);
+  }
+
+  private needsSync(rec: NoviceDemoRecord, snap: RequirementFreezeSnapshot): boolean {
+    return rec.initialized && !!snap.approvedVersion && (
+      rec.specVersion !== snap.approvedVersion ||
+      (!!snap.expectedSpecJsonSha256 && rec.appliedJsonSha256 !== snap.expectedSpecJsonSha256) ||
+      (!!snap.expectedSpecMdSha256 && rec.appliedMdSha256 !== snap.expectedSpecMdSha256)
+    );
+  }
+
   private async toStateView(stored: Stored<NoviceDemoRecord>): Promise<NoviceDemoStateView> {
     const rec = stored.value;
     const freezeSnap = await this.queryFreezeSnapshot();
@@ -486,6 +506,8 @@ export class DemoStore {
     return {
       initialized: rec.initialized,
       specFrozen,
+      specSyncRequired: this.needsSync(rec, freezeSnap),
+      recoverableAnnotationIds: await this.recoverableAnnotations(rec),
       currentStage: rec.currentStage,
       honestyMeta,
       allStagesMeta: listAllDemoStageHonesty(),
@@ -556,11 +578,7 @@ export class DemoStore {
         const current = reconciled.value;
         const targetStage = parsedInput.stage ?? resolveNextDemoStage(current.currentStage);
         const targetSpecVersion = freezeSnap.approvedVersion ?? current.specVersion;
-        const specChanged =
-          current.initialized &&
-          targetSpecVersion !== null &&
-          current.specVersion !== null &&
-          targetSpecVersion !== current.specVersion;
+        const specChanged = this.needsSync(current, freezeSnap);
 
         const scaffolded = await scaffoldNoviceSite({
           projectRoot: this.projectRoot,
@@ -571,7 +589,10 @@ export class DemoStore {
             expectedSpecMdSha256: freezeSnap.expectedSpecMdSha256 ?? null,
             expectedTemplateId: freezeSnap.expectedTemplateId ?? null,
           },
-          preserveCustomizations: current.initialized && !specChanged,
+          preserveCustomizations: current.initialized,
+          previousSpec: specChanged && current.specVersion && current.currentStage
+            ? { version: current.specVersion, stage: current.currentStage, digest: current.appliedJsonSha256 }
+            : undefined,
           allowExistingManagedFiles: current.initialized,
           ...(parsedInput.confirmOverwriteExisting !== undefined
             ? { confirmOverwriteExisting: parsedInput.confirmOverwriteExisting }
@@ -603,7 +624,7 @@ export class DemoStore {
         }
 
         const stageOrCommitChanged =
-          scaffolded.committed || targetStage !== current.currentStage || !current.initialized;
+          specChanged || scaffolded.committed || targetStage !== current.currentStage || !current.initialized;
         const nextUserTrack = stageOrCommitChanged
           ? createInitialUserTrack(scaffolded.contactFormEnabled)
           : applyUserTrackPatch(current.acceptance.userTrack, undefined, {
@@ -623,6 +644,8 @@ export class DemoStore {
           initialized: true,
           currentStage: targetStage,
           specVersion: scaffolded.specVersion,
+          appliedJsonSha256: freezeSnap.expectedSpecJsonSha256 ?? null,
+          appliedMdSha256: freezeSnap.expectedSpecMdSha256 ?? null,
           templateId: scaffolded.template.id,
           siteName: scaffolded.siteName,
           contactFormEnabled: scaffolded.contactFormEnabled,
@@ -706,7 +729,7 @@ export class DemoStore {
   async submitAnnotation(
     rawInput: unknown,
     now: Date = new Date(),
-  ): Promise<SubmitDemoAnnotationResult> {
+  ): Promise<SubmitDemoAnnotationResult<TaskView | null>> {
     return this.trackActiveOperation(() =>
       this.withGate(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
@@ -716,40 +739,33 @@ export class DemoStore {
         throw new Error('请先初始化站点 Demo 后，再提交视觉点选批注。');
       }
 
-      const validated = validateVisualAnnotationInput(rawInput, cur.currentStage);
-      if (cur.annotations.length >= MAX_VISUAL_ANNOTATIONS) {
-        throw new Error(
-          `当前项目的视觉批注记录已达到上限（${MAX_VISUAL_ANNOTATIONS} 条），已拒绝新增，未创建孤儿任务。`,
-        );
+      const action = AnnotationActionSchema.safeParse(rawInput);
+      const request = action.success ? action.data : null;
+      const dismiss = request && 'dismissAnnotationId' in request;
+      const id = request && ('dismissAnnotationId' in request ? request.dismissAnnotationId : request.replaceAnnotationId);
+      const existing = cur.annotations.find(a => a.id === id);
+      if (request && (!existing || !(await this.recoverableAnnotations(cur)).includes(existing.id))) {
+        throw new Error('该批注已处理或仍有关联任务，请刷新后查看。');
       }
-      const annotationId = createDemoEntityId('ann');
-      const taskRequest = formatVisualAnnotationTaskRequest(
-        {
-          id: annotationId,
-          ...validated,
-        },
-        { siteName: cur.siteName },
-      );
+      if (!existing && cur.annotations.length >= MAX_VISUAL_ANNOTATIONS) {
+        throw new Error('当前项目的视觉批注记录已达到上限，已拒绝新增，未创建孤儿任务。');
+      }
 
-      // 100% 复用现有 TaskController.createTask，不建立平行执行引擎
-      const createdTask = await this.createTaskFn(taskRequest);
+      // 先保存关联，再按预留编号建任务。若第二步中断，缺少任务的批注仍可重派或忽略。
       const iso = now.toISOString();
-
+      const reservedId = dismiss ? null : TaskStore.newId();
       const annotation: VisualAnnotation = {
-        id: annotationId,
-        demoStage: validated.demoStage,
-        pagePath: validated.pagePath,
-        selector: validated.selector,
-        elementText: validated.elementText,
-        boundingBox: validated.boundingBox,
-        comment: validated.comment,
-        createdAt: iso,
-        linkedTaskId: createdTask.id,
+        ...(existing ?? validateVisualAnnotationInput(rawInput, cur.currentStage)),
+        id: existing?.id ?? createDemoEntityId('ann'),
+        demoStage: cur.currentStage,
+        createdAt: existing?.createdAt ?? iso,
+        linkedTaskId: reservedId,
         resolvedCommitSha: null,
-        status: 'pending',
+        status: dismiss ? 'discarded' : 'pending',
       };
-
-      const nextAnnotations = [...cur.annotations, annotation];
+      const nextAnnotations = existing
+        ? cur.annotations.map(a => a.id === existing.id ? annotation : a)
+        : [...cur.annotations, annotation];
       const nextUserTrack = applyUserTrackPatch(
         cur.acceptance.userTrack,
         { confirmations: { annotationsResolved: false } },
@@ -779,10 +795,13 @@ export class DemoStore {
         nextRecord,
         'novice_demo_submit_annotation',
       );
-      await store.appendEvent('novice_demo_annotation_submitted', {
+      const createdTask = reservedId
+        ? await this.createTaskFn(formatVisualAnnotationTaskRequest(annotation, { siteName: cur.siteName }), reservedId)
+        : null;
+      await store.appendEvent(dismiss ? 'novice_demo_annotation_dismissed' : 'novice_demo_annotation_submitted', {
         recordId: this.recordId,
         annotationId: annotation.id,
-        linkedTaskId: createdTask.id,
+        linkedTaskId: reservedId,
         demoStage: annotation.demoStage,
         pagePath: annotation.pagePath,
         selector: annotation.selector,
@@ -879,6 +898,9 @@ export class DemoStore {
           throw new Error('请先初始化站点 Demo 后，再运行双轨阶段验收。');
         }
 
+        if (this.needsSync(cur, await this.queryFreezeSnapshot())) {
+          throw new Error('请先按最新冻结规格同步更新 Demo，再重新验收。');
+        }
         const [headSha, workspaceClean] = await Promise.all([
           G.headSha(this.projectRoot),
           G.isClean(this.projectRoot),
