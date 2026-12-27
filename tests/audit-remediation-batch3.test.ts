@@ -148,6 +148,7 @@ describe('审计第三批 #08 / #09：冻结规格完整性校验与中断重试
     const frozen = await ctl.freezeRequirementSpec();
     await ctl.demoBootstrap({ stage: 'demo_3_candidate' });
     await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -180,21 +181,16 @@ describe('审计第三批 #08 / #09：冻结规格完整性校验与中断重试
     expect((await ctl.publishRunPreflight()).preflight.status).toBe('blocked');
   }, 60_000);
 
-  it('#09 需求冻结在写出 JSON 后中断（缺少 MD 且记录仍为 draft），重试 freezeRequirementSpec 自动清理残片并成功冻结', async () => {
+  it('#09 单 JSON 无持久化归属证明时拒绝覆盖，也不补写 MD', async () => {
     const { repo, ctl } = await createNoviceProject();
-    // 模拟上次冻结写出 spec.v1.0.json 后中断，未写出 spec.v1.0.md 且状态仍为 draft
     const reqDir = path.join(repo, 'docs', 'requirements');
     await fs.mkdir(reqDir, { recursive: true });
-    await fs.writeFile(path.join(reqDir, 'spec.v1.0.json'), '{"partial":true}', 'utf8');
-
-    const res = await ctl.freezeRequirementSpec();
-    expect(res.ok).toBe(true);
-    expect(res.frozenVersion).toBe('v1.0');
-    expect((await ctl.getRequirementDraft()).draft.step6.status).toBe('approved');
-    const diskJson = await fs.readFile(path.join(reqDir, 'spec.v1.0.json'), 'utf8');
-    const diskMd = await fs.readFile(path.join(reqDir, 'spec.v1.0.md'), 'utf8');
-    expect(diskJson).toContain('"specVersion": "v1.0"');
-    expect(diskMd).toContain('第三批摄影审计站');
+    const json = path.join(reqDir, 'spec.v1.0.json');
+    await fs.writeFile(json, '{"partial":true}', 'utf8');
+    await expect(ctl.freezeRequirementSpec()).rejects.toMatchObject({ name: 'RequirementFrozenError' });
+    expect((await ctl.getRequirementDraft()).draft.step6.status).toBe('draft');
+    expect(await fs.readFile(json, 'utf8')).toBe('{"partial":true}');
+    expect(await fs.readdir(reqDir)).toEqual(['spec.v1.0.json']);
   });
 });
 
@@ -214,14 +210,15 @@ describe('审计第三批 #10 & 设计问题 2：人工验收版本绑定与勾�
     expect(afterMachine.acceptance.machineTrack.status).toBe('passed');
     expect(afterMachine.acceptance.userTrack.status).toBe('pending');
     const runsAfterMachine = sandboxRuns;
+    const viewed = { expectedCommitSha: afterMachine.currentCommitSha, expectedStage: afterMachine.currentStage };
     expect(runsAfterMachine).toBeGreaterThan(0);
 
     // 2. 逐项勾选 4 项人工确认（user_only 模式）-> 绝不重复执行沙箱机器检查
-    await ctl.demoRunAcceptance({ mode: 'user_only', userConfirmations: { layoutResponsive: true } });
-    await ctl.demoRunAcceptance({ mode: 'user_only', userConfirmations: { coreFlow: true } });
-    await ctl.demoRunAcceptance({ mode: 'user_only', userConfirmations: { copyAndAssets: true } });
+    await ctl.demoRunAcceptance({ ...viewed, mode: 'user_only', userConfirmations: { layoutResponsive: true } });
+    await ctl.demoRunAcceptance({ ...viewed, mode: 'user_only', userConfirmations: { coreFlow: true } });
+    await ctl.demoRunAcceptance({ ...viewed, mode: 'user_only', userConfirmations: { copyAndAssets: true } });
     const unlocked = await ctl.demoRunAcceptance({
-      mode: 'user_only',
+      ...viewed, mode: 'user_only',
       userConfirmations: { annotationsResolved: true },
     });
     expect(sandboxRuns).toBe(runsAfterMachine); // 0 次多余机器检查！
@@ -243,6 +240,7 @@ describe('审计第三批 #10 & 设计问题 2：人工验收版本绑定与勾�
 
     // 4. 重新通过双轨后，切换回 Demo 2 阶段 -> 人工验收必须重置
     await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -266,6 +264,7 @@ describe('审计第三批 #11 / #12 / #13：首次快照回滚、批注任务同
     expect(firstSnap).toBeDefined();
 
     await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -307,6 +306,7 @@ describe('审计第三批 #11 / #12 / #13：首次快照回滚、批注任务同
     const afterDiscard = await ctl.demoGetState();
     expect(afterDiscard.annotations[0]?.status).toBe('discarded');
     const accAfterDiscard = await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,

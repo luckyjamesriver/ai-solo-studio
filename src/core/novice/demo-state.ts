@@ -405,6 +405,8 @@ export type DualTrackAcceptance = z.infer<typeof DualTrackAcceptanceSchema>;
 export type DemoAcceptanceMode = 'full' | 'machine_only' | 'user_only';
 
 export interface UserTrackPatchInput {
+  expectedCommitSha?: string | null;
+  expectedStage?: DemoStage;
   confirmations?: Partial<UserExperienceConfirmations>;
   rejectedReason?: string | null;
   mode?: DemoAcceptanceMode;
@@ -1530,6 +1532,8 @@ export function validateDemoBootstrapInput(raw: unknown): DemoBootstrapInput {
 
 const RawDemoAcceptanceInputSchema = z
   .object({
+    expectedCommitSha: z.string().regex(HEX40_SHA_RE).nullish(),
+    expectedStage: DemoStageSchema.optional(),
     userConfirmations: UserConfirmationsSchema.partial().strict().optional(),
     rejectedReason: z.string().max(500).nullable().optional(),
     mode: z.enum(['full', 'machine_only', 'user_only']).optional(),
@@ -1537,6 +1541,8 @@ const RawDemoAcceptanceInputSchema = z
   .strict();
 
 export interface DemoAcceptanceInput {
+  expectedCommitSha?: string | null;
+  expectedStage?: DemoStage;
   userConfirmations?: Partial<UserExperienceConfirmations>;
   rejectedReason?: string | null;
   mode?: DemoAcceptanceMode;
@@ -1553,6 +1559,8 @@ export function validateDemoAcceptanceInput(raw: unknown): UserTrackPatchInput |
     throw new Error(`双轨验收参数无效：${detail}`);
   }
   return {
+    expectedCommitSha: parsed.data.expectedCommitSha,
+    expectedStage: parsed.data.expectedStage,
     ...(parsed.data.userConfirmations ? { confirmations: parsed.data.userConfirmations } : {}),
     ...(parsed.data.rejectedReason !== undefined
       ? { rejectedReason: parsed.data.rejectedReason }

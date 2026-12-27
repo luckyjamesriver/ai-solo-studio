@@ -451,7 +451,7 @@ function isIncludedBundleRelativePath(relPath: string): { contentType: string; i
 /**
  * 从项目根目录安全组装生产态静态发布包：
  * - 在 Git 仓库中严格只收录已验收提交（`git ls-tree`）内的已跟踪文件，彻底阻断 `.gitignore` 忽略文件与私人草稿混入；
- * - 同时拦截工作区非忽略路径中的恶意符号链接与硬链接，逐级 `lstat` + `O_NOFOLLOW` + 物理路径边界校验；
+ * - Git 项目仅从同一提交的普通文件对象读取字节；无指定提交的非 Git 目录才走受控扫盘；
  * - 内存中将全部 `.html`/`.htm` 收敛为生产态，并对启用留言表单的站点在内存中合成真实 HTTPS 投递脚本（绝不篡改工作区文件）；
  * - 缺失 `404.html` 时确定性生成零外链离线 `404.html`，并对全部文本产物执行 `scanContentForSecrets` 纵深防御校验。
  */
@@ -474,15 +474,14 @@ export async function assembleProductionSiteBundle(
     );
   }
 
-  const addFileEntry = async (
+  const addFileEntry = (
     safeRel: string,
-    childAbs: string,
+    buf: Buffer,
     meta: { contentType: string; isLicense: boolean; ext: string },
-  ): Promise<void> => {
+  ): void => {
     if (collected.length >= MAX_BUNDLE_FILES) {
       throw new StaticBundleSecurityError(`静态产物文件数超出上限（${MAX_BUNDLE_FILES}）。`);
     }
-    let buf = await readSafeStaticFile(realRoot, childAbs, safeRel);
 
     if (meta.ext === '.html' || meta.ext === '.htm') {
       const cleaned = sanitizeHtmlForProductionBundle(buf.toString('utf8'), {
@@ -517,56 +516,39 @@ export async function assembleProductionSiteBundle(
     collected.push({ relativePath: safeRel, content: buf, contentType: meta.contentType });
   };
 
-  const isGitRepo = await G.isRepo(realRoot).catch(() => false);
-  if (isGitRepo) {
-    const targetRev = opts.commitSha ?? 'HEAD';
-    const currentHead = await G.headSha(realRoot);
-    if (opts.commitSha && currentHead !== opts.commitSha) {
-      throw new StaticBundleSecurityError(
-        `打包目标提交（${opts.commitSha.slice(0, 7)}）与当前项目 HEAD（${currentHead.slice(0, 7)}）不一致，已阻断打包。`,
-      );
-    }
-
-    // 纵深防线：检测非忽略的未提交路径中是否存在符号链接或（当指定 commitSha 时）脏文件
-    const dirty = await G.dirtyFiles(realRoot);
-    for (const rel of dirty) {
-      const norm = rel.split(path.sep).join('/');
-      if (norm.startsWith('.')) continue;
-      const top = norm.split('/')[0]?.toLowerCase() ?? '';
-      if (IGNORED_PROJECT_DIRS.has(top)) continue;
-      const abs = path.join(realRoot, norm);
-      const st = await fsp.lstat(abs).catch(() => null);
-      if (st?.isSymbolicLink()) {
-        throw new StaticBundleSecurityError(`拒绝打包符号链接路径：${norm}`);
+  const isGitRepo = await G.isRepo(realRoot).catch(() => {
+    throw new StaticBundleSecurityError('Git 仓库校验失败，已阻断打包。');
+  });
+  if (opts.commitSha !== undefined || isGitRepo) {
+    try {
+      if (!isGitRepo) throw new StaticBundleSecurityError('指定版本无法在 Git 仓库中核验。');
+      const currentHead = await G.headSha(realRoot);
+      const targetRev = opts.commitSha ?? currentHead;
+      if (targetRev !== currentHead) {
+        throw new StaticBundleSecurityError('打包目标提交与当前项目 HEAD 不一致，已阻断打包。');
       }
-    }
-    if (opts.commitSha && dirty.length > 0) {
-      throw new StaticBundleSecurityError('主项目存在未提交改动，拒绝组装正式发布包。');
-    }
-
-    // 严格仅从指定已验收提交的 Git 跟踪文件清单中收集静态站点产物（完全排除 .gitignore 忽略文件与未提交私人草稿）
-    const trackedPaths = (await G.listTrackedPathsAtCommit(realRoot, targetRev)).sort();
-    for (const rawRel of trackedPaths) {
-      const norm = rawRel.split(path.sep).join('/');
-      const meta = isIncludedBundleRelativePath(norm);
-      if (!meta) continue;
-      const safeRel = assertSafeRelativeZipPath(norm);
-      const childAbs = path.join(realRoot, safeRel);
-      // 逐级检查父目录不含符号链接且位于项目物理根内
-      const parts = safeRel.split('/');
-      let curDir = realRoot;
-      for (let i = 0; i < parts.length - 1; i++) {
-        curDir = path.join(curDir, parts[i]!);
-        const dirSt = await fsp.lstat(curDir);
-        if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-          throw new StaticBundleSecurityError(`拒绝打包符号链接或非法目录路径：${safeRel}`);
-        }
-        const realDir = await fsp.realpath(curDir);
-        if (realDir !== curDir || !isInsideRoot(realDir, realRoot) || containsDotGit(realDir)) {
-          throw new StaticBundleSecurityError(`拒绝打包越界目录：${safeRel}`);
-        }
+      const dirty = await G.dirtyFiles(realRoot);
+      if (opts.commitSha !== undefined && dirty.length > 0) {
+        throw new StaticBundleSecurityError('主项目存在未提交改动，拒绝组装正式发布包。');
       }
-      await addFileEntry(safeRel, childAbs, meta);
+      for (const rel of dirty) {
+        const st = await fsp.lstat(path.join(realRoot, rel)).catch(() => null);
+        if (st?.isSymbolicLink()) throw new StaticBundleSecurityError(`拒绝打包符号链接路径：${rel}`);
+      }
+      const trackedPaths = (await G.listTrackedPathsAtCommit(realRoot, targetRev)).sort();
+      for (const rawRel of trackedPaths) {
+        const meta = isIncludedBundleRelativePath(rawRel);
+        if (!meta) continue;
+        const safeRel = assertSafeRelativeZipPath(rawRel);
+        const blob = await G.readRegularBlobBuffer(realRoot, targetRev, safeRel, MAX_SINGLE_FILE_BYTES);
+        if (blob.kind !== 'ok') {
+          throw new StaticBundleSecurityError(`提交中的静态文件缺失、超限或不是普通文件：${safeRel}`);
+        }
+        addFileEntry(safeRel, blob.data, meta);
+      }
+    } catch (err) {
+      if (err instanceof StaticBundleSecurityError) throw err;
+      throw new StaticBundleSecurityError('无法核验或读取 Git 提交内容，已阻断打包。');
     }
   } else {
     const visit = async (dirAbs: string, depth: number): Promise<void> => {
@@ -615,7 +597,7 @@ export async function assembleProductionSiteBundle(
         const meta = isIncludedBundleRelativePath(relPath);
         if (!meta) continue;
         const safeRel = assertSafeRelativeZipPath(relPath);
-        await addFileEntry(safeRel, childAbs, meta);
+        addFileEntry(safeRel, await readSafeStaticFile(realRoot, childAbs, safeRel), meta);
       }
     };
 

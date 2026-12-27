@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type {
   DualTrackAcceptance,
   MachineCheckCategory,
@@ -136,25 +136,21 @@ export function DualTrackAcceptanceCard({
   const userBadge = userStatusTag(userTrack.status);
   const blockers = collectPublishBlockers(acceptance, pendingAnnotationCount, allowsPublishAttempt);
   const controlsDisabled = busy || runningMachine;
-  const [confirmationsDraft, setConfirmationsDraft] = useState<UserExperienceConfirmations>(
-    userTrack.confirmations,
-  );
+  const [pending, setPending] = useState<UserExperienceConfirmations | null>(null);
 
-  useEffect(() => {
-    if (!busy && !runningMachine) {
-      setConfirmationsDraft(userTrack.confirmations);
-    }
-  }, [userTrack.confirmations, busy, runningMachine]);
-
-  const handleToggleUserCheck = (key: keyof UserExperienceConfirmations, checked: boolean) => {
-    if (controlsDisabled) return;
+  const handleToggleUserCheck = async (key: keyof UserExperienceConfirmations, checked: boolean) => {
+    if (controlsDisabled || pending) return;
     if (key === 'annotationsResolved' && pendingAnnotationCount > 0) return;
     const next: UserExperienceConfirmations = {
-      ...confirmationsDraft,
+      ...userTrack.confirmations,
       [key]: checked,
     };
-    setConfirmationsDraft(next);
-    void onUpdateUserConfirmations(next);
+    setPending(next);
+    try {
+      await onUpdateUserConfirmations(next);
+    } finally {
+      setPending(null);
+    }
   };
 
   return (
@@ -269,7 +265,7 @@ export function DualTrackAcceptanceCard({
 
           <div className="stack-tight" data-testid="demo-user-checklist">
             {USER_TRACK_CHECKS.map((item) => {
-              const checked = confirmationsDraft[item.key];
+              const checked = (pending ?? userTrack.confirmations)[item.key];
               const blockedByAnnotations =
                 item.key === 'annotationsResolved' && pendingAnnotationCount > 0;
               return (
@@ -282,8 +278,8 @@ export function DualTrackAcceptanceCard({
                     type="checkbox"
                     data-testid={`demo-user-check-${item.key}`}
                     checked={checked}
-                    disabled={controlsDisabled || blockedByAnnotations}
-                    onChange={(e) => handleToggleUserCheck(item.key, e.target.checked)}
+                    disabled={controlsDisabled || pending !== null || blockedByAnnotations}
+                    onChange={(e) => void handleToggleUserCheck(item.key, e.target.checked)}
                   />
                   <span className="stack-tight">
                     <strong>{item.label}</strong>

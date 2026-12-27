@@ -487,6 +487,12 @@ export function NoviceDemoPage({
 
   const handleUpdateUserConfirmations = async (nextConfirmations: UserExperienceConfirmations) => {
     if (!effectiveProjectId || busyRef.current) return;
+    const expectedCommitSha = state?.acceptance.machineTrack.checkedCommitSha ?? state?.currentCommitSha;
+    const expectedStage = state?.currentStage;
+    if (!expectedCommitSha || !expectedStage) {
+      setError('未取得当前版本和阶段，请刷新后再确认。');
+      return;
+    }
     setNotice(null);
     setPublishNotice(null);
     setActiveAction('user_acceptance');
@@ -499,6 +505,8 @@ export function NoviceDemoPage({
       run: () =>
         studio().demoRunAcceptance(effectiveProjectId, {
           mode: 'user_only',
+          expectedCommitSha,
+          expectedStage,
           userConfirmations: nextConfirmations,
         }),
       onSuccess: (next) => {
@@ -509,7 +517,8 @@ export function NoviceDemoPage({
   };
 
   const handleRevertSnapshot = async (snapshotId: string) => {
-    if (!effectiveProjectId || busyRef.current) return;
+    const expectedCurrentHeadSha = state?.currentCommitSha;
+    if (!effectiveProjectId || !expectedCurrentHeadSha || busyRef.current) return;
     setNotice(null);
     setPublishNotice(null);
     setActiveAction('revert');
@@ -519,7 +528,7 @@ export function NoviceDemoPage({
       mountedRef,
       setBusy,
       setError,
-      run: () => studio().demoRevertSnapshot(effectiveProjectId, snapshotId),
+      run: () => studio().demoRevertSnapshot(effectiveProjectId, `${snapshotId}@${expectedCurrentHeadSha}`),
       onSuccess: (res) => {
         setState(res.state);
         setPinMode(false);
@@ -931,6 +940,7 @@ export function NoviceDemoPage({
           {/* 3. 前后真实对比卡与无损回滚 */}
           {state.initialized && (
             <DemoDiffCard
+              key={`${effectiveProjectId}:${state.currentCommitSha}`}
               snapshots={state.snapshots}
               allStagesMeta={state.allStagesMeta}
               currentCommitSha={state.currentCommitSha}
@@ -945,6 +955,7 @@ export function NoviceDemoPage({
           {/* 4. 双轨阶段验收卡 */}
           {state.initialized && (
             <DualTrackAcceptanceCard
+              key={`${effectiveProjectId}:${state.currentStage}:${state.currentCommitSha}`}
               acceptance={state.acceptance}
               pendingAnnotationCount={pendingAnnotationCount}
               allowsPublishAttempt={Boolean(state.honestyMeta?.allowsPublishAttempt)}

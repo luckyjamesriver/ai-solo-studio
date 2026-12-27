@@ -139,6 +139,7 @@ async function preparePublishProject(opts: {
   await ctl.freezeRequirementSpec();
   await ctl.demoBootstrap({ stage: 'demo_3_candidate' });
   const acc = await ctl.demoRunAcceptance({
+    expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
     userConfirmations: {
       layoutResponsive: true,
       coreFlow: true,
@@ -258,6 +259,7 @@ describe('审计第二批 #04：发布包严禁夹带 .gitignore 忽略文件与
     await fs.writeFile(path.join(repo, '.gitignore'), `${origGitignore}\ndrafts/\n`, 'utf8');
     await G.commitPaths(repo, ['.gitignore'], 'ignore drafts directory');
     await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -281,6 +283,7 @@ describe('审计第二批 #04：发布包严禁夹带 .gitignore 忽略文件与
 
     await ctl.publishDeployCloudflare({
       confirmDeploy: true,
+      expectedAccountId: TEST_ACCOUNT_ID, expectedCommitSha: await G.headSha(repo),
       projectName: 'global-demo',
       expectedProjectName: 'global-demo',
     });
@@ -421,7 +424,10 @@ describe('审计第二批 #06 / #07 / #20：部署状态判定、目标一致性
       }),
     });
     await expect(
-      failProj.ctl.publishDeployCloudflare({ confirmDeploy: true, expectedProjectName: 'global-demo' }),
+      failProj.ctl.publishDeployCloudflare({
+        confirmDeploy: true, expectedProjectName: 'global-demo',
+        expectedAccountId: TEST_ACCOUNT_ID, expectedCommitSha: await G.headSha(failProj.repo),
+      }),
     ).rejects.toThrow(CloudflareDeploymentFailedError);
     expect(await G.listReleaseTags(failProj.repo)).toEqual([]);
     expect((await failProj.ctl.publishGetState()).releases).toEqual([]);
@@ -441,7 +447,10 @@ describe('审计第二批 #06 / #07 / #20：部署状态判定、目标一致性
       }),
     });
     await expect(
-      activeProj.ctl.publishDeployCloudflare({ confirmDeploy: true, expectedProjectName: 'global-demo' }),
+      activeProj.ctl.publishDeployCloudflare({
+        confirmDeploy: true, expectedProjectName: 'global-demo',
+        expectedAccountId: TEST_ACCOUNT_ID, expectedCommitSha: await G.headSha(activeProj.repo),
+      }),
     ).rejects.toThrow(CloudflareDeploymentPendingError);
     expect(await G.listReleaseTags(activeProj.repo)).toEqual([]);
     expect((await activeProj.ctl.publishGetState()).releases).toEqual([]);
@@ -462,6 +471,7 @@ describe('审计第二批 #06 / #07 / #20：部署状态判定、目标一致性
     });
     const res = await okProj.ctl.publishDeployCloudflare({
       confirmDeploy: true,
+      expectedAccountId: TEST_ACCOUNT_ID, expectedCommitSha: await G.headSha(okProj.repo),
       expectedProjectName: 'global-demo',
     });
     expect(res.release.releaseTag).toBe('release-v1.0-1');
@@ -470,7 +480,7 @@ describe('审计第二批 #06 / #07 / #20：部署状态判定、目标一致性
 
   it('#07 后台统一解析项目目标，确认目标与实际目标不一致时强制阻断部署', async () => {
     let uploadedTarget: string | null = null;
-    const { ctl } = await preparePublishProject({
+    const { repo, ctl } = await preparePublishProject({
       globalProjectName: 'global-demo',
       cloudflareClient: new CloudflarePagesClient({
         fetchFn: createCfMockFetch({
@@ -494,6 +504,7 @@ describe('审计第二批 #06 / #07 / #20：部署状态判定、目标一致性
     await expect(
       ctl.publishDeployCloudflare({
         confirmDeploy: true,
+        expectedAccountId: TEST_ACCOUNT_ID, expectedCommitSha: await G.headSha(repo),
         expectedProjectName: 'global-demo',
       }),
     ).rejects.toThrow(PublishForbiddenError);
@@ -502,6 +513,7 @@ describe('审计第二批 #06 / #07 / #20：部署状态判定、目标一致性
     // 当确认目标与后台解析一致时正常放行并上传至正确目标
     const ok = await ctl.publishDeployCloudflare({
       confirmDeploy: true,
+      expectedAccountId: TEST_ACCOUNT_ID, expectedCommitSha: await G.headSha(repo),
       projectName: 'project-local',
       expectedProjectName: 'project-local',
     });
@@ -538,6 +550,7 @@ describe('审计第二批 #06 / #07 / #20：部署状态判定、目标一致性
 
     const deployP = ctl.publishDeployCloudflare({
       confirmDeploy: true,
+      expectedAccountId: TEST_ACCOUNT_ID, expectedCommitSha: await G.headSha(repo),
       projectName: 'global-demo',
       expectedProjectName: 'global-demo',
     });

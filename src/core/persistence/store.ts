@@ -93,6 +93,7 @@ interface LogEvent {
   schema_version?: number;
   snapshot?: Obj;
   patch?: RecordPatch;
+  dataSha256?: string;
   note?: string;
   detail?: unknown;
 }
@@ -126,6 +127,9 @@ const checkName = (s: string, what: string): string => {
 };
 const json = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+// 顶层增量重放可能改变键的顺序，嵌套值则始终整体存储。
+const digest = (data: Obj) => crypto.createHash('sha256')
+  .update(JSON.stringify(Object.keys(data).sort().map(k => [k, data[k]]))).digest('hex');
 
 interface ReplayState {
   data: Obj;
@@ -313,7 +317,7 @@ export class RecordStore {
   }
 
   private assertWritable(): void {
-    if (this.compromised) throw new WriterLockedError(this.root, `租约已丢失（${this.compromised.message}）`);
+    if (this.compromised) throw new WriterLockedError(this.root, `写入已停止（${this.compromised.message}）`);
   }
 
   // ───────────────────────── 读取 ─────────────────────────
@@ -361,7 +365,8 @@ export class RecordStore {
       let names: string[] = [];
       try {
         names = await fs.readdir(this.recordsDir(def.name));
-      } catch {
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
         return { items, problems };
       }
       for (const n of names.filter((x) => x.endsWith('.json')).sort()) {
@@ -390,7 +395,14 @@ export class RecordStore {
 
   private async logEvent(e: Omit<LogEvent, 'seq' | 'ts'>): Promise<LogEvent> {
     const ev: LogEvent = { seq: this.seq + 1, ts: new Date().toISOString(), ...e };
-    await appendLineDurable(this.logFile, JSON.stringify(ev));
+    const line = JSON.stringify(ev);
+    try {
+      await appendLineDurable(this.logFile, line);
+    } catch (err) {
+      // 短写后的日志尾部可能不完整，不能继续追加。
+      this.compromised = new Error('事件日志写入失败，请重新打开并核对记录。', { cause: err });
+      throw err;
+    }
     this.seq = ev.seq;
     return ev;
   }
@@ -418,8 +430,23 @@ export class RecordStore {
     // 幂等：同一个 attemptId 已经提交过 → 返回首次的结果，不重复写、不重复触发副作用
     const dup = cur?.attempts.find((a) => a.id === cmd.attemptId);
     if (cur && dup) {
+      let original = cur.data;
+      if (dup.revision !== cur.revision) {
+        const key = `${def.name}/${id}`;
+        // 同一修订的补偿事件也要重放，不能把已回滚的尝试误认为成功。
+        const history = (await this.readLog()).events.filter(e =>
+          e.collection === def.name && e.id === id && e.revision !== undefined && e.revision <= dup.revision);
+        const { states, brokenKeys } = this.replay(history, []);
+        const state = states.get(key);
+        if (dup.revision > curRev || brokenKeys.has(key) || !state || state.revision !== dup.revision ||
+            state.attempts.at(-1)?.id !== dup.id || !def.schema.safeParse(state.data).success) {
+          await this.logEvent({ type: 'conflict', ...base, revision: curRev, detail: { expected: cmd.expectedRevision, actual: curRev } });
+          return { ok: false, reason: 'conflict', expected: cmd.expectedRevision, actual: curRev };
+        }
+        original = state.data;
+      }
       await this.logEvent({ type: 'duplicate', ...base, revision: dup.revision });
-      return { ok: true, revision: dup.revision, value: cur.data as T, duplicate: true };
+      return { ok: true, revision: dup.revision, value: original as T, duplicate: true };
     }
     // 过期的运行身份
     if (cur?.currentRunId !== undefined && !cmd.startRun && cmd.runId !== cur.currentRunId) {
@@ -445,17 +472,34 @@ export class RecordStore {
       ...base,
       revision,
       schema_version: def.schemaVersion,
+      dataSha256: digest(data),
       ...(cmd.startRun ? { startRun: true } : {}),
       ...(prevData ? { patch: diffRecord(prevData, data) } : { snapshot: data }),
     };
-    await this.logEvent(ev); // 先追加日志并落盘……
+    const written = await this.logEvent(ev); // 先追加日志并落盘……
     const attempts = [...(cur?.attempts ?? []), { id: cmd.attemptId, revision }].slice(-MAX_ATTEMPTS);
     const env: EnvelopeT = { schema_version: def.schemaVersion, revision, ...(currentRunId !== undefined ? { currentRunId } : {}), updatedAt: new Date().toISOString(), attempts, data };
     try {
       await atomicWrite(file, JSON.stringify(env, null, 2));
     } catch (e) {
       // 汇总没写成（磁盘满、权限不足）：原文件保持不变；在日志里标记这次提交作废，避免重启后“复活”，然后显式报告
-      await this.logEvent({ type: 'rollback', ...base, revision }).catch(() => undefined);
+      try {
+        await this.logEvent({ type: 'rollback', ...base, revision });
+      } catch (failure) {
+        this.compromised = new Error('汇总与回滚日志均写入失败，已停止写入。', { cause: failure });
+        // 仍持有唯一写租约，只撤掉本次未提交的尾部，防止重启复活失败提交。
+        try {
+          const bytes = await fs.readFile(this.logFile);
+          const end = bytes.lastIndexOf(0x0a) + 1;
+          const line = Buffer.from(JSON.stringify(written) + '\n');
+          if (end < line.length || !bytes.subarray(end - line.length, end).equals(line)) {
+            throw new Error('日志末条不属于本次提交，保留原件。');
+          }
+          await truncateTo(this.logFile, end - line.length);
+        } catch (truncateError) {
+          throw new AggregateError([e, failure, truncateError], '无法撤销未提交的日志尾部，请人工核对。');
+        }
+      }
       throw e;
     }
     return { ok: true, revision, value: data as T, duplicate: false };
@@ -503,27 +547,32 @@ export class RecordStore {
     for (const e of events) {
       if (!e.collection || !e.id) continue;
       const key = `${e.collection}/${e.id}`;
+      // 一旦断裂，后续同键事件（包括快照和回滚）都不能重新获得覆盖磁盘的权限。
+      if (brokenKeys.has(key)) continue;
       const st = states.get(key);
       if (e.type === 'rollback') {
-        if (brokenKeys.has(key)) {
-          warnings.push(`日志里 ${key} 已发生修订断裂，已跳过后续回滚事件（修订 ${e.revision ?? '?'}）`);
-          continue;
-        }
-        if (st && st.revision === e.revision) {
+        if (st && st.revision === e.revision && st.attempts.at(-1)?.id === e.attemptId) {
           if (st.prev) states.set(key, { ...st.prev, collection: e.collection, id: e.id });
           else states.delete(key);
+        } else {
+          brokenKeys.add(key);
+          warnings.push(`日志里 ${key} 的回滚事件与提交不匹配。`);
         }
         continue;
       }
-      if (e.revision === undefined || (!e.snapshot && !e.patch)) continue; // duplicate / conflict / stale_run 等不改变记录
       if (e.type === 'duplicate' || e.type === 'conflict' || e.type === 'stale_run') continue;
       let data: Obj;
+      const prior = st?.revision ?? 0;
+      if (e.revision === undefined || !Number.isSafeInteger(e.revision) || e.revision <= prior ||
+          (!e.snapshot && !e.patch) ||
+          (e.snapshot && (e.patch || typeof e.snapshot !== 'object' || Array.isArray(e.snapshot) ||
+            (e.type !== 'adopt' && e.revision !== prior + 1)))) {
+        brokenKeys.add(key);
+        warnings.push(`日志里 ${key} 的快照或修订号异常，已停止恢复。`);
+        continue;
+      }
       if (e.snapshot) {
         data = e.snapshot;
-        brokenKeys.delete(key);
-      } else if (brokenKeys.has(key)) {
-        // 已发生修订号断裂：立即停止该记录的后续增量重放，绝不把后续 patch 应用到错误旧版上
-        continue;
       } else if (!st) {
         brokenKeys.add(key);
         warnings.push(`日志里 ${key} 的修订 ${e.revision} 找不到上一版，已停止该记录的增量恢复`);
@@ -533,8 +582,19 @@ export class RecordStore {
         warnings.push(`日志里 ${key} 的修订号不连续（${st.revision} → ${e.revision}），已停止该记录的增量恢复`);
         continue;
       } else if (e.patch) {
-        data = applyPatch(st.data, e.patch);
+        try {
+          data = applyPatch(st.data, e.patch);
+        } catch {
+          brokenKeys.add(key);
+          warnings.push(`日志里 ${key} 的修订 ${e.revision} 增量目标无效，已停止恢复。`);
+          continue;
+        }
       } else {
+        continue;
+      }
+      if (e.dataSha256 !== undefined && e.dataSha256 !== digest(data)) {
+        brokenKeys.add(key);
+        warnings.push(`日志里 ${key} 的修订 ${e.revision} 摘要不符，已停止恢复。`);
         continue;
       }
       const attempts = [...(st?.attempts ?? []), ...(e.attemptId ? [{ id: e.attemptId, revision: e.revision }] : [])].slice(-MAX_ATTEMPTS);
@@ -580,7 +640,8 @@ export class RecordStore {
       let brokenEnv = false;
       try {
         env = await this.readEnvelope(file);
-      } catch {
+      } catch (e) {
+        if (!(e instanceof CorruptRecordError || e instanceof UnsupportedSchemaError)) throw e;
         brokenEnv = true;
       }
 
@@ -595,6 +656,10 @@ export class RecordStore {
       }
 
       if (!st) continue;
+      if (env && env.schema_version > st.schema) {
+        report.warnings.push(`记录 ${key} 的格式版本高于日志，保留磁盘原件。`);
+        continue;
+      }
       if (env && env.revision > st.revision) {
         // 汇总比日志新：日志缺失。把汇总补记进日志，不覆盖它（保留 currentRunId 围栏身份）
         await this.logEvent({
@@ -604,6 +669,7 @@ export class RecordStore {
           revision: env.revision,
           schema_version: env.schema_version,
           snapshot: env.data,
+          dataSha256: digest(env.data),
           ...(env.currentRunId !== undefined ? { runId: env.currentRunId, startRun: true } : {}),
         });
         report.adopted.push(key);
@@ -630,8 +696,8 @@ export class RecordStore {
     let collections: string[] = [];
     try {
       collections = (await fs.readdir(recordsRoot, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-    } catch {
-      collections = [];
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
     for (const c of collections) {
       const dir = path.join(recordsRoot, c);
@@ -660,11 +726,13 @@ export class RecordStore {
               revision: env.revision,
               schema_version: env.schema_version,
               snapshot: env.data,
+              dataSha256: digest(env.data),
               ...(env.currentRunId !== undefined ? { runId: env.currentRunId, startRun: true } : {}),
             });
             report.adopted.push(key);
           }
-        } catch {
+        } catch (e) {
+          if (!(e instanceof CorruptRecordError || e instanceof UnsupportedSchemaError)) throw e;
           report.warnings.push(`记录 ${key} 无法解析，日志里也没有它，需要人工查看。`);
         }
       }

@@ -186,6 +186,7 @@ async function prepareCandidateProject(opts: {
   if (opts.advanceToDemo3AndPassAcceptance !== false) {
     await ctl.demoBootstrap({ stage: 'demo_3_candidate' });
     const accepted = await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -240,6 +241,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
 
     // 1c) 双轨全部通过 -> 绝不自动触发任何外网发布（正交发布门禁）
     const accOk = await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -271,6 +273,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
 
     // 1g) 重新通过双轨验收后，发生新 Git 提交导致 HEAD 漂移 -> Pre-flight 立即阻断
     await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -361,6 +364,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
     await fs.writeFile(path.join(repo, 'vite.config.js'), 'export default {};\n');
     await G.commitPaths(repo, ['about.html', 'vite.config.js'], 'add about page and config');
     await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -869,6 +873,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
             success: true,
             result: {
               id: targetId,
+              latest_stage: { name: 'deploy', status: 'success' },
               url: `https://${projName}.pages.dev`,
             },
           }),
@@ -902,7 +907,9 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
 
     // 第一次 Cloudflare Pages 部署 -> 验证完整官方 Direct Upload 资产步骤 + 打 release-v1.0-1
     const shaV1 = await G.headSha(repo);
-    const dep1 = await ctl.publishDeployCloudflare({ confirmDeploy: true });
+    const dep1 = await ctl.publishDeployCloudflare({
+      confirmDeploy: true, expectedAccountId: TEST_ACCOUNT_ID, expectedProjectName: TEST_PROJECT_NAME, expectedCommitSha: shaV1,
+    });
     expect(dep1.release.channel).toBe('cloudflare_pages');
     expect(dep1.release.releaseTag).toBe('release-v1.0-1');
     expect(dep1.release.commitSha).toBe(shaV1);
@@ -929,6 +936,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
     const shaV2 = await G.headSha(repo);
 
     await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -939,6 +947,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
     const dep2 = await ctl.publishDeployCloudflare({
       confirmDeploy: true,
       projectName: 'studio-photo-v2',
+      expectedAccountId: TEST_ACCOUNT_ID, expectedProjectName: 'studio-photo-v2', expectedCommitSha: shaV2,
     });
     expect(dep2.release.releaseTag).toBe('release-v1.0-2');
     expect(dep2.release.cloudflareProjectName).toBe('studio-photo-v2');
@@ -978,7 +987,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
     await G.git(repo, ['tag', '-f', 'release-v1.0-1', shaV2]);
     await expect(
       ctl.publishRollback({
-        kind: 'code_tag',
+        kind: 'code_tag', expectedCurrentHeadSha: shaV2,
         releaseTag: 'release-v1.0-1',
         confirmRollback: true,
       }),
@@ -987,7 +996,7 @@ describe('AISS-N4A：受控发布流水线核心模块（Pre-flight、静态 ZIP
     await G.git(repo, ['tag', '-f', 'release-v1.0-1', shaV1]);
 
     const codeRb = await ctl.publishRollback({
-      kind: 'code_tag',
+      kind: 'code_tag', expectedCurrentHeadSha: shaV2,
       releaseTag: 'release-v1.0-1',
       confirmRollback: true,
     });

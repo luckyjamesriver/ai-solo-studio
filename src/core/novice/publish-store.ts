@@ -21,6 +21,7 @@ import {
   CloudflareDeploymentPendingError,
   CloudflarePagesClient,
   type CloudflareConfigView,
+  type CloudflareDeployResult,
   type CloudflarePagesConfigStore,
 } from './cloudflare-pages.js';
 import type { NoviceDemoStateView, RequirementFreezeSnapshot } from './demo-store.js';
@@ -401,7 +402,8 @@ export class PublishStore {
       releaseTags,
       releases: rec.releases.map((r) => ({ ...r })),
       lastPreflight: rec.lastPreflight ? structuredClone(rec.lastPreflight) : null,
-      lastDnsProbe: rec.lastDnsProbe ? structuredClone(rec.lastDnsProbe) : null,
+      lastDnsProbe: effectiveProjectName && rec.lastDnsProbe?.expectedTarget === `${effectiveProjectName}.pages.dev`
+        ? structuredClone(rec.lastDnsProbe) : null,
       dnsRecordsGuide,
       cloudflareConfig,
       complianceGuide: COMPLIANCE_ROUTING_GUIDE,
@@ -513,13 +515,14 @@ export class PublishStore {
         parsed.projectName !== undefined
           ? parsed.projectName
           : stored.value.cloudflareProjectName;
-      const domainChanged = normalizedDomain !== stored.value.customDomain;
+      const targetChanged = normalizedDomain !== stored.value.customDomain ||
+        nextProjectName !== stored.value.cloudflareProjectName;
 
       const nextRecord: NovicePublishRecord = {
         ...stored.value,
         customDomain: normalizedDomain,
         cloudflareProjectName: nextProjectName,
-        lastDnsProbe: domainChanged ? null : stored.value.lastDnsProbe,
+        lastDnsProbe: targetChanged ? null : stored.value.lastDnsProbe,
         updatedAt: now.toISOString(),
       };
       const saved = await this.commitRecordLocked(
@@ -763,6 +766,24 @@ export class PublishStore {
     );
   }
 
+  private async requireProductionSuccess(
+    store: RecordStore,
+    result: CloudflareDeployResult,
+    context: { commitSha: string } | { requestedDeploymentId: string },
+  ): Promise<void> {
+    if (result.deploymentOutcome === 'succeeded') return;
+    const rollback = 'requestedDeploymentId' in context;
+    await store.appendEvent(rollback ? 'novice_publish_edge_rollback_pending' : 'novice_publish_cloudflare_pending', {
+      recordId: this.recordId, ...context, projectName: result.projectName,
+      deploymentId: result.deploymentId, deploymentDomain: result.deploymentDomain,
+      stageName: result.stageName, stageStatus: result.stageStatus, outcome: result.deploymentOutcome,
+    });
+    throw new CloudflareDeploymentPendingError(
+      `Cloudflare Pages 已受理${rollback ? '回滚' : '部署'}（编号 ${result.deploymentId}），尚未确认正式上线成功，请稍后到 Cloudflare 控制台核实。`,
+      result.deploymentId, result.deploymentDomain, result.stageName, result.stageStatus, result.deploymentOutcome,
+    );
+  }
+
   async deployCloudflare(
     rawInput: unknown,
     now: Date = new Date(),
@@ -807,22 +828,12 @@ export class PublishStore {
         if (!resolvedProjectName) {
           throw new PublishForbiddenError('尚未配置目标 Cloudflare Pages 项目名，无法执行部署。');
         }
-        if (
-          parsed.expectedProjectName &&
-          parsed.expectedProjectName !== resolvedProjectName
-        ) {
+        if (!parsed.expectedAccountId || !parsed.expectedProjectName || parsed.expectedCommitSha !== liveHeadSha) {
+          throw new PublishForbiddenError('请重新确认部署账户、目标项目与待发布版本。');
+        }
+        if (parsed.expectedProjectName !== resolvedProjectName) {
           throw new PublishForbiddenError(
             `部署目标不一致：确认框展示的目标项目为「${parsed.expectedProjectName}」，但后台实际解析的目标为「${resolvedProjectName}」，已阻断部署以防误更新错误站点。`,
-          );
-        }
-
-        const creds = await this.cloudflareConfigStore.getCredentials(resolvedProjectName);
-        if (
-          creds.projectName !== resolvedProjectName ||
-          (parsed.expectedProjectName && creds.projectName !== parsed.expectedProjectName)
-        ) {
-          throw new PublishForbiddenError(
-            `实际凭证目标项目（${creds.projectName}）与用户确认的部署目标不一致，已阻断部署。`,
           );
         }
 
@@ -838,13 +849,17 @@ export class PublishStore {
         });
         const zip = buildDeterministicZip(bundle.entries);
 
-        // 打包后、外网部署前二次复核项目阻塞状态、HEAD 与工作区干净，阻断打包窗口脏代码上公网
+        // 打包后再取凭据，与版本一并核对，避免使用打包期间已被替换的账户。
         await this.assertProjectReadyForWrite();
-        const [freezeNow, headNow, cleanNow] = await Promise.all([
+        const [freezeNow, headNow, cleanNow, creds] = await Promise.all([
           this.queryFreezeSnapshot(),
           G.headSha(this.projectRoot),
           G.isClean(this.projectRoot),
+          this.cloudflareConfigStore.getCredentials(resolvedProjectName),
         ]);
+        if (creds.accountId !== parsed.expectedAccountId || creds.projectName !== parsed.expectedProjectName) {
+          throw new PublishForbiddenError('实际账户或项目与用户确认的部署目标不一致，已阻断部署。');
+        }
         if (freezeNow.reopenedDraft || !cleanNow || headNow !== liveHeadSha) {
           throw new PublishForbiddenError(
             '外网部署前检测到项目代码或规格发生变动，已中止上传以防未验收内容上线。',
@@ -853,29 +868,7 @@ export class PublishStore {
 
         const deployed = await this.cloudflareClient.deployDirectUpload(creds, bundle.entries);
 
-        // 严格区分已受理/处理中与正式上线成功：未确认 deploy 阶段成功前绝不打标或登记为已成功发布版本
-        if (deployed.deploymentOutcome !== 'succeeded') {
-          await store
-            .appendEvent('novice_publish_cloudflare_pending', {
-              recordId: this.recordId,
-              commitSha: liveHeadSha,
-              projectName: creds.projectName,
-              deploymentId: deployed.deploymentId,
-              deploymentDomain: deployed.deploymentDomain,
-              stageName: deployed.stageName,
-              stageStatus: deployed.stageStatus,
-              outcome: deployed.deploymentOutcome,
-            })
-            .catch(() => undefined);
-          throw new CloudflareDeploymentPendingError(
-            `Cloudflare Pages 已受理部署（编号 ${deployed.deploymentId}，当前阶段 ${deployed.stageName}，状态 ${deployed.stageStatus}），但尚未确认正式上线成功；暂未打 release-v* 标签或登记成功版本，请稍后在 Cloudflare 控制台核实结果。`,
-            deployed.deploymentId,
-            deployed.deploymentDomain,
-            deployed.stageName,
-            deployed.stageStatus,
-            deployed.deploymentOutcome,
-          );
-        }
+        await this.requireProductionSuccess(store, deployed, { commitSha: liveHeadSha });
 
         // 外网部署已确认上线成功：创建唯一发布 Tag 并落盘正式发布记录
         let nextTag: string;
@@ -1006,11 +999,15 @@ export class PublishStore {
         }
 
         const newHeadCommitSha = await withProjectWriteLock(this.projectRoot, async () => {
+          const curHead = await G.headSha(this.projectRoot);
+          const checked = cur.lastPreflight?.checkedCommitSha;
+          if (curHead !== (parsed.expectedCurrentHeadSha ?? checked) || (cur.lastPreflight && checked !== curHead)) {
+            throw new PublishForbiddenError('等待期间项目已有新保存成果，请刷新核对后再确认回退。');
+          }
           if (!(await G.isClean(this.projectRoot))) {
             throw new PublishForbiddenError('主项目存在未保存改动，请先清理后再执行代码发布 Tag 回退。');
           }
           const curBranch = await G.currentBranch(this.projectRoot);
-          const curHead = await G.headSha(this.projectRoot);
           return G.restoreTo(
             this.projectRoot,
             targetCommitSha,
@@ -1066,6 +1063,7 @@ export class PublishStore {
       const boundProjectName = matchedRelease.cloudflareProjectName ?? cur.cloudflareProjectName ?? undefined;
       const creds = await this.cloudflareConfigStore.getCredentials(boundProjectName);
       const rolled = await this.cloudflareClient.rollbackDeployment(creds, deploymentId);
+      await this.requireProductionSuccess(store, rolled, { requestedDeploymentId: deploymentId });
 
       const nextRecord: NovicePublishRecord = {
         ...cur,

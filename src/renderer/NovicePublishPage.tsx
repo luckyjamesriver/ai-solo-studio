@@ -119,12 +119,16 @@ export function NovicePublishPage({
     initialState?.cloudflareConfig.accountId ?? '',
   );
   const [cfProjectInput, setCfProjectInput] = useState<string>(
-    initialState?.cloudflareConfig.projectName ?? '',
+    initialState?.cloudflareProjectName ?? initialState?.cloudflareConfig.projectName ?? '',
   );
   const [cfTokenInput, setCfTokenInput] = useState<string>('');
 
   // Cloudflare Pages 二次确认部署面板态
-  const [showCfConfirm, setShowCfConfirm] = useState(false);
+  const [cfConfirmation, setCfConfirmation] = useState<{
+    expectedAccountId: string;
+    expectedProjectName: string;
+    expectedCommitSha: string;
+  } | null>(null);
   const [cfConfirmChecked, setCfConfirmChecked] = useState(false);
   const [lastDeployResult, setLastDeployResult] = useState<PublishDeployCloudflareResult | null>(
     null,
@@ -145,7 +149,7 @@ export function NovicePublishPage({
   const applyLoadedState = useCallback((next: NovicePublishStateView) => {
     setState(next);
     setCfAccountInput((cur) => cur || next.cloudflareConfig.accountId);
-    setCfProjectInput((cur) => cur || next.cloudflareConfig.projectName);
+    setCfProjectInput((cur) => cur || next.cloudflareProjectName || next.cloudflareConfig.projectName);
   }, []);
 
   const refreshState = useCallback(async () => {
@@ -185,10 +189,17 @@ export function NovicePublishPage({
     state?.cloudflareConfig.projectName ||
     ''
   ).toLowerCase();
+  const accountId = state?.cloudflareConfig.accountId;
+  const checkedCommitSha = state?.lastPreflight?.checkedCommitSha;
+  const showCfConfirm = cfConfirmation !== null &&
+    cfConfirmation.expectedAccountId === accountId &&
+    cfConfirmation.expectedProjectName === resolvedDeployProjectName &&
+    cfConfirmation.expectedCommitSha === checkedCommitSha;
   const cfDeployEligible =
     gateUnlocked &&
     preflightReady &&
-    Boolean(state?.cloudflareConfig.available) &&
+    Boolean(state?.cloudflareConfig.available && checkedCommitSha && accountId) &&
+    cfAccountInput.trim().toLowerCase() === accountId && !cfTokenInput.trim() &&
     Boolean(resolvedDeployProjectName) &&
     disclosureAccepted;
   const canDeployCloudflare = cfDeployEligible && !busy;
@@ -201,11 +212,11 @@ export function NovicePublishPage({
   }, []);
 
   useEffect(() => {
-    if (!cfDeployEligible) {
-      setShowCfConfirm(false);
+    if (!cfDeployEligible || !showCfConfirm) {
+      setCfConfirmation(null);
       setCfConfirmChecked(false);
     }
-  }, [cfDeployEligible]);
+  }, [cfDeployEligible, showCfConfirm]);
 
   useEffect(() => {
     seqRef.current += 1;
@@ -214,7 +225,7 @@ export function NovicePublishPage({
     setError(null);
     setNotice(null);
     setCfTokenInput('');
-    setShowCfConfirm(false);
+    setCfConfirmation(null);
     setCfConfirmChecked(false);
     setLastDeployResult(null);
     setLastZipResult(null);
@@ -236,7 +247,7 @@ export function NovicePublishPage({
 
   const handleRunPreflight = async () => {
     if (!effectiveProjectId) return;
-    setShowCfConfirm(false);
+    setCfConfirmation(null);
     setCfConfirmChecked(false);
     await runGuardedPublishAction({
       busyRef,
@@ -260,7 +271,7 @@ export function NovicePublishPage({
 
   const handleSaveCloudflareConfig = async (verify: boolean) => {
     if (!effectiveProjectId) return;
-    setShowCfConfirm(false);
+    setCfConfirmation(null);
     setCfConfirmChecked(false);
     await runGuardedPublishAction({
       busyRef,
@@ -295,7 +306,7 @@ export function NovicePublishPage({
 
   const handleClearCloudflareConfig = async () => {
     if (!effectiveProjectId) return;
-    setShowCfConfirm(false);
+    setCfConfirmation(null);
     setCfConfirmChecked(false);
     await runGuardedPublishAction({
       busyRef,
@@ -315,7 +326,7 @@ export function NovicePublishPage({
         setCfAccountInput('');
         setCfProjectInput('');
         setCfTokenInput('');
-        setShowCfConfirm(false);
+        setCfConfirmation(null);
         setCfConfirmChecked(false);
         setNotice('已清除本地加密保存的 Cloudflare Pages 凭证。');
       },
@@ -323,8 +334,7 @@ export function NovicePublishPage({
   };
 
   const handleConfirmDeployCloudflare = async () => {
-    if (!effectiveProjectId || !cfConfirmChecked || !cfDeployEligible || !resolvedDeployProjectName) return;
-    const confirmedTarget = resolvedDeployProjectName;
+    if (!effectiveProjectId || !cfConfirmChecked || !cfDeployEligible || !showCfConfirm) return;
     await runGuardedPublishAction({
       busyRef,
       seqRef,
@@ -336,13 +346,13 @@ export function NovicePublishPage({
       run: () =>
         studio().publishDeployCloudflare(effectiveProjectId, {
           confirmDeploy: true,
-          projectName: confirmedTarget,
-          expectedProjectName: confirmedTarget,
+          ...cfConfirmation,
+          projectName: cfConfirmation.expectedProjectName,
         }),
       onSuccess: (res) => {
         setState(res.state);
         setLastDeployResult(res);
-        setShowCfConfirm(false);
+        setCfConfirmation(null);
         setCfConfirmChecked(false);
         setNotice(`已受控部署至 Cloudflare Pages 并打标 ${res.release.releaseTag}。`);
       },
@@ -438,7 +448,7 @@ export function NovicePublishPage({
       onSuccess: (okRes) => {
         setState(okRes.state);
         setLastRollbackResult(okRes);
-        setShowCfConfirm(false);
+        setCfConfirmation(null);
         setCfConfirmChecked(false);
         setNotice(
           okRes.kind === 'code_tag'
@@ -659,7 +669,7 @@ export function NovicePublishPage({
                       disabled={busy}
                       onChange={(e) => {
                         setCfAccountInput(e.target.value);
-                        setShowCfConfirm(false);
+                        setCfConfirmation(null);
                         setCfConfirmChecked(false);
                       }}
                     />
@@ -675,7 +685,7 @@ export function NovicePublishPage({
                       disabled={busy}
                       onChange={(e) => {
                         setCfProjectInput(e.target.value);
-                        setShowCfConfirm(false);
+                        setCfConfirmation(null);
                         setCfConfirmChecked(false);
                       }}
                     />
@@ -697,7 +707,7 @@ export function NovicePublishPage({
                       disabled={busy}
                       onChange={(e) => {
                         setCfTokenInput(e.target.value);
-                        setShowCfConfirm(false);
+                        setCfConfirmation(null);
                         setCfConfirmChecked(false);
                       }}
                     />
@@ -743,7 +753,12 @@ export function NovicePublishPage({
                     data-testid="publish-cf-deploy-trigger"
                     disabled={!canDeployCloudflare}
                     onClick={() => {
-                      setShowCfConfirm(true);
+                      if (!accountId || !checkedCommitSha) return;
+                      setCfConfirmation({
+                        expectedAccountId: accountId,
+                        expectedProjectName: resolvedDeployProjectName,
+                        expectedCommitSha: checkedCommitSha,
+                      });
                       setCfConfirmChecked(false);
                     }}
                   >
@@ -753,7 +768,7 @@ export function NovicePublishPage({
                   </button>
                   {!canDeployCloudflare && (
                     <p className="muted">
-                      需同时满足：Demo 3 双轨验收已解锁、Pre-flight 全绿、已确认外发说明且 Cloudflare 凭证可用。
+                      请先通过 Demo 3 双轨验收和发布前检查，确认外发说明，并保存可用的 Cloudflare 凭证。
                     </p>
                   )}
 
@@ -761,7 +776,9 @@ export function NovicePublishPage({
                     <div className="box wbox stack" data-testid="publish-cf-confirm-panel">
                       <strong>二次确认：即将向公网 Cloudflare Pages 上传站点静态产物</strong>
                       <p className="muted">
-                        目标项目：<code data-testid="publish-cf-confirm-target">{resolvedDeployProjectName}</code>
+                        账户 ID <code data-testid="publish-cf-confirm-account">{cfConfirmation.expectedAccountId}</code>
+                        {' · '}目标项目 <code data-testid="publish-cf-confirm-target">{cfConfirmation.expectedProjectName}</code>
+                        {' · '}待发布版本 <code data-testid="publish-cf-confirm-version">{cfConfirmation.expectedCommitSha.slice(0, 7)}</code>
                         。发布完成后会自动在当前干净版本创建递增 <code>release-v*</code> Git 保存点。
                       </p>
                       <label className="row" htmlFor="publish-cf-confirm-checkbox" style={{ marginTop: 0 }}>
@@ -789,7 +806,7 @@ export function NovicePublishPage({
                           className="secondary"
                           disabled={busy}
                           onClick={() => {
-                            setShowCfConfirm(false);
+                            setCfConfirmation(null);
                             setCfConfirmChecked(false);
                           }}
                         >
@@ -903,6 +920,7 @@ export function NovicePublishPage({
             revertTaxonomy={state.revertTaxonomy}
             releases={state.releases}
             latestDeploymentId={state.latestDeploymentId}
+            checkedCommitSha={checkedCommitSha}
             disclosureAccepted={disclosureAccepted}
             cloudflareAvailable={state.cloudflareConfig.available}
             busy={busy}

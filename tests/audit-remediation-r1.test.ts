@@ -278,6 +278,8 @@ describe('CONTROL-P1-02：TaskRunner.runTask StaleRunError 退场绝不误删新
     tempDirs.push(repo);
 
     let runIdx = 0;
+    let firstPersisted!: () => void;
+    const run1Ready = new Promise<void>((resolve) => { firstPersisted = resolve; });
     let releaseRun1SecondEvent!: () => void;
     const run1Gate = new Promise<void>((r) => {
       releaseRun1SecondEvent = r;
@@ -301,6 +303,8 @@ describe('CONTROL-P1-02：TaskRunner.runTask StaleRunError 退场绝不误删新
         if (myIdx === 1) {
           const events = (async function* (): AsyncGenerator<ExecutorEvent> {
             yield { type: 'message', text: 'run1-first' };
+            // TaskRunner 在第一条消息持久化完成后才会请求下一条。
+            firstPersisted();
             await run1Gate;
             yield { type: 'message', text: 'run1-after-superseded' };
           })();
@@ -343,10 +347,8 @@ describe('CONTROL-P1-02：TaskRunner.runTask StaleRunError 退场绝不误删新
 
     // 启动 Run 1，等待其落盘第一条消息并阻塞在 run1Gate
     const run1Promise = runner.start(t.id);
-    while (runIdx < 1 || !runner.isBusy(t.id)) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    await new Promise((r) => setTimeout(r, 40));
+    await run1Ready;
+    expect(runner.isBusy(t.id)).toBe(true);
 
     // 通过新 runId 更新记录使 Run 1 的 runId 失效，同时将 Run 2 挂载为当前活跃句柄
     const curRec = await runner.store.get(t.id);
@@ -464,7 +466,7 @@ describe('深审新发现 P1（SELF-P1-03 / SELF-P1-04）与 P2 回归测试', (
     expect(dual.userTrack.status).toBe('pending');
   });
 
-  it('SELF-P1-04：冻结写完双文件但写库前崩溃（draft 态未入库）可安全重试恢复；但已 Git 跟踪的历史规格仍拒覆盖', async () => {
+  it('SELF-P1-04：未登记归属的双文件与 Git 跟踪的历史规格均拒绝覆盖', async () => {
     const repo = await makeRepo({ 'README.md': '# freeze retry\n' });
     tempDirs.push(repo);
     const reqStore = await prepareCompleteRequirements(repo);
@@ -475,9 +477,9 @@ describe('深审新发现 P1（SELF-P1-03 / SELF-P1-04）与 P2 回归测试', (
     await fs.writeFile(path.join(reqDir, 'spec.v1.0.json'), '{"partial":true}\n', 'utf8');
     await fs.writeFile(path.join(reqDir, 'spec.v1.0.md'), '# partial\n', 'utf8');
 
-    const frozen = await reqStore.freezeSpec();
-    expect(frozen.frozenVersion).toBe('v1.0');
-    expect(frozen.draft.step6.status).toBe('approved');
+    await expect(reqStore.freezeSpec()).rejects.toBeInstanceOf(RequirementFrozenError);
+    expect(await fs.readFile(path.join(reqDir, 'spec.v1.0.json'), 'utf8')).toBe('{"partial":true}\n');
+    expect(await fs.readFile(path.join(reqDir, 'spec.v1.0.md'), 'utf8')).toBe('# partial\n');
 
     // 反向场景：如果另一个仓库的 spec.v1.0.{json,md} 已被 Git 跟踪为历史证据，即使 .studio 处于 draft 也不允许静默覆盖
     const repo2 = await makeRepo({

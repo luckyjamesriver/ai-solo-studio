@@ -90,6 +90,7 @@ function escapeHtml(text: string): string {
 async function readSafeFileInsideRoot(
   realProjectRoot: string,
   relPath: string,
+  expectedSha256?: string | null,
 ): Promise<string | null> {
   const parts = relPath.split('/').filter(Boolean);
   if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) {
@@ -141,6 +142,9 @@ async function readSafeFileInsideRoot(
       throw new DemoSpecNotFrozenError(`拒绝读取规格文件：文件真实路径越出项目边界（${relPath}）。`);
     }
     const buf = await fh.readFile();
+    if (expectedSha256 && sha256Hex(buf) !== expectedSha256) {
+      throw new DemoSpecNotFrozenError(`冻结规格文件（${relPath}）的内容摘要与冻结记录指纹不一致，请重新核对。`);
+    }
     return buf.toString('utf8');
   } finally {
     await fh?.close().catch(() => undefined);
@@ -154,9 +158,7 @@ export interface ExpectedFrozenSpecDigest {
 }
 
 /**
- * 校验并加载已冻结的 `docs/requirements/spec.v1.0.json`（fail-closed）：
- * - 未生成或不存在 `spec.v1.0.json` 时直接抛出 `DemoSpecNotFrozenError`；
- * - 若同时指定更高修订冻结版本（如 `v1.1`），仍首先核实 `spec.v1.0.json` 存在，再读取指定冻结版本；
+ * 校验并加载明确指定的冻结版本，仅未指定时默认 v1.0。
  * - 强制核验文件名版本号与内部 `specVersion` 一致、模板元数据（ID/许可证/作者/版权署名）与目录一致；
  * - 若调用方传入冻结时落盘记录的 SHA-256 指纹，逐字节复核 JSON 与配套 Markdown 文件摘要，杜绝篡改绕过。
  */
@@ -172,51 +174,24 @@ export async function loadVerifiedFrozenSpec(
     throw new DemoSpecNotFrozenError('无法访问或解析项目根目录，请确认项目文件夹存在且权限正常。');
   }
 
-  const v1Text = await readSafeFileInsideRoot(realRoot, FROZEN_SPEC_V1_REL_PATH);
-  if (v1Text === null) {
+  const expectedFileVersion = preferredVersion ?? 'v1.0';
+  if (!/^v1\.\d{1,3}$/.test(expectedFileVersion)) {
+    throw new DemoSpecNotFrozenError(`非法的冻结规格版本号：${expectedFileVersion}`);
+  }
+  const activeRelPath = `docs/requirements/spec.${expectedFileVersion}.json`;
+  const activeText = await readSafeFileInsideRoot(realRoot, activeRelPath, expected?.expectedSpecJsonSha256);
+  if (activeText === null) {
     throw new DemoSpecNotFrozenError(
-      '尚未找到已冻结的需求规格（docs/requirements/spec.v1.0.json）。请先完成六步需求向导并确认冻结方案后，再启动 Demo 生成。',
+      `尚未找到已冻结的需求规格（${activeRelPath}）。请先完成六步需求向导并确认冻结方案后，再启动 Demo 生成。`,
     );
   }
 
-  let activeText = v1Text;
-  let activeRelPath = FROZEN_SPEC_V1_REL_PATH;
-  let expectedFileVersion = 'v1.0';
-  if (preferredVersion && preferredVersion !== 'v1.0') {
-    if (!/^v1\.\d{1,3}$/.test(preferredVersion)) {
-      throw new DemoSpecNotFrozenError(`非法的冻结规格版本号：${preferredVersion}`);
-    }
-    const candidateRel = `docs/requirements/spec.${preferredVersion}.json`;
-    const preferredText = await readSafeFileInsideRoot(realRoot, candidateRel);
-    if (preferredText === null) {
-      throw new DemoSpecNotFrozenError(
-        `未找到指定修订版本的冻结规格文件（${candidateRel}），拒绝静默降级使用旧版规格。`,
-      );
-    }
-    activeText = preferredText;
-    activeRelPath = candidateRel;
-    expectedFileVersion = preferredVersion;
-  }
-
-  if (expected?.expectedSpecJsonSha256) {
-    const actualJsonSha = sha256Hex(activeText);
-    if (actualJsonSha !== expected.expectedSpecJsonSha256) {
-      throw new DemoSpecNotFrozenError(
-        `冻结规格文件（${activeRelPath}）的内容摘要与冻结记录指纹不一致，可能已被修改，请重新修订并冻结规格。`,
-      );
-    }
-  }
-  if (expected?.expectedSpecMdSha256) {
+  if (preferredVersion != null || expected?.expectedSpecMdSha256) {
     const mdRelPath = `docs/requirements/spec.${expectedFileVersion}.md`;
-    const mdText = await readSafeFileInsideRoot(realRoot, mdRelPath);
+    const mdText = await readSafeFileInsideRoot(realRoot, mdRelPath, expected?.expectedSpecMdSha256);
     if (mdText === null) {
       throw new DemoSpecNotFrozenError(
         `缺少与冻结规格配套的 Markdown 说明文档（${mdRelPath}），冻结完整性核验失败。`,
-      );
-    }
-    if (sha256Hex(mdText) !== expected.expectedSpecMdSha256) {
-      throw new DemoSpecNotFrozenError(
-        `冻结规格说明文档（${mdRelPath}）的内容摘要与冻结记录指纹不一致，可能已被修改。`,
       );
     }
   }

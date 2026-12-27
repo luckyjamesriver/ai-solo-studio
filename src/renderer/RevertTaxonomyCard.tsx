@@ -10,6 +10,7 @@ export interface RevertTaxonomyCardProps {
   revertTaxonomy: readonly RevertTaxonomyEntry[];
   releases: PublishReleaseRecord[];
   latestDeploymentId: string | null;
+  checkedCommitSha?: string | null;
   disclosureAccepted: boolean;
   cloudflareAvailable?: boolean;
   busy?: boolean;
@@ -19,7 +20,7 @@ export interface RevertTaxonomyCardProps {
 }
 
 type PendingRollback =
-  | { kind: 'code_tag'; releaseTag: string; commitSha: string }
+  | { kind: 'code_tag'; releaseTag: string; commitSha: string; expectedCurrentHeadSha: string }
   | { kind: 'edge_deployment'; deploymentId: string; releaseTag: string };
 
 /**
@@ -30,6 +31,7 @@ export function RevertTaxonomyCard({
   revertTaxonomy,
   releases,
   latestDeploymentId,
+  checkedCommitSha,
   disclosureAccepted,
   cloudflareAvailable = true,
   busy = false,
@@ -48,7 +50,7 @@ export function RevertTaxonomyCard({
   useEffect(() => {
     if (!pending) return;
     if (pending.kind === 'code_tag') {
-      if (!releases.some((r) => r.releaseTag === pending.releaseTag)) {
+      if (checkedCommitSha !== pending.expectedCurrentHeadSha || !releases.some((r) => r.releaseTag === pending.releaseTag)) {
         setPending(null);
         setConfirmed(false);
       }
@@ -65,7 +67,7 @@ export function RevertTaxonomyCard({
       setPending(null);
       setConfirmed(false);
     }
-  }, [pending, releases, disclosureAccepted, cloudflareAvailable]);
+  }, [pending, releases, checkedCommitSha, disclosureAccepted, cloudflareAvailable]);
 
   const openConfirm = (next: PendingRollback) => {
     setPending(next);
@@ -74,6 +76,7 @@ export function RevertTaxonomyCard({
 
   const executeConfirm = async () => {
     if (!pending || !confirmed || busy || submittingRef.current || pendingEdgeBlocked) return;
+    if (pending.kind === 'code_tag' && checkedCommitSha !== pending.expectedCurrentHeadSha) return;
     submittingRef.current = true;
     try {
       const res =
@@ -81,6 +84,7 @@ export function RevertTaxonomyCard({
           ? await onRollback({
               kind: 'code_tag',
               releaseTag: pending.releaseTag,
+              expectedCurrentHeadSha: pending.expectedCurrentHeadSha,
               confirmRollback: true,
             })
           : await onRollback({
@@ -176,7 +180,7 @@ export function RevertTaxonomyCard({
           </strong>
           <p className="muted">
             {pending.kind === 'code_tag'
-              ? `此操作会生成新的恢复提交以还原 ${pending.releaseTag}（${pending.commitSha.slice(0, 7)}）的文件内容，不会改写历史；恢复后机器验收会自动重置，不会自动修改已上线的云端部署或撤回已发出的邮件。`
+              ? `当前核验版本为 ${pending.expectedCurrentHeadSha.slice(0, 7)}。系统会生成新提交，恢复 ${pending.releaseTag}（${pending.commitSha.slice(0, 7)}）的文件内容。恢复后会重置机器验收，保留历史记录、线上部署和已发邮件。`
               : `此操作会调用 Cloudflare Pages 官方回滚接口激活历史部署 ${pending.deploymentId}（关联 ${pending.releaseTag}）；不会修改你本地工作区代码，也无法撤回已发出的邮件。`}
           </p>
           <label className="row" htmlFor="publish-rollback-confirm-checkbox" style={{ marginTop: 0 }}>
@@ -273,16 +277,17 @@ export function RevertTaxonomyCard({
                       type="button"
                       className="secondary"
                       data-testid={`publish-rollback-code-trigger-${rel.releaseTag}`}
-                      disabled={busy}
+                      disabled={busy || !checkedCommitSha}
                       onClick={() =>
-                        openConfirm({
+                        checkedCommitSha && openConfirm({
                           kind: 'code_tag',
                           releaseTag: rel.releaseTag,
                           commitSha: rel.commitSha,
+                          expectedCurrentHeadSha: checkedCommitSha,
                         })
                       }
                     >
-                      代码回退至此 Tag
+                      {checkedCommitSha ? '代码回退至此 Tag' : '回退前请运行发布前检查'}
                     </button>
                     {isCf && rel.cloudflareDeploymentId && (
                       <button

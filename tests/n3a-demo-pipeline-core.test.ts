@@ -741,8 +741,9 @@ describe('N3A-6：双轨阶段验收、机器失败锁死发布与白话转译�
     // 1. 无可用沙箱运行器时绝不宿主直跑，机器轨道失败并锁死发布
     const noSandbox = await prepareApprovedProject({ withSandbox: false });
     await noSandbox.ctl.freezeRequirementSpec();
-    await noSandbox.ctl.demoBootstrap('demo_3_candidate');
+    const noSbDemo = await noSandbox.ctl.demoBootstrap('demo_3_candidate');
     const noSbAcc = await noSandbox.ctl.demoRunAcceptance({
+      expectedCommitSha: noSbDemo.currentCommitSha, expectedStage: 'demo_3_candidate',
       userConfirmations: ALL_USER_CONFIRMED,
     });
     expect(noSbAcc.acceptance.machineTrack.status).toBe('failed');
@@ -774,9 +775,11 @@ describe('N3A-6：双轨阶段验收、机器失败锁死发布与白话转译�
       'utf8',
     );
 
-    const failedAcc = await ctl.demoRunAcceptance({
+    await expect(ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: ALL_USER_CONFIRMED,
-    });
+    })).rejects.toThrow(/未保存改动/);
+    const failedAcc = await ctl.demoRunAcceptance({ mode: 'machine_only' });
     expect(failedAcc.acceptance.machineTrack.status).toBe('failed');
     expect(failedAcc.acceptance.publishUnlocked).toBe(false);
 
@@ -811,6 +814,7 @@ describe('N3A-6：双轨阶段验收、机器失败锁死发布与白话转译�
     await fs.writeFile(path.join(repo, 'app.js'), cleanJs, 'utf8');
 
     const partialUserAcc = await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: {
         layoutResponsive: true,
         coreFlow: true,
@@ -827,6 +831,7 @@ describe('N3A-6：双轨阶段验收、机器失败锁死发布与白话转译�
 
     // 2d. 用户轨道 4 项全部确认 + 机器轨道全部通过 → 解锁发布
     const unlockedAcc = await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: ALL_USER_CONFIRMED,
     });
     expect(unlockedAcc.acceptance.machineTrack.status).toBe('passed');
@@ -845,6 +850,7 @@ describe('N3A-6：双轨阶段验收、机器失败锁死发布与白话转译�
     await fs.writeFile(path.join(repo, 'scripts', 'test-site.mjs'), 'process.exit(0);\n', 'utf8');
     await G.commitPaths(repo, ['scripts/test-site.mjs'], 'test: tamper test-site script');
     const tamperedAcc = await ctl.demoRunAcceptance({
+      expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',
       userConfirmations: ALL_USER_CONFIRMED,
     });
     expect(tamperedAcc.acceptance.machineTrack.status).toBe('failed');
@@ -857,8 +863,10 @@ describe('N3A-6：双轨阶段验收、机器失败锁死发布与白话转译�
   it('Demo 1 与 Demo 2 演示阶段即使检查脚本通过也不得解锁正式发布（P1-5）', async () => {
     const { ctl } = await prepareApprovedProject({ withSandbox: true });
     await ctl.freezeRequirementSpec();
-    await ctl.demoBootstrap('demo_1_visual');
-    const acc1 = await ctl.demoRunAcceptance({ userConfirmations: ALL_USER_CONFIRMED });
+    const demo1 = await ctl.demoBootstrap('demo_1_visual');
+    const acc1 = await ctl.demoRunAcceptance({
+      expectedCommitSha: demo1.currentCommitSha, expectedStage: 'demo_1_visual', userConfirmations: ALL_USER_CONFIRMED,
+    });
     expect(acc1.acceptance.machineTrack.status).toBe('failed');
     expect(acc1.acceptance.publishUnlocked).toBe(false);
     expect(acc1.acceptance.machineTrack.diagnostics.map((d) => d.code)).toContain(

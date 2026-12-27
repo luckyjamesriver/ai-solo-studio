@@ -967,11 +967,15 @@ const DeployCloudflareInputSchema = z
     confirmDeploy: z.boolean(),
     projectName: z.string().max(64).optional(),
     expectedProjectName: z.string().max(64).optional(),
+    expectedAccountId: z.string().regex(CLOUDFLARE_ACCOUNT_ID_RE).optional(),
+    expectedCommitSha: z.string().regex(HEX40_SHA_RE).optional(),
   })
   .strict();
 
 export interface PublishDeployInput {
   confirmDeploy: boolean;
+  expectedAccountId?: string;
+  expectedCommitSha?: string;
   projectName?: string;
   expectedProjectName?: string;
 }
@@ -1002,6 +1006,8 @@ export function validatePublishDeployInput(raw: unknown): PublishDeployInput {
   }
   return {
     confirmDeploy: true,
+    expectedAccountId: parsed.data.expectedAccountId,
+    expectedCommitSha: parsed.data.expectedCommitSha,
     ...(projectName ? { projectName } : {}),
     ...(expectedProjectName ? { expectedProjectName } : {}),
   };
@@ -1013,10 +1019,12 @@ const RollbackReleaseInputSchema = z
     releaseTag: z.string().max(64).optional(),
     deploymentId: z.string().max(128).optional(),
     confirmRollback: z.boolean(),
+    expectedCurrentHeadSha: z.string().regex(HEX40_SHA_RE).optional(),
   })
   .strict();
 
 export interface PublishRollbackInput {
+  expectedCurrentHeadSha?: string;
   kind: 'code_tag' | 'edge_deployment';
   releaseTag?: string;
   deploymentId?: string;
@@ -1036,7 +1044,7 @@ export function validatePublishRollbackInput(raw: unknown): PublishRollbackInput
     if (!RELEASE_TAG_RE.test(tag)) {
       throw new Error('无效的发布 Tag 名称：仅支持 release-v* 格式的历史发布保存点。');
     }
-    return { kind: 'code_tag', releaseTag: tag, confirmRollback: true };
+    return { kind: 'code_tag', releaseTag: tag, confirmRollback: true, expectedCurrentHeadSha: parsed.data.expectedCurrentHeadSha };
   }
   const depId = parsed.data.deploymentId?.trim() ?? '';
   if (!CLOUDFLARE_DEPLOYMENT_ID_RE.test(depId)) {

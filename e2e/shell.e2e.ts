@@ -4404,6 +4404,26 @@ describe('阶段 N4B：新手受控发布工作台、Pre-flight、静态 ZIP 导
     );
 
     // 3. 点击「进入发布准备（N4）」直达受控发布工作台
+    // 在本次独立 Electron 进程中提供虚拟账户并截断部署 IPC，绝不取用真实凭证或发包。
+    const account = 'a'.repeat(32);
+    await a.app.evaluate(({ ipcMain }, accountId) => {
+      const channel = 'novice:publishRunPreflight';
+      const preflight = (ipcMain as any)._invokeHandlers.get(channel);
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (event, ...args) => {
+        const result = await preflight(event, ...args);
+        result.state.cloudflareConfig = {
+          ...result.state.cloudflareConfig, accountId, projectName: 'star-photo-site',
+          configured: true, available: true, hasToken: true,
+        };
+        return result;
+      });
+      ipcMain.removeHandler('novice:publishDeployCloudflare');
+      ipcMain.handle('novice:publishDeployCloudflare', (_event, _projectId, input) => {
+        (globalThis as any).__deploymentConfirmation = input;
+        throw new Error('已拦截测试部署');
+      });
+    }, account);
     await a.page.getByTestId('demo-publish-btn').click();
     await a.page.getByTestId('novice-publish-page').waitFor();
     await a.page.getByTestId('publish-gate-unlocked').waitFor();
@@ -4426,7 +4446,19 @@ describe('阶段 N4B：新手受控发布工作台、Pre-flight、静态 ZIP 导
     }
 
     // 5. 填写 Pages 项目名与自定义域名，保存并验证 CNAME 解析指引表且零虚假 <progress>
+    const releaseHeadSha = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
+    await a.page.getByTestId('publish-cf-account-input').fill(account);
     await a.page.getByTestId('publish-cf-project-input').fill('star-photo-site');
+    await a.page.getByTestId('publish-cf-deploy-trigger').click();
+    expect(await a.page.getByTestId('publish-cf-confirm-account').innerText()).toBe(account);
+    expect(await a.page.getByTestId('publish-cf-confirm-target').innerText()).toBe('star-photo-site');
+    expect(await a.page.getByTestId('publish-cf-confirm-version').innerText()).toBe(releaseHeadSha.slice(0, 7));
+    await a.page.getByTestId('publish-cf-confirm-checkbox').check();
+    await a.page.getByTestId('publish-cf-confirm-btn').click();
+    await a.page.getByText(/已拦截测试部署/).waitFor();
+    expect(await a.app.evaluate(() => (globalThis as any).__deploymentConfirmation)).toMatchObject({
+      confirmDeploy: true, expectedAccountId: account, expectedProjectName: 'star-photo-site', expectedCommitSha: releaseHeadSha,
+    });
     await a.page.getByTestId('publish-domain-input').fill('www.star-photo.example');
     await a.page.getByTestId('publish-save-domain-btn').click();
     await a.page.getByTestId('publish-dns-guide-table').waitFor();
@@ -4443,7 +4475,6 @@ describe('阶段 N4B：新手受控发布工作台、Pre-flight、静态 ZIP 导
       })) as unknown as typeof dialog.showSaveDialog;
     }, zipTargetPath);
 
-    const releaseHeadSha = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
     const indexAtRelease = fs.readFileSync(path.join(proj, 'index.html'), 'utf8');
 
     await a.page.getByTestId('publish-export-zip-btn').click();
@@ -4480,6 +4511,15 @@ describe('阶段 N4B：新手受控发布工作台、Pre-flight、静态 ZIP 导
     await a.page.getByTestId('publish-rollback-confirm-checkbox').check();
     await a.page.getByTestId('publish-rollback-confirm-btn').click();
 
+    await a.page.getByText(/等待期间项目已有新保存成果/).waitFor();
+    expect(git(proj, 'rev-parse', 'HEAD').toString('utf8').trim()).toBe(headAfterEdit);
+    expect(fs.readFileSync(path.join(proj, 'index.html'), 'utf8')).toBe(editedIndex);
+    await a.page.getByTestId('publish-run-preflight').click();
+    await a.page.getByTestId('publish-rollback-confirm-panel').waitFor({ state: 'hidden' });
+    await a.page.getByTestId('publish-rollback-code-trigger-release-v1.0-1').click();
+    expect(await a.page.getByTestId('publish-rollback-confirm-panel').innerText()).toContain(headAfterEdit.slice(0, 7));
+    await a.page.getByTestId('publish-rollback-confirm-checkbox').check();
+    await a.page.getByTestId('publish-rollback-confirm-btn').click();
     await a.page.getByTestId('publish-rollback-result').waitFor({ timeout: 20_000 });
     const headAfterRollback = git(proj, 'rev-parse', 'HEAD').toString('utf8').trim();
     expect(headAfterRollback).not.toBe(headAfterEdit);

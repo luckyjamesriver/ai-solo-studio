@@ -32,6 +32,7 @@ export interface FileIdentity {
 
 export interface WriteWorktreeOptions {
   allowedRoots?: readonly string[];
+  createOnly?: boolean;
   expectedIdentity?: FileIdentity;
   signal?: AbortSignal;
 }
@@ -225,7 +226,7 @@ async function writeWorktreeBuffer(
   const safeTarget = path.join(realParent, baseName);
 
   // 极简测试替身未实现 fs.rename 时保留最小兼容路径（标准 node:fs/promises 一律走下方原子暂存）
-  if (typeof fs.rename !== 'function') {
+  if (!opts.createOnly && typeof fs.rename !== 'function') {
     if (typeof fs.lstat === 'function') {
       try {
         const preSt = await fs.lstat(safeTarget);
@@ -381,6 +382,11 @@ async function writeWorktreeBuffer(
   // 3.3 原子提交（新建走 link，覆盖/编辑走 lstat 复核 + rename；任何异常仅清理 tmpPath）
   try {
     assertNotAborted(signal);
+    if (opts.createOnly) {
+      await fs.link(tmpPath, safeTarget);
+      await fs.unlink(tmpPath);
+      return;
+    }
     if (targetInventory === null) {
       if (typeof fs.link === 'function' && typeof fs.unlink === 'function') {
         let linked = false;
