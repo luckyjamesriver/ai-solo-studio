@@ -42,11 +42,15 @@ export const AssumptionItemSchema = z.object({
 });
 export type RequirementAssumption = z.infer<typeof AssumptionItemSchema>;
 
+const Sha256Hex = z.string().regex(/^[a-f0-9]{64}$/);
+export const MAX_OWNED_FREEZE_HASHES = 32;
+const OwnedFreezeHashes = z.array(Sha256Hex).max(MAX_OWNED_FREEZE_HASHES).optional();
+
 export const FrozenHistoryEntrySchema = z.object({
   version: z.string().min(1).max(32),
   frozenAt: z.string().min(1).max(64),
-  specJsonSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  specMdSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  specJsonSha256: Sha256Hex,
+  specMdSha256: Sha256Hex,
   reopenedAt: z.string().min(1).max(64),
   revisionReason: z.string().max(500).optional(),
 });
@@ -110,12 +114,14 @@ export const Step6Schema = z.object({
   status: RequirementStatusSchema,
   frozenVersion: z.string().max(32).nullable(),
   frozenAt: z.string().max(64).nullable(),
-  specJsonSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
-  specMdSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  specJsonSha256: Sha256Hex.nullable(),
+  specMdSha256: Sha256Hex.nullable(),
   frozenHistory: z.array(FrozenHistoryEntrySchema).max(50),
   pendingFreeze: FrozenHistoryEntrySchema.pick({ version: true, specJsonSha256: true, specMdSha256: true })
     .extend({
       attemptId: z.string().min(1),
+      ownedJsonSha256s: OwnedFreezeHashes,
+      ownedMdSha256s: OwnedFreezeHashes,
       preExistingJson: z.boolean(),
       preExistingMd: z.boolean(),
       startedAt: z.iso.datetime(),

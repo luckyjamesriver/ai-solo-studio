@@ -9,7 +9,7 @@ import { ProviderProfileStore } from '../src/core/app/provider-profiles.js';
 import { TaskPrefs } from '../src/core/app/prefs.js';
 import { FakeExecutor } from '../src/core/executor/adapters/fake.js';
 import {
-  RequirementFrozenError, loadVerifiedFrozenSpec, DEFAULT_REQUIREMENT_RECORD_ID, REQUIREMENTS_COLLECTION,
+  RequirementFrozenError, RequirementsStore, sha256Hex, loadVerifiedFrozenSpec, DEFAULT_REQUIREMENT_RECORD_ID, REQUIREMENTS_COLLECTION,
   renderFrozenSpec, findNoviceTemplate, CloudflarePagesClient, CloudflarePagesConfigStore,
   assembleProductionSiteBundle, StaticBundleSecurityError, buildDeterministicZip, inspectDeterministicZip,
   CloudflareDeploymentFailedError, CloudflareDeploymentPendingError,
@@ -18,6 +18,7 @@ import * as G from '../src/core/git/git.js';
 import { withProjectWriteLock } from '../src/core/git/project-lock.js';
 import * as locks from '../src/core/git/project-lock.js';
 import * as files from '../src/core/persistence/files.js';
+import * as worktree from '../src/core/persistence/worktree-fs.js';
 import { RecordStore, WriterLockedError } from '../src/core/persistence/index.js';
 import { makeRepo, testSandboxRunner, tmpDir } from './helpers.js';
 
@@ -210,6 +211,120 @@ async function project(client?: CloudflarePagesClient) {
   const dir = path.join(repo, 'docs', 'requirements');
   return { ctl, repo, dir, draft, revision, store, config };
 }
+
+describe('W1 R2 冻结中断后修改草稿', () => {
+  async function interruptAfterJson() {
+    const { ctl, dir, repo, store } = await project();
+    const json = path.join(dir, 'spec.v1.0.json');
+    const md = path.join(dir, 'spec.v1.0.md');
+    const write = worktree.writeWorktreeTextFile;
+    const spy = vi.spyOn(worktree, 'writeWorktreeTextFile')
+      .mockImplementationOnce(write).mockRejectedValueOnce(new Error('中断 MD 写入'));
+    await expect(ctl.freezeRequirementSpec()).rejects.toThrow('中断 MD 写入');
+    spy.mockRestore();
+    const original = await fs.readFile(json);
+    const pending = (await ctl.getRequirementDraft()).draft.step6.pendingFreeze!;
+    expect(pending.specJsonSha256).toBe(sha256Hex(original));
+    await expect(fs.stat(md)).rejects.toMatchObject({ code: 'ENOENT' });
+    return { ctl, repo, store, json, md, original, pending };
+  }
+
+  it('A1 修改草稿后一次重冻，替换旧 JSON 并补齐新 MD', async () => {
+    const { ctl, json, md } = await interruptAfterJson();
+    await ctl.saveRequirementDraft({ step1: { siteName: '林间新站' } });
+    const result = await ctl.freezeRequirementSpec();
+    expect(result.draft.step6).toMatchObject({ status: 'approved', pendingFreeze: null, frozenVersion: 'v1.0' });
+    const body = await fs.readFile(json, 'utf8');
+    const doc = await fs.readFile(md, 'utf8');
+    expect(JSON.parse(body).chapters.ch0_overview.siteName).toBe('林间新站');
+    expect(doc).toContain('林间新站');
+    expect([sha256Hex(body), sha256Hex(doc)]).toEqual([result.specJsonSha256, result.specMdSha256]);
+  });
+
+  it('A2 新意图已持久化但替换前再次中断，重开后第三次冻结仍成功', async () => {
+    const { ctl, store, repo, json, md, original, pending } = await interruptAfterJson();
+    await ctl.saveRequirementDraft({ step1: { siteName: '重开后恢复' } });
+    vi.spyOn(worktree, 'writeWorktreeTextFile').mockRejectedValueOnce(new Error('替换前中断'));
+    await expect(ctl.freezeRequirementSpec()).rejects.toThrow('替换前中断');
+    expect(await fs.readFile(json)).toEqual(original);
+    await store.close();
+    const reopened = new RequirementsStore({ projectRoot: repo, getRecordStore: () => RecordStore.open(path.join(repo, '.studio')) });
+    const next = (await reopened.getOrCreateDraft()).draft.step6.pendingFreeze!;
+    expect(next.specJsonSha256).not.toBe(pending.specJsonSha256);
+    expect(next.ownedJsonSha256s).toEqual(expect.arrayContaining([pending.specJsonSha256, next.specJsonSha256]));
+    const result = await reopened.freezeSpec();
+    expect(result.draft.step6.pendingFreeze).toBeNull();
+    expect(sha256Hex(await fs.readFile(json))).toBe(next.specJsonSha256);
+    expect(sha256Hex(await fs.readFile(md))).toBe(next.specMdSha256);
+    expect(await fs.readFile(md, 'utf8')).toContain('重开后恢复');
+  });
+
+  it('A3 用户手改一个字节后再修订，拒绝覆盖且保留原件', async () => {
+    const { ctl, json, md, original, pending } = await interruptAfterJson();
+    // 只改变一个缩进字节，JSON 语义不变也不能覆盖。
+    original.writeUInt8(0x09, original.indexOf(0x20));
+    await fs.writeFile(json, original);
+    await ctl.saveRequirementDraft({ step1: { siteName: '不得覆盖' } });
+    await expect(ctl.freezeRequirementSpec()).rejects.toBeInstanceOf(RequirementFrozenError);
+    expect(await fs.readFile(json)).toEqual(original);
+    await expect(fs.stat(md)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await ctl.getRequirementDraft()).draft.step6.pendingFreeze).toEqual(pending);
+  });
+
+  it('连续 33 次改稿并中断，两个列表保持有界，磁盘旧稿与新目标都能恢复', async () => {
+    const { ctl, json, md, original, pending } = await interruptAfterJson();
+    const { draft } = await ctl.getRequirementDraft();
+    const old = renderFrozenSpec(draft, findNoviceTemplate(draft.step4.templateId)!, { frozenAt: pending.startedAt });
+    await fs.writeFile(md, old.mdText);
+    const spy = vi.spyOn(worktree, 'writeWorktreeTextFile').mockRejectedValue(new Error('再次中断'));
+    for (let i = 1; i <= 33; i++) {
+      await ctl.saveRequirementDraft({ step1: { siteName: '重试' + i } });
+      await expect(ctl.freezeRequirementSpec()).rejects.toThrow('再次中断');
+    }
+    spy.mockRestore();
+    const last = (await ctl.getRequirementDraft()).draft.step6.pendingFreeze!;
+    expect(last.ownedJsonSha256s).toHaveLength(32);
+    expect(last.ownedMdSha256s).toHaveLength(32);
+    expect(last.ownedJsonSha256s).toEqual(expect.arrayContaining([sha256Hex(original), last.specJsonSha256]));
+    expect(last.ownedMdSha256s).toEqual(expect.arrayContaining([pending.specMdSha256, last.specMdSha256]));
+    const write = worktree.writeWorktreeTextFile;
+    vi.spyOn(worktree, 'writeWorktreeTextFile').mockImplementationOnce(write).mockRejectedValueOnce(new Error('替换 MD 前中断'));
+    await expect(ctl.freezeRequirementSpec()).rejects.toThrow('替换 MD 前中断');
+    const replaced = await fs.stat(json);
+    expect(sha256Hex(await fs.readFile(json))).toBe(last.specJsonSha256);
+    expect(sha256Hex(await fs.readFile(md))).toBe(pending.specMdSha256);
+    expect((await ctl.freezeRequirementSpec()).draft.step6.pendingFreeze).toBeNull();
+    expect((await fs.stat(json)).ino).toBe(replaced.ino);
+    expect(sha256Hex(await fs.readFile(json))).toBe(last.specJsonSha256);
+    expect(sha256Hex(await fs.readFile(md))).toBe(last.specMdSha256);
+  });
+
+  it('准备记录提交期间原位修改，拒绝替换', async () => {
+    const { ctl, json } = await interruptAfterJson();
+    await ctl.saveRequirementDraft({ step1: { siteName: '新版' } });
+    const write = files.atomicWrite;
+    vi.spyOn(files, 'atomicWrite').mockImplementationOnce(async (...args) => {
+      await write(...args);
+      await fs.writeFile(json, '用户文件');
+    });
+    await expect(ctl.freezeRequirementSpec()).rejects.toBeInstanceOf(RequirementFrozenError);
+    expect(await fs.readFile(json, 'utf8')).toBe('用户文件');
+  });
+
+  it('最后一次读取后文件掉包，写入原语按原文件身份拒绝替换', async () => {
+    const { ctl, json, original } = await interruptAfterJson();
+    await ctl.saveRequirementDraft({ step1: { siteName: '新版' } });
+    const write = worktree.writeWorktreeTextFile;
+    vi.spyOn(worktree, 'writeWorktreeTextFile').mockImplementationOnce(async (...args) => {
+      await fs.rename(json, json + '.old');
+      await fs.writeFile(json, '新文件');
+      return write(...args);
+    });
+    await expect(ctl.freezeRequirementSpec()).rejects.toBeInstanceOf(RequirementFrozenError);
+    expect(await fs.readFile(json, 'utf8')).toBe('新文件');
+    expect(await fs.readFile(json + '.old')).toEqual(original);
+  });
+});
 
 describe('W1 冻结与修订', () => {
   it.each(['json', 'md', 'both', 'git-error'])('P0-01 未知归属 %s 逐字节保留', async kind => {

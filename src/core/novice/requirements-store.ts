@@ -6,13 +6,14 @@ import {
   type CollectionDef,
   type Stored,
 } from '../persistence/index.js';
-import { createOwnedDir, readOwnedFile, verifyOwnedDir } from '../persistence/owned-dir.js';
-import { writeWorktreeTextFile } from '../persistence/worktree-fs.js';
+import { createOwnedDir, readOwnedFile, verifyOwnedDir, type OwnedDir } from '../persistence/owned-dir.js';
+import { writeWorktreeTextFile, type FileIdentity } from '../persistence/worktree-fs.js';
 import { isInsideRoot } from '../executor/path-guard.js';
 import {
   applyRequirementDraftPatch,
   buildBusinessPlanCard,
   createDefaultRequirementDraft,
+  MAX_OWNED_FREEZE_HASHES,
   renderFrozenSpec,
   RequirementDraftSchema,
   validateRequirementDraftPatch,
@@ -114,7 +115,7 @@ function computeNextFrozenVersion(draft: RequirementDraft): string {
 async function inspectFrozenTarget(
   leafDir: string,
   fileName: string,
-): Promise<{ target: string; exists: boolean }> {
+): Promise<{ target: string; identity: FileIdentity | null }> {
   if (fileName.includes('/') || fileName.includes('\\') || fileName === '.' || fileName === '..') {
     throw new RequirementPathEscapeError(`非法的冻结规格文件名：${fileName}`);
   }
@@ -127,12 +128,12 @@ async function inspectFrozenTarget(
     if (!st.isFile()) {
       throw new RequirementPathEscapeError(`拒绝写入：目标路径不是普通文件（docs/requirements/${fileName}）。`);
     }
-    if (st.nlink > 1) {
+    if (st.nlink !== 1) {
       throw new RequirementPathEscapeError(`拒绝写入：目标规格文件存在硬链接（docs/requirements/${fileName}）。`);
     }
-    return { target, exists: true };
+    return { target, identity: { dev: st.dev, ino: st.ino } };
   } catch (err) {
-    if (isEnoent(err)) return { target, exists: false };
+    if (isEnoent(err)) return { target, identity: null };
     throw err;
   }
 }
@@ -302,8 +303,10 @@ export class RequirementsStore {
       }
 
       const nextVersion = computeNextFrozenVersion(current);
-      const pending = current.step6.pendingFreeze;
-      const prior = pending?.version === nextVersion && !pending.preExistingJson && !pending.preExistingMd
+      const recorded = current.step6.pendingFreeze;
+      const pending = recorded?.version === nextVersion && !recorded.preExistingJson && !recorded.preExistingMd
+        ? recorded : null;
+      const prior = pending
         ? renderFrozenSpec(current, template, { version: nextVersion, frozenAt: pending.startedAt })
         : null;
       const resume = pending && prior && pending.specJsonSha256 === prior.specJsonSha256 &&
@@ -324,7 +327,7 @@ export class RequirementsStore {
       }
       const expectedLeafDir = path.join(realProjectRoot, 'docs', 'requirements');
 
-      let owned;
+      let owned: OwnedDir;
       try {
         owned = await createOwnedDir(realProjectRoot, path.join('docs', 'requirements'));
       } catch (err) {
@@ -337,29 +340,48 @@ export class RequirementsStore {
         throw new RequirementPathEscapeError('拒绝冻结落盘：目标目录真实路径偏离项目 docs/requirements 边界。');
       }
 
-      const targets = [
-        { name: jsonFileName, text: rendered.jsonText, hash: rendered.specJsonSha256 },
-        { name: mdFileName, text: rendered.mdText, hash: rendered.specMdSha256 },
-      ];
-      const missing = [];
       const conflict = () => new RequirementFrozenError(
         `已有规格文件无法确认为本次冻结所写，已保留原件。请核对 docs/requirements/spec.${nextVersion} 及其配套文件。`,
       );
       if (current.step6.frozenHistory.some(h => h.version === nextVersion)) throw conflict();
-      for (const item of targets) {
-        const { target, exists } = await inspectFrozenTarget(leafDir, item.name);
-        if (!exists) {
-          missing.push({ target, text: item.text });
-          continue;
+      const writes: Array<
+        | { mode: 'create'; target: string; text: string }
+        | { mode: 'replace_owned'; target: string; text: string; name: string; expectedIdentity: FileIdentity; expectedHash: string }
+      > = [];
+      const readHash = async (name: string, identity: FileIdentity) => {
+        const disk = await readOwnedFile(owned, name, { maxBytes: MAX_FROZEN_SPEC_BYTES });
+        if (disk.stat.dev !== BigInt(identity.dev) || disk.stat.ino !== BigInt(identity.ino) || disk.stat.nlink !== 1n) {
+          throw conflict();
         }
-        if (!resume) throw conflict();
-        const disk = await readOwnedFile(owned, item.name, { maxBytes: MAX_FROZEN_SPEC_BYTES });
-        if (disk.sha256 !== item.hash) throw conflict();
-      }
+        return disk.sha256;
+      };
+      const planTarget = async (name: string, text: string, hash: string, previous?: string, history: string[] = []) => {
+        const { target, identity } = await inspectFrozenTarget(leafDir, name);
+        const known = new Set(previous ? [previous, ...history] : []);
+        const keep = [hash];
+        if (!identity) {
+          writes.push({ mode: 'create', target, text });
+        } else {
+          if (!pending) throw conflict();
+          const diskHash = await readHash(name, identity);
+          if (!known.has(diskHash)) throw conflict();
+          keep.push(diskHash);
+          if (!resume || diskHash !== hash) {
+            writes.push({ mode: 'replace_owned', target, text, name, expectedIdentity: identity, expectedHash: diskHash });
+          }
+        }
+        // 替换前后都可能中断，裁剪历史时必须保留新目标和仍在磁盘上的旧内容。
+        return [...new Set([...keep, ...known])].slice(0, MAX_OWNED_FREEZE_HASHES);
+      };
+      const ownedJsonSha256s = await planTarget(jsonFileName, rendered.jsonText, rendered.specJsonSha256,
+        pending?.specJsonSha256, pending?.ownedJsonSha256s);
+      const ownedMdSha256s = await planTarget(mdFileName, rendered.mdText, rendered.specMdSha256,
+        pending?.specMdSha256, pending?.ownedMdSha256s);
 
       const intent = resume ?? {
         attemptId: RecordStore.newAttemptId(), version: nextVersion, startedAt: frozenAt,
         specJsonSha256: rendered.specJsonSha256, specMdSha256: rendered.specMdSha256,
+        ownedJsonSha256s, ownedMdSha256s,
         preExistingJson: false, preExistingMd: false,
       };
       const repo = store.repo(REQUIREMENTS_COLLECTION);
@@ -379,13 +401,21 @@ export class RequirementsStore {
         expectedRevision = prepared.revision;
       }
 
-      // 中断时保留意图与已写文件，下次核对后仅补缺件，避免按路径回删已被用户替换的文件。
+      // 先持久化两份文件的归属，再独占创建或按原身份替换。中断时不回删目标。
       try {
-        for (const item of missing) {
-          await writeWorktreeTextFile(item.target, item.text, { allowedRoots: [leafDir], createOnly: true });
+        for (const item of writes) {
+          if (item.mode === 'create') {
+            await writeWorktreeTextFile(item.target, item.text, { allowedRoots: [leafDir], createOnly: true });
+          } else {
+            // 提交意图期间用户可能原位编辑，文件身份不变也要重新验证字节。
+            if (await readHash(item.name, item.expectedIdentity) !== item.expectedHash) throw conflict();
+            await writeWorktreeTextFile(item.target, item.text, { allowedRoots: [leafDir], expectedIdentity: item.expectedIdentity });
+          }
         }
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw conflict();
+        if (err instanceof RequirementFrozenError) throw err;
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST' || code === 'IDENTITY_MISMATCH') throw conflict();
         throw new RequirementPathEscapeError(`冻结规格原子写入失败：${(err as Error).message}`);
       }
 
