@@ -77,6 +77,7 @@ export type CheckResult =
     };
 
 export interface SandboxExecRequest {
+  signal?: AbortSignal;
   cwd: string;
   argv: string[];
   /** 传给沙箱内进程的环境（已最小化；运行器只会把这些变量合并进沙箱环境） */

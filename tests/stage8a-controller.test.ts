@@ -100,7 +100,7 @@ async function startDualTestServer(): Promise<string> {
                 message: {
                   role: 'assistant',
                   content: null,
-                  tool_calls: [{ id: 'tc_ping', type: 'function', function: { name: 'PING_TOOL', arguments: '{}' } }],
+                  tool_calls: [{ id: 'tc_ping', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } }],
                 },
                 finish_reason: 'tool_calls',
               },

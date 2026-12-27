@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { startPolling } from './polling.js';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import {
   studio,
   type DiscussionPreset,
@@ -1084,12 +1085,8 @@ export function DiscussionPage({
     setModifyText((prev) => prev || next.rawRequirement);
   }, []);
 
-  const refreshView = useCallback(async () => {
-    const next = await studio().getDiscussionView(projectId, task.id);
-    syncFromView(next);
-    return next;
-  }, [projectId, task.id, syncFromView]);
-
+  const requestSeq = useRef(0);
+  const notifyTask = useEffectEvent(onTaskUpdated);
   useEffect(() => {
     setView(null);
     setReqEdits([]);
@@ -1102,34 +1099,48 @@ export function DiscussionPage({
     setBriefFormOpen(false);
     setBriefError(null);
     setActionError(null);
-    void refreshView().catch((e) => setActionError(e instanceof Error ? e.message : String(e)));
-  }, [projectId, task.id, task.request, refreshView]);
+    setBusy(false);
+    const seq = ++requestSeq.current;
+    void studio().getDiscussionView(projectId, task.id).then(next => {
+      if (seq === requestSeq.current) syncFromView(next);
+    }).catch(e => {
+      if (seq === requestSeq.current) setActionError(e instanceof Error ? e.message : String(e));
+    });
+    return () => { requestSeq.current++; };
+  }, [projectId, task.id, task.request, syncFromView]);
 
   useEffect(() => {
-    if (!view?.running) return;
-    const timer = setInterval(() => {
-      void refreshView()
-        .then((next) => {
-          if (!next.running) {
-            void studio().getTask(projectId, task.id).then(onTaskUpdated).catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
-    }, 250);
-    return () => clearInterval(timer);
-  }, [view?.running, projectId, task.id, refreshView, onTaskUpdated]);
+    if (!view?.running || busy) return;
+    return startPolling(250, async alive => {
+      const seq = ++requestSeq.current;
+      try {
+        const next = await studio().getDiscussionView(projectId, task.id);
+        if (!alive() || seq !== requestSeq.current) return;
+        const updated = !next.running ? await studio().getTask(projectId, task.id) : null;
+        if (!alive() || seq !== requestSeq.current) return;
+        syncFromView(next);
+        if (updated) notifyTask(updated);
+      } catch (e) {
+        if (alive() && seq === requestSeq.current) setActionError(e instanceof Error ? e.message : String(e));
+      }
+    });
+  }, [view?.running, busy, projectId, task.id, syncFromView]);
 
-  const runAction = async (fn: () => Promise<DiscussionView>) => {
+  const runAction = async (fn: () => Promise<DiscussionView>, after?: () => void) => {
+    const seq = ++requestSeq.current;
     setActionError(null);
     setBusy(true);
     try {
       const next = await fn();
+      if (seq !== requestSeq.current) return;
       syncFromView(next);
-      void studio().getTask(projectId, task.id).then(onTaskUpdated).catch(() => undefined);
+      after?.();
+      const updated = await studio().getTask(projectId, task.id);
+      if (seq === requestSeq.current) onTaskUpdated(updated);
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : String(e));
+      if (seq === requestSeq.current) setActionError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      if (seq === requestSeq.current) setBusy(false);
     }
   };
 
@@ -1176,12 +1187,13 @@ export function DiscussionPage({
       }}
       onSkip={() => {
         setActionError(null);
+        const seq = ++requestSeq.current;
         setBusy(true);
         void studio()
           .skipDiscussion(projectId, task.id)
-          .then(onTaskUpdated)
-          .catch((e) => setActionError(e instanceof Error ? e.message : String(e)))
-          .finally(() => setBusy(false));
+          .then(t => { if (seq === requestSeq.current) onTaskUpdated(t); })
+          .catch(e => { if (seq === requestSeq.current) setActionError(e instanceof Error ? e.message : String(e)); })
+          .finally(() => { if (seq === requestSeq.current) setBusy(false); });
       }}
       onConsent={(allow) => {
         const svc = view.pendingConsentService;
@@ -1204,27 +1216,31 @@ export function DiscussionPage({
       }}
       onApproveDecision={(decision) => {
         setActionError(null);
+        const seq = ++requestSeq.current;
         setBusy(true);
         void studio()
           .decideDiscussionApproval(projectId, task.id, decision)
           .then((res) => {
+            if (seq !== requestSeq.current) return;
             syncFromView(res.view);
             onTaskUpdated(res.task);
           })
-          .catch((e) => setActionError(e instanceof Error ? e.message : String(e)))
-          .finally(() => setBusy(false));
+          .catch(e => { if (seq === requestSeq.current) setActionError(e instanceof Error ? e.message : String(e)); })
+          .finally(() => { if (seq === requestSeq.current) setBusy(false); });
       }}
       onModifyRequirements={() => {
         setActionError(null);
+        const seq = ++requestSeq.current;
         setBusy(true);
         void studio()
           .modifyDiscussionRequirements(projectId, task.id, modifyText)
           .then((nextTask) => {
+            if (seq !== requestSeq.current) return;
             setModifyOpen(false);
             onTaskReplaced(nextTask);
           })
-          .catch((e) => setActionError(e instanceof Error ? e.message : String(e)))
-          .finally(() => setBusy(false));
+          .catch(e => { if (seq === requestSeq.current) setActionError(e instanceof Error ? e.message : String(e)); })
+          .finally(() => { if (seq === requestSeq.current) setBusy(false); });
       }}
       briefFormOpen={briefFormOpen}
       briefError={briefError}
@@ -1235,17 +1251,20 @@ export function DiscussionPage({
       onSubmitBrief={async (brief) => {
         setBriefError(null);
         setActionError(null);
+        const seq = ++requestSeq.current;
         setBusy(true);
         try {
           await studio().saveProjectBrief(projectId, brief);
+          if (seq !== requestSeq.current) return;
           const next = await studio().startDiscussion(projectId, task.id, selectedPreset);
+          if (seq !== requestSeq.current) return;
           setBriefFormOpen(false);
           syncFromView(next);
-          void studio().getTask(projectId, task.id).then(onTaskUpdated).catch(() => undefined);
+          void studio().getTask(projectId, task.id).then(t => { if (seq === requestSeq.current) onTaskUpdated(t); }).catch(() => undefined);
         } catch (e) {
-          setBriefError(e instanceof Error ? e.message : String(e));
+          if (seq === requestSeq.current) setBriefError(e instanceof Error ? e.message : String(e));
         } finally {
-          setBusy(false);
+          if (seq === requestSeq.current) setBusy(false);
         }
       }}
       plannerChatDraft={plannerChatDraft}
@@ -1255,12 +1274,10 @@ export function DiscussionPage({
       onSendChat={(target) => {
         const msg = target === 'planner' ? plannerChatDraft : reviewerChatDraft;
         if (!msg.trim()) return;
-        void runAction(async () => {
-          const updated = await studio().sendDiscussionChat(projectId, task.id, target, msg);
-          if (target === 'planner') setPlannerChatDraft('');
-          else setReviewerChatDraft('');
-          return updated;
-        });
+        void runAction(
+          () => studio().sendDiscussionChat(projectId, task.id, target, msg),
+          () => target === 'planner' ? setPlannerChatDraft('') : setReviewerChatDraft(''),
+        );
       }}
       {...(onOpenAiSettings ? { onOpenAiSettings } : {})}
     />

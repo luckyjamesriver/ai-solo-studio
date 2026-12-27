@@ -55,6 +55,12 @@ function makeCryptoVault(): SecretVault {
   };
 }
 
+function deepSeekWithTools({ body }: { body: Record<string, unknown> }) {
+  const ping = { id: 'ping', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } };
+  const message = body.tools ? { tool_calls: [ping] } : { content: 'OK' };
+  return { status: 200, body: { choices: [{ message }], model: 'deepseek-chat' } };
+}
+
 async function startMockServer(
   handler: (req: { url: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }) => { status: number; body: unknown },
 ): Promise<{ baseUrl: string; received: Array<{ url: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }> }> {
@@ -122,10 +128,7 @@ describe('AISS-AI-CHANNEL-UNIFY：统一 AI 通道池与全角色自由配置', 
     const aiSettings = new AiSettingsStore(dataDir);
 
     // 1. 接入 DeepSeek（支持 tool calling -> canThink + canExecute）
-    const dsSrv = await startMockServer(() => ({
-      status: 200,
-      body: { choices: [{ message: { content: 'OK' } }], model: 'deepseek-chat' },
-    }));
+    const dsSrv = await startMockServer(deepSeekWithTools);
     const dsSaved = await profiles.saveAndTest({
       presetId: 'deepseek',
       endpoint: dsSrv.baseUrl,
@@ -593,10 +596,7 @@ rl.on('line', (line) => {
     const profiles = new ProviderProfileStore(dataDir, vault);
     const aiSettings = new AiSettingsStore(dataDir);
 
-    const dsSrv = await startMockServer(() => ({
-      status: 200,
-      body: { choices: [{ message: { content: 'OK' } }], model: 'deepseek-chat' },
-    }));
+    const dsSrv = await startMockServer(deepSeekWithTools);
     const dsSaved = await profiles.saveAndTest({
       presetId: 'deepseek',
       endpoint: dsSrv.baseUrl,

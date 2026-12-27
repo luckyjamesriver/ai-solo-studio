@@ -378,7 +378,7 @@ describe('G1A 回归探针 2 · TaskController.modifyDiscussionRequirements 执�
                 message: {
                   role: 'assistant',
                   content: null,
-                  tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'PING', arguments: '{}' } }],
+                  tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } }],
                 },
                 finish_reason: 'tool_calls',
               },

@@ -1224,7 +1224,14 @@ export async function scaffoldNoviceSite(
         `studio(novice-demo): 生成 ${honesty.title}（${siteName}）`,
       );
     } finally {
-      await G.removeTrialWorktree(realRoot, trialPath).catch(() => undefined);
+      // removeTrialWorktree 每次都会执行 worktree prune，包括移除失败时。
+      const cleanup = () => G.removeTrialWorktree(realRoot, trialPath)
+        .catch((err: unknown) => ({ ok: false, error: String(err) }));
+      const first = await cleanup();
+      if (!first.ok) {
+        const retry = await cleanup();
+        if (!retry.ok) throw new Error(`临时站点副本清理失败（${trialPath}）：${first.error}；重试：${retry.error}`);
+      }
     }
 
     let finalAfterSha = beforeSha;

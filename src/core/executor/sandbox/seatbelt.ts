@@ -1,3 +1,4 @@
+import { onChildDrained } from '../../proc/run.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -292,6 +293,8 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       const timer = setTimeout(() => {
         try {
           child.kill('SIGKILL');
+          child.stdout?.destroy();
+          child.stderr?.destroy();
         } catch {}
         done({ available: false, reason: '独立沙箱自检超时' });
       }, 4000);
@@ -300,7 +303,7 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         stderr += c;
       });
       child.on('error', (err) => done({ available: false, reason: err.message }));
-      child.on('close', (code) => {
+      onChildDrained(child, (code) => {
         if (code === 0) done({ available: true });
         else done({ available: false, reason: stderr.trim() || `沙箱自检退出码 ${String(code)}` });
       });
@@ -308,6 +311,8 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
   }
 
   async runCommand(req: SandboxExecRequest): Promise<SandboxExecResult> {
+    const cancelled = { status: 'unavailable', reason: '已取消命令。' } as const;
+    if (req.signal?.aborted) return cancelled;
     const started = Date.now();
     const bin = await this.ensureBinaryReady();
     if (!bin.ok) return { status: 'unavailable', reason: bin.reason };
@@ -357,6 +362,7 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       ...this.extraEnv,
     };
 
+    if (req.signal?.aborted) return cancelled;
     return new Promise<SandboxExecResult>((resolve) => {
       let child: ChildProcess;
       try {
@@ -387,19 +393,24 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         settled = true;
         clearTimeout(timer);
         if (killEscalation) clearTimeout(killEscalation);
-        resolve(res);
+        req.signal?.removeEventListener('abort', abort);
+        resolve(req.signal?.aborted ? cancelled : res);
       };
 
+      const kill = () => {
+        if (child.exitCode === null && child.signalCode === null && child.kill('SIGKILL')) afterKill();
+      };
+      const abort = () => {
+        clearTimeout(timer);
+        if (killEscalation) clearTimeout(killEscalation);
+        kill();
+      };
       const timer = setTimeout(() => {
         timedOut = true;
         try {
           child.kill('SIGTERM');
         } catch {}
-        killEscalation = setTimeout(() => {
-          try {
-            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-          } catch {}
-        }, 800);
+        killEscalation = setTimeout(kill, 800);
       }, Math.max(50, req.timeoutMs));
 
       child.stdout?.setEncoding('utf8').on('data', (c: string) => {
@@ -409,7 +420,7 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         stderr = appendCap(stderr, c);
       });
       child.on('error', (err) => finish({ status: 'unavailable', reason: err.message }));
-      child.on('close', (code) => {
+      const afterKill = onChildDrained(child, (code) => {
         finish({
           status: 'ran',
           exitCode: code,
@@ -418,7 +429,9 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
           timedOut,
           durationMs: Date.now() - started,
         });
-      });
+      }, () => clearTimeout(timer));
+      req.signal?.addEventListener('abort', abort, { once: true });
+      if (req.signal?.aborted) abort();
     });
   }
 }

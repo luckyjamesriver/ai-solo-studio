@@ -393,6 +393,7 @@ export class TaskRunner extends EventEmitter {
       if (e instanceof StaleRunError) return this.load(id); // 本次运行已被取代，不改任何东西
       throw e;
     } finally {
+      this.taskSandboxes.delete(id);
       this.starting.delete(id);
       this.stopRequested.delete(id);
     }
@@ -508,15 +509,40 @@ export class TaskRunner extends EventEmitter {
       throw startErr;
     }
     this.runs.set(t.id, run);
-    let superseded = false;
+    // 同一任务仅有一个在途写入。写盘期间暂停消费，避免修改正在持久化的对象和修订号。
+    let pending: NodeJS.Timeout | undefined;
+    let writing: Promise<void> | undefined;
+    const flush = async () => {
+      if (pending) {
+        clearTimeout(pending);
+        pending = undefined;
+        writing = this.persist(t);
+      }
+      if (writing) {
+        await writing;
+        writing = undefined;
+      }
+    };
+    const schedule = () => {
+      pending ??= setTimeout(() => {
+        pending = undefined;
+        writing = this.persist(t);
+        // 异步写入失败立即中止等待中的执行体，主循环仍会接收到原始错误。
+        void writing.catch(() => run.stop()).catch(() => undefined);
+      }, 100);
+    };
     try {
       // 执行体启动期间（或启动的同一时刻）到来的停止请求：登记后立刻补发给执行体
       if (this.stopRequested.has(id)) await run.stop();
       const rule = this.opts.autoApprove ?? { autoLow: false };
 
       for await (const ev of run.events) {
+        const bufferable = ev.type === 'message' || ev.type === 'tool';
+        const firstPid = !t.execProc && run.pid;
+        if (ev.type === 'log' && !firstPid) continue;
+        if (writing || firstPid || !bufferable) await flush();
         // 执行体进程一旦启动就记下它的进程号与可执行文件名，供启动核对判断它是否仍在运行
-        if (!t.execProc && run.pid) t.execProc = await recordProcess(run.pid, this.opts.processProbe);
+        if (firstPid) t.execProc = await recordProcess(firstPid, this.opts.processProbe);
         if (ev.type === 'message') this.log(t, 'message', ev.text, ev.source);
         else if (ev.type === 'isolation') {
           if (ev.info.permissions) t.effectivePermissions = ev.info.permissions; // 以启动后核验得到的实际生效权限为准
@@ -535,38 +561,32 @@ export class TaskRunner extends EventEmitter {
           const risk = assess(ev.request, t.worktree.path);
           if (canAutoApprove(risk, rule)) {
             this.log(t, 'permission', `自动允许（低风险）：${ev.request.description}`);
+            await this.persist(t);
             await run.respond(ev.request.id, 'allow');
           } else {
             this.log(t, 'permission', `等待你决定：${ev.request.description}`);
+            await this.persist(t);
             this.emit('permission', { taskId: t.id, request: ev.request, risk } satisfies PendingPermission);
           }
+          continue;
         } else if (ev.type === 'exit') {
           t.exit = ev.outcome;
           t.denied = ev.denied?.length ? ev.denied : liveDenied;
           t.deniedAcks = t.denied.map(() => false);
         }
-        try {
-          await this.persist(t);
-        } catch (e) {
-          if (e instanceof StaleRunError) {
-            // 这次运行已被取代（任务已经重新开工）：不能再写入，停掉它
-            superseded = true;
-            await run.stop().catch(() => undefined);
-            return t;
-          }
-          // 任何其他写盘失败（磁盘满 ENOSPC、锁丢失等）：交由外层 catch 统一停掉执行体并抛出
-          throw e;
-        }
+        if (bufferable && !firstPid) schedule();
+        else await this.persist(t);
       }
+      await flush();
     } catch (err) {
       await run.stop().catch(() => undefined);
+      await flush();
       throw err;
     } finally {
       if (this.runs.get(t.id) === run) {
         this.runs.delete(t.id);
       }
     }
-    if (superseded) return t;
 
     const o = t.exit ?? { kind: 'spawn_error', message: '执行体未报告结束状态' };
     t.exit = o;
@@ -1516,6 +1536,7 @@ export class TaskRunner extends EventEmitter {
     return true;
   }
   private leave(id: string): void {
+    this.taskSandboxes.delete(id);
     this.busy.delete(id);
   }
   private busyFail(): OpFail {

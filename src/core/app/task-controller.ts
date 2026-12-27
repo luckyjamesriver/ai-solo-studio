@@ -414,8 +414,11 @@ export class TaskController {
     return this.hasActiveTaskOperations();
   }
 
-  private async view(t: Task): Promise<TaskView> {
-    const scripts = Object.keys(await detectScripts(this.o.repo)) as ('build' | 'test')[];
+  private async view(t: Task, batch?: {
+    scripts: ('build' | 'test')[];
+    executors?: VerifiedExecutorOption[];
+  }): Promise<TaskView> {
+    const scripts = batch?.scripts ?? Object.keys(await detectScripts(this.o.repo)) as ('build' | 'test')[];
     const running = this.active.has(t.id) || t.state === 'running';
     const stoppedOrFailed =
       ['stopped', 'timed_out', 'exec_failed'].includes(t.state) ||
@@ -428,7 +431,7 @@ export class TaskController {
       : undefined;
     const availableExecutors =
       EDITABLE.includes(t.state) && this.o.getVerifiedExecutors
-        ? await this.o.getVerifiedExecutors().catch(() => undefined)
+        ? batch ? batch.executors : await this.o.getVerifiedExecutors().catch(() => undefined)
         : undefined;
     const v = buildTaskView(t, {
       scripts,
@@ -458,7 +461,13 @@ export class TaskController {
   async list(): Promise<{ tasks: TaskView[]; preferredMode: ModePreference }> {
     await this.ready(); // 启动核对在第一次使用前完成，列表里才会看到“已核对”
     const tasks = await this.r().store.list();
-    return { tasks: await Promise.all(tasks.map((t) => this.view(t))), preferredMode: await this.preferredMode() };
+    const [scripts, executors, preferredMode] = await Promise.all([
+      tasks.length ? detectScripts(this.o.repo) : {},
+      tasks.some(t => EDITABLE.includes(t.state)) ? this.o.getVerifiedExecutors?.().catch(() => undefined) : undefined,
+      this.preferredMode(),
+    ]);
+    const batch = { scripts: Object.keys(scripts) as ('build' | 'test')[], executors };
+    return { tasks: await Promise.all(tasks.map(t => this.view(t, batch))), preferredMode };
   }
 
   private async resolveDefaultInitialExecutor(

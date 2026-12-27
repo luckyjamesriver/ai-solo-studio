@@ -9,6 +9,20 @@ import * as G from '../src/core/git/git.js';
 import { buildBusinessPlanCard, findNoviceTemplate, synthesizeProductionAppJs } from '../src/core/novice/index.js';
 import { RecordStore } from '../src/core/persistence/index.js';
 import { makeRepo, testSandboxRunner, tmpDir } from './helpers.js';
+import { DemoStore, DemoScaffoldFileConflictError } from '../src/core/novice/index.js';
+import { DemoConflictCard, PIN_SELECTOR_PRESETS, NoviceDemoPage } from '../src/renderer/NoviceDemoPage.js';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { NoviceDemoStateView } from '../src/core/novice/index.js';
+import { testProviderConnection, callProviderModel } from '../src/core/executor/api/client.js';
+import { run } from '../src/core/proc/run.js';
+import { Channel } from '../src/core/executor/channel.js';
+import { ApiAgentExecutor } from '../src/core/executor/adapters/api-agent.js';
+import { CodexExecutor } from '../src/core/executor/adapters/codex.js';
+import { SeatbeltSandboxRunner } from '../src/core/executor/sandbox/seatbelt.js';
+import { TaskRunner } from '../src/core/task/runner.js';
+import * as scripts from '../src/core/checks/scripts.js';
+import { startPolling } from '../src/renderer/polling.js';
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -94,11 +108,6 @@ describe('A 站点升级与发布', () => {
   });
 });
 
-import { DemoStore, DemoScaffoldFileConflictError } from '../src/core/novice/index.js';
-import { DemoConflictCard, PIN_SELECTOR_PRESETS, NoviceDemoPage } from '../src/renderer/NoviceDemoPage.js';
-import { createElement } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
-import type { NoviceDemoStateView } from '../src/core/novice/index.js';
 
 function page(initialState: NoviceDemoStateView) {
   const noop = () => {};
@@ -170,4 +179,179 @@ describe('B 批注与修订', () => {
       if (value.startsWith('#')) expect(html).toContain('id="' + value.slice(1) + '"');
     }
   });
+});
+
+
+const model = { protocol: 'openai_compat', model: 'test', endpoint: 'https://model.invalid', secret: 'test' } as const;
+function response(name?: string, args: object = { note: 'ok' }) {
+  const message = name ? { tool_calls: [{ id: 'probe', type: 'function', function: { name, arguments: JSON.stringify(args) } }] }
+    : { content: 'OK' };
+  return Response.json({ choices: [{ message }], usage: { prompt_tokens: 500, completion_tokens: 500 } });
+}
+describe('C 计费、执行和生命周期', () => {
+  it.each([undefined, 'wrong_tool', 'ping_workspace'])('P1-08 按实际调用判断能力 %s', async name => {
+    const result = await testProviderConnection({ ...model, fetchImpl: async (_, init) =>
+      response(JSON.parse(String(init?.body)).tools ? name : undefined) });
+    expect(result).toMatchObject({ ok: true, toolCallingSupported: name === 'ping_workspace' });
+  });
+  it.each(['response', 'record'])('P1-09 在 %s 取消仍记录实际返回用量', async phase => {
+    const ac = new AbortController();
+    const recordUsage = vi.fn(async () => { if (phase === 'record') ac.abort(); });
+    const result = await callProviderModel({
+      ...model, messages: [{ role: 'user', content: 'hello' }], signal: ac.signal,
+      fetchImpl: async () => { if (phase === 'response') ac.abort(); return response(); },
+      budgetGuard: { checkBeforeRequest: async () => ({ allowed: true }), recordUsage },
+    });
+    expect(recordUsage).toHaveBeenCalledExactlyOnceWith({ requests: 1, estimatedCostCny: 0.005 });
+    expect(result).toEqual({ ok: false, category: 'network_error', message: '请求已手动取消。' });
+  });
+
+  it('§4.1 孙进程继承管道不拖住主进程退出', async () => {
+    const code = "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},2500)'],{stdio:'inherit'}).unref();console.log('done')";
+    const result = await run(process.execPath, ['-e', code], { cwd: process.cwd(), timeoutMs: 1200 });
+    expect(result.stdout.trim()).toBe('done');
+    expect(result.outcome).toEqual({ kind: 'exited', code: 0 });
+    expect(result.durationMs).toBeLessThan(1100);
+  });
+  it.runIf(process.platform === 'darwin')('§4.1 实际 Seatbelt 执行睡眠命令时立即取消', async () => {
+    const ac = new AbortController();
+    const runner = new SeatbeltSandboxRunner();
+    const cwd = await tmpDir('w2-sandbox-');
+    dirs.push(cwd);
+    const started = Date.now();
+    const result = runner.runCommand({ cwd, env: {}, argv: ['/bin/sleep', '3'], timeoutMs: 4500, signal: ac.signal });
+    setTimeout(() => ac.abort(), 150);
+    expect(await result).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('取消') });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+  it('§4.1 Codex 临时配置进程也响应取消', async () => {
+    const ac = new AbortController();
+    const ex = new CodexExecutor({ command: process.execPath, prefixArgs: ['-e', 'setTimeout(()=>{},2500)', '--'] });
+    const started = Date.now();
+    const pending = ex.sandboxRunner.runCommand({ cwd: process.cwd(), argv: ['node', '-v'], env: {}, timeoutMs: 5000, signal: ac.signal });
+    setTimeout(() => ac.abort(), 100);
+    expect(await pending).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('取消') });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+  it('§4.1 API stop 直达正在运行的命令', async () => {
+    const cwd = await tmpDir('w2-api-');
+    dirs.push(cwd);
+    let signal: AbortSignal | undefined;
+    const executor = new ApiAgentExecutor({
+      ...model, id: 'api:test', presetId: 'deepseek', displayName: 'test', getSecret: async () => 'test',
+      fetchImpl: async () => response('run_command', { command: 'node', args: ['-v'] }),
+      sandboxRunner: { runCommand: async req => {
+        signal = req.signal;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 1200);
+          signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+          void job.stop();
+        });
+        return { status: 'unavailable', reason: '取消' };
+      } },
+    });
+    const job = executor.start({ cwd, prompt: '测试命令' });
+    const events = [];
+    for await (const event of job.events) events.push(event);
+    expect(signal?.aborted).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: 'exit', outcome: { kind: 'stopped' } });
+    expect(job.events).toBeInstanceOf(Channel);
+  });
+
+  it('§4.1 移除临时工作树失败时重试，连续失败明确报告', async () => {
+    const { ctl } = await project();
+    const remove = vi.spyOn(G, 'removeTrialWorktree').mockResolvedValueOnce({ ok: false, error: 'busy' });
+    await ctl.demoBootstrap();
+    expect(remove).toHaveBeenCalledTimes(2);
+    remove.mockResolvedValue({ ok: false, error: 'busy' });
+    await expect(ctl.demoBootstrap()).rejects.toThrow(/busy/);
+  });
+  it('§4.2 关闭后不入队，缓冲区中已有值不丢失', async () => {
+    const channel = new Channel<number | undefined>();
+    channel.push(undefined);
+    channel.push(1);
+    channel.close();
+    channel.push(2);
+    const received = [];
+    for await (const item of channel) received.push(item);
+    expect(received).toEqual([undefined, 1]);
+  });
+  it('§4.2 仅合并相邻同流日志，保持控制事件顺序', async () => {
+    const ch = new Channel<{ type: string; stream?: string; text?: string }>();
+    for (let i = 0; i < 100; ++i) ch.push({ type: 'log', stream: 'stdout', text: 'a' });
+    ch.push({ type: 'log', stream: 'stderr', text: 'b' });
+    ch.push({ type: 'blocked' });
+    ch.push({ type: 'log', stream: 'stderr', text: 'c' });
+    ch.close();
+    const events = [];
+    for await (const event of ch) events.push(event);
+    expect(events.map(e => e.text ?? e.type)).toEqual(['a'.repeat(100), 'b', 'blocked', 'c']);
+  });
+
+  it('§4.2 高频消息按序合并落盘，运行结束释放沙箱', async () => {
+    const repo = await makeRepo({ 'a.txt': 'a' });
+    dirs.push(repo);
+    const texts = Array.from({ length: 50 }, (_, i) => '消息' + i);
+    const runner = new TaskRunner({ repo, executor: new FakeExecutor([
+      ...texts.map(text => ({ do: 'say' as const, text })),
+      { do: 'write', path: 'a.txt', content: 'b', ask: true }, { do: 'exit', code: 0 },
+    ]), sandboxRunner: testSandboxRunner() });
+    const task = await runner.create('检查');
+    await runner.setPlan(task.id, { goal: '检查', inScope: [], outOfScope: [], risks: [], irreversible: [], criteria: [] });
+    await runner.approve(task.id);
+    const save = vi.spyOn(runner.store, 'save');
+    const approval = new Promise<string>(resolve => runner.once('permission', e => resolve(e.request.id)));
+    const running = runner.start(task.id);
+    const requestId = await approval;
+    const before = await runner.store.get(task.id);
+    await runner.respond(task.id, requestId, 'allow');
+    await running;
+    expect(before?.timeline.at(-1)?.kind).toBe('permission');
+    expect(before?.timeline.filter(t => t.kind === 'message').map(t => t.text)).toEqual(texts);
+    const disk = await runner.store.get(task.id);
+    expect(disk?.timeline.filter(t => t.kind === 'message').map(t => t.text)).toEqual(texts);
+    expect(disk?.timeline.some(t => t.kind === 'tool')).toBe(true);
+    expect.soft(save.mock.calls.length).toBeLessThan(20);
+    expect(runner['taskSandboxes'].size).toBe(0);
+  });
+  it('§4.2 列表每批只读一次脚本和可用执行体', async () => {
+    const { repo } = await project();
+    const data = await tmpDir('w2-list-');
+    dirs.push(data);
+    const getVerifiedExecutors = vi.fn(async () => []);
+    const ctl = new TaskController({ repo, prefs: new TaskPrefs(data), pickDirectory: async () => null,
+      makeExecutor: () => new FakeExecutor([]), getVerifiedExecutors });
+    await ctl.create('一');
+    await ctl.create('二');
+    getVerifiedExecutors.mockClear();
+    const detect = vi.spyOn(scripts, 'detectScripts');
+    expect((await ctl.list()).tasks).toHaveLength(2);
+    expect.soft(detect).toHaveBeenCalledTimes(1);
+    expect(getVerifiedExecutors).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('§4.2 慢请求不重叠，卸载使迟到结果失效且不再调度', async () => {
+  vi.useFakeTimers();
+  try {
+    const writes: number[] = [];
+    let release!: () => void;
+    const read = vi.fn(async (alive: () => boolean) => {
+      await new Promise<void>(resolve => { release = resolve; });
+      if (alive()) writes.push(1);
+    });
+    const stop = startPolling(250, read);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(read).toHaveBeenCalledTimes(1);
+    release();
+    await vi.advanceTimersByTimeAsync(251);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+    release();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(writes).toEqual([1]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

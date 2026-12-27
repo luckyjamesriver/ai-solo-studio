@@ -45,6 +45,12 @@ interface ReqLog {
   body: Record<string, unknown>;
 }
 
+function openAiProbe(req: ReqLog) {
+  const ping = { id: 'ping', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } };
+  const message = req.body.tools ? { role: 'assistant', tool_calls: [ping] } : { role: 'assistant', content: 'OK' };
+  return { status: 200, body: { choices: [{ message, finish_reason: req.body.tools ? 'tool_calls' : 'stop' }] } };
+}
+
 async function startMockHttp(
   handler: (req: ReqLog) => { status: number; body: unknown },
 ): Promise<{ endpoint: string; logs: ReqLog[] }> {
@@ -117,7 +123,7 @@ describe('阶段 8A 提交① · 主流 AI API 目录、三协议测试与加密
       if (req.headers.authorization !== 'Bearer sk-ds-secret-123456') {
         return { status: 401, body: { error: { type: 'authentication_error', message: 'invalid api key' } } };
       }
-      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] } };
+      return openAiProbe(req);
     });
 
     const models = await fetchProviderModels({ protocol: 'openai_compat', endpoint: openaiMock.endpoint, secret: 'sk-ds-secret-123456' });
@@ -137,7 +143,9 @@ describe('阶段 8A 提交① · 主流 AI API 目录、三协议测试与加密
     const claudeMock = await startMockHttp((req) => {
       expect(req.headers['x-api-key']).toBe('sk-ant-test-9999');
       expect(req.url).toBe('/v1/messages');
-      return { status: 200, body: { id: 'm1', type: 'message', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' } };
+      return { status: 200, body: { id: 'm1', type: 'message', content: req.body.tools
+        ? [{ type: 'tool_use', id: 'ping', name: 'ping_workspace', input: { note: 'ok' } }]
+        : [{ type: 'text', text: 'ok' }], stop_reason: req.body.tools ? 'tool_use' : 'end_turn' } };
     });
     expect(
       await testProviderConnection({
@@ -155,7 +163,8 @@ describe('阶段 8A 提交① · 主流 AI API 目录、三协议测试与加密
       }
       expect(req.headers['x-goog-api-key']).toBe('AIzaTestSecret12345');
       expect(req.url).toBe('/v1beta/models/gemini-3.8-flash:generateContent');
-      return { status: 200, body: { candidates: [{ content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] } };
+      return { status: 200, body: { candidates: [{ content: { parts: req.body.tools
+        ? [{ functionCall: { name: 'ping_workspace', args: { note: 'ok' } } }] : [{ text: 'OK' }] }, finishReason: 'STOP' }] } };
     });
     expect(
       await fetchProviderModels({ protocol: 'gemini', endpoint: `${geminiMock.endpoint}/v1beta`, secret: 'AIzaTestSecret12345' }),
@@ -197,7 +206,7 @@ describe('阶段 8A 提交① · 主流 AI API 目录、三协议测试与加密
       if (req.body.model === 'deepseek-no-tools' && Array.isArray(req.body.tools)) {
         return { status: 400, body: { error: { message: 'Model does not support tools' } } };
       }
-      return { status: 200, body: { choices: [{ message: { role: 'assistant', content: 'OK' } }] } };
+      return openAiProbe(req);
     });
 
     // 1. safeStorage 不可用时绝不落盘明文
@@ -270,10 +279,7 @@ describe('阶段 8A 提交① · 主流 AI API 目录、三协议测试与加密
     }
 
     // 5. 本地 Ollama 无需密钥也能测通并成为可用执行者
-    const ollamaMock = await startMockHttp(() => ({
-      status: 200,
-      body: { choices: [{ message: { role: 'assistant', content: 'OK' } }] },
-    }));
+    const ollamaMock = await startMockHttp(openAiProbe);
     const localSaved = await store.saveAndTest({
       presetId: 'ollama',
       endpoint: ollamaMock.endpoint,
