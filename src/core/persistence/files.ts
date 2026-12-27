@@ -30,7 +30,12 @@ export async function appendLineDurable(file: string, line: string): Promise<voi
   await fs.mkdir(path.dirname(file), { recursive: true });
   const fh = await fs.open(file, 'a');
   try {
-    await fh.write(`${line}\n`);
+    const buf = Buffer.from(`${line}\n`, 'utf8');
+    for (let offset = 0; offset < buf.byteLength;) {
+      const { bytesWritten } = await fh.write(buf, offset, buf.byteLength - offset);
+      if (bytesWritten <= 0) throw new Error('追加事件日志短写，写入未取得进展。');
+      offset += bytesWritten;
+    }
     await fh.sync();
   } finally {
     await fh.close();
@@ -43,9 +48,15 @@ export async function appendText(file: string, text: string): Promise<void> {
   await fs.appendFile(file, text);
 }
 
-/** 截断到指定字节数（日志末行不完整时使用）。 */
+/** 只截断已核对的未提交日志尾部，并确保持久化。 */
 export async function truncateTo(file: string, size: number): Promise<void> {
-  await fs.truncate(file, size);
+  const fh = await fs.open(file, 'r+');
+  try {
+    await fh.truncate(size);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
 }
 
 /** 如果文件里还没有这一行，就原子地加上（例如 .git/info/exclude）；已有则什么都不做。返回是否改动。 */

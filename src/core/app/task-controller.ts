@@ -407,7 +407,7 @@ export class TaskController {
 
   /** 是否仍有任务在施工、讨论、Demo/发布流水线或保存/撤销/放弃等独占操作中（用于阻止关闭项目）。 */
   async hasRunningTasks(): Promise<boolean> {
-    if (this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
+    if (this.requirements?.hasActiveOperations() || this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
     if (await isProjectWriteLocked(this.o.repo)) return true;
     return this.hasActiveTaskOperations();
   }

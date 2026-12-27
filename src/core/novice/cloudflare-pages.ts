@@ -90,13 +90,10 @@ export interface CloudflareDeployResult {
   deploymentOutcome: CloudflareDeploymentOutcome;
 }
 
-export interface CloudflareRollbackResult {
-  deploymentId: string;
-  deploymentDomain: string;
-  projectName: string;
-}
+export type CloudflareRollbackResult = CloudflareDeployResult;
 
 interface StoredCloudflareConfig {
+  cipherB64: string | null;
   accountId: string;
   projectName: string;
   hasToken: boolean;
@@ -188,6 +185,8 @@ interface CloudflareDeploymentStagePayload {
 }
 
 interface CloudflareDeploymentPayload {
+  environment?: string;
+  is_skipped?: boolean;
   id?: string;
   url?: string;
   aliases?: string[];
@@ -212,17 +211,21 @@ function normalizeStageStatus(raw: unknown): CloudflareDeploymentStageStatus {
   return 'unknown';
 }
 
-function evaluateDeploymentPayload(payload: CloudflareDeploymentPayload | undefined): {
+function evaluateProductionDeploymentPayload(payload: CloudflareDeploymentPayload | undefined): {
   outcome: 'succeeded' | 'failed' | 'in_progress' | 'accepted';
   stageName: string;
   stageStatus: CloudflareDeploymentStageStatus;
 } {
+  if ((typeof payload?.environment === 'string' && payload.environment.trim().toLowerCase() !== 'production') ||
+      payload?.is_skipped === true) {
+    return { outcome: 'failed', stageName: payload.is_skipped ? 'skipped' : 'non-production', stageStatus: 'failure' };
+  }
   const stages = Array.isArray(payload?.stages) ? payload.stages : [];
   const latest = payload?.latest_stage;
 
   // 1. 任何阶段或 latest_stage 出现 failure / canceled 立即判定失败
   const latestStatus = normalizeStageStatus(latest?.status);
-  const latestName = (typeof latest?.name === 'string' && latest.name.trim()) || 'deploy';
+  const latestName = (typeof latest?.name === 'string' && latest.name.trim()) || 'unknown';
   if (latestStatus === 'failure' || latestStatus === 'canceled') {
     return { outcome: 'failed', stageName: latestName, stageStatus: latestStatus };
   }
@@ -237,33 +240,17 @@ function evaluateDeploymentPayload(payload: CloudflareDeploymentPayload | undefi
     }
   }
 
-  // 2. 只有明确确认 deploy 阶段（或未提供阶段名时的 latest_stage）为 success，且 stages 中 deploy 阶段已成功，才算正式上线成功
-  const deployStage = stages.find((st) => st?.name?.trim().toLowerCase() === 'deploy');
-  if (deployStage) {
-    const ds = normalizeStageStatus(deployStage.status);
-    if (ds === 'success') {
-      return { outcome: 'succeeded', stageName: 'deploy', stageStatus: 'success' };
-    }
-    if (ds === 'active' || ds === 'idle' || ds === 'queued') {
-      return { outcome: 'in_progress', stageName: 'deploy', stageStatus: ds };
-    }
-    return { outcome: 'accepted', stageName: 'deploy', stageStatus: ds };
+  // 只有缺少阶段列表时才允许用 latest_stage 证明部署成功。
+  const deploy = Array.isArray(payload?.stages)
+    ? stages.find(st => typeof st?.name === 'string' && st.name.trim().toLowerCase() === 'deploy')
+    : latestName.toLowerCase() === 'deploy' ? latest : undefined;
+  const status = normalizeStageStatus(deploy?.status ?? latest?.status);
+  const name = deploy ? 'deploy' : latestName;
+  if (deploy && normalizeStageStatus(deploy.status) === 'success') {
+    return { outcome: 'succeeded', stageName: 'deploy', stageStatus: 'success' };
   }
-
-  if (latestStatus === 'success') {
-    const lowerName = latestName.toLowerCase();
-    if (lowerName === 'deploy' || !latest?.name) {
-      return { outcome: 'succeeded', stageName: latestName, stageStatus: 'success' };
-    }
-    // 前置阶段（如 queued / initialize / clone_repo / build）成功不代表生产已上线
-    return { outcome: 'in_progress', stageName: latestName, stageStatus: 'active' };
-  }
-
-  if (latestStatus === 'active' || latestStatus === 'idle' || latestStatus === 'queued') {
-    return { outcome: 'in_progress', stageName: latestName, stageStatus: latestStatus };
-  }
-
-  return { outcome: 'accepted', stageName: latestName, stageStatus: 'unknown' };
+  const running = status === 'active' || status === 'idle' || status === 'queued';
+  return { outcome: running ? 'in_progress' : 'accepted', stageName: name, stageStatus: status };
 }
 
 /**
@@ -568,54 +555,38 @@ export class CloudflarePagesClient {
       throw new Error('Cloudflare Pages 返回了格式异常的部署编号。');
     }
 
-    let latestPayload: CloudflareDeploymentPayload = res.data.result;
-    let evaluation = evaluateDeploymentPayload(latestPayload);
+    return this.waitForProduction(creds, deploymentId, res.data.result, project.subdomain, [uploadJwt]);
+  }
 
-    // 若接口已返回失败或取消，立即拒绝登记成功
+  private async waitForProduction(
+    creds: CloudflareCredentials,
+    deploymentId: string,
+    payload: CloudflareDeploymentPayload,
+    fallbackDomain: string,
+    extraSecrets: string[] = [],
+  ): Promise<CloudflareDeployResult> {
+    let evaluation = evaluateProductionDeploymentPayload(payload);
+    for (let attempt = 0; attempt < this.maxPollAttempts &&
+         (evaluation.outcome === 'accepted' || evaluation.outcome === 'in_progress'); attempt++) {
+      if (this.pollIntervalMs > 0) await new Promise(resolve => setTimeout(resolve, this.pollIntervalMs));
+      const res = await this.requestJson<CloudflareDeploymentPayload>(
+        `/accounts/${creds.accountId}/pages/projects/${creds.projectName}/deployments/${deploymentId}`,
+        creds.apiToken, { method: 'GET' }, extraSecrets,
+      ).catch(() => null);
+      if (!res || res.status < 200 || res.status >= 300 || res.data.success !== true ||
+          !res.data.result || res.data.result.id !== deploymentId) break;
+      payload = res.data.result;
+      evaluation = evaluateProductionDeploymentPayload(payload);
+    }
     if (evaluation.outcome === 'failed') {
       throw new CloudflareDeploymentFailedError(
-        `Cloudflare Pages 部署失败（部署编号 ${deploymentId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}），未登记为成功发布版本。`,
-        deploymentId,
-        evaluation.stageName,
-        evaluation.stageStatus,
+        `Cloudflare Pages 生产部署失败（编号 ${deploymentId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}）。`,
+        deploymentId, evaluation.stageName, evaluation.stageStatus,
       );
     }
-
-    // 若尚未确认上线成功（active / idle / queued / accepted），轮询官方部署状态接口等待进入终态
-    if (evaluation.outcome !== 'succeeded' && this.maxPollAttempts > 0) {
-      for (let attempt = 0; attempt < this.maxPollAttempts; attempt++) {
-        if (this.pollIntervalMs > 0) {
-          await new Promise((r) => setTimeout(r, this.pollIntervalMs));
-        }
-        const statusRes = await this.requestJson<CloudflareDeploymentPayload>(
-          `/accounts/${creds.accountId}/pages/projects/${creds.projectName}/deployments/${deploymentId}`,
-          creds.apiToken,
-          { method: 'GET' },
-          [uploadJwt],
-        ).catch(() => null);
-        if (!statusRes || statusRes.status < 200 || statusRes.status >= 300 || statusRes.data.success !== true || !statusRes.data.result) {
-          break;
-        }
-        latestPayload = statusRes.data.result;
-        evaluation = evaluateDeploymentPayload(latestPayload);
-        if (evaluation.outcome === 'failed') {
-          throw new CloudflareDeploymentFailedError(
-            `Cloudflare Pages 部署失败（部署编号 ${deploymentId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}），未登记为成功发布版本。`,
-            deploymentId,
-            evaluation.stageName,
-            evaluation.stageStatus,
-          );
-        }
-        if (evaluation.outcome === 'succeeded') {
-          break;
-        }
-      }
-    }
-
-    const deploymentDomain = extractSafeHostname(latestPayload.url, project.subdomain);
     return {
       deploymentId,
-      deploymentDomain,
+      deploymentDomain: extractSafeHostname(payload.url, fallbackDomain),
       projectName: creds.projectName,
       stageName: evaluation.stageName,
       stageStatus: evaluation.stageStatus,
@@ -647,37 +618,29 @@ export class CloudflarePagesClient {
       );
     }
 
-    const activeId = res.data.result?.id?.trim() || cleanId;
+    const activeId = res.data.result?.id?.trim();
+    if (!activeId) {
+      const evaluation = evaluateProductionDeploymentPayload(res.data.result);
+      if (evaluation.outcome === 'failed') {
+        throw new CloudflareDeploymentFailedError('Cloudflare Pages 生产回滚失败。', cleanId,
+          evaluation.stageName, evaluation.stageStatus);
+      }
+      // 没有回滚操作对应的部署编号时，查询旧部署会误用它此前的成功。
+      return {
+        deploymentId: cleanId, deploymentDomain: `${creds.projectName}.pages.dev`, projectName: creds.projectName,
+        deploymentOutcome: 'accepted', stageName: 'unknown', stageStatus: 'unknown',
+      };
+    }
     if (!CLOUDFLARE_DEPLOYMENT_ID_RE.test(activeId)) {
       throw new Error('Cloudflare Pages 回滚响应包含非法的部署编号。');
     }
-    if (res.data.result) {
-      const evaluation = evaluateDeploymentPayload(res.data.result);
-      if (evaluation.outcome === 'failed') {
-        throw new CloudflareDeploymentFailedError(
-          `Cloudflare Pages 部署回滚失败（部署编号 ${activeId}，阶段 ${evaluation.stageName}，状态 ${evaluation.stageStatus}）。`,
-          activeId,
-          evaluation.stageName,
-          evaluation.stageStatus,
-        );
-      }
-    }
-    const deploymentDomain = extractSafeHostname(
-      res.data.result?.url,
-      `${creds.projectName}.pages.dev`,
-    );
-    return {
-      deploymentId: activeId,
-      deploymentDomain,
-      projectName: creds.projectName,
-    };
+    return this.waitForProduction(creds, activeId, res.data.result!, `${creds.projectName}.pages.dev`);
   }
 }
 
 /**
  * 应用级 Cloudflare Pages 加密凭证仓库（存放在 `userData` AppStore，绝不落盘至项目 `.studio/` 或 Git）：
- * - 密钥密文单独存放在 `cloudflare-pages-secret`，强制要求主进程 `SecretVault`（Electron `safeStorage`）可用；
- * - 写操作经内部串行门控（gate）保护，防止双记录并发写入错位；
+ * - 账户、项目与密文作为同一记录提交；旧版独立密文仅迁移时读取。
  * - 对外仅暴露 `hasToken`、`tokenLast4`、`accountId`、`projectName` 等脱敏元数据。
  */
 export class CloudflarePagesConfigStore {
@@ -711,7 +674,15 @@ export class CloudflarePagesConfigStore {
     if (!CLOUDFLARE_ACCOUNT_ID_RE.test(accountId) || !CLOUDFLARE_PROJECT_NAME_RE.test(projectName)) {
       return null;
     }
+    let cipherB64 = typeof raw.cipherB64 === 'string' ? raw.cipherB64 : null;
+    if (raw.hasToken === true && !Object.hasOwn(raw, 'cipherB64')) {
+      const legacy = await this.app.read(CF_SECRET_RECORD_ID);
+      if (typeof legacy?.cipherB64 === 'string' && legacy.updatedAt === raw.updatedAt) {
+        cipherB64 = legacy.cipherB64;
+      }
+    }
     return {
+      cipherB64,
       accountId,
       projectName,
       hasToken: raw.hasToken === true,
@@ -721,15 +692,15 @@ export class CloudflarePagesConfigStore {
     };
   }
 
-  private async readCipher(): Promise<string | null> {
-    const raw = await this.app.read(CF_SECRET_RECORD_ID);
-    return typeof raw?.cipherB64 === 'string' && raw.cipherB64 ? raw.cipherB64 : null;
+  private async retireLegacyCipher(now: string): Promise<void> {
+    if ((await this.app.read(CF_SECRET_RECORD_ID))?.cipherB64) {
+      await this.app.update(CF_SECRET_RECORD_ID, {}, () => ({ clearedAt: now }), 'cloudflare-secret-clear');
+    }
   }
 
   async getView(): Promise<CloudflareConfigView> {
-    const [cfg, cipher, vaultAvail] = await Promise.all([
+    const [cfg, vaultAvail] = await Promise.all([
       this.readStoredConfig(),
-      this.readCipher(),
       this.vault.isAvailable(),
     ]);
     if (!cfg) {
@@ -744,7 +715,7 @@ export class CloudflarePagesConfigStore {
         unavailableReason: vaultAvail.ok ? null : (vaultAvail.reason ?? '系统安全加密存储不可用。'),
       };
     }
-    const hasToken = cfg.hasToken && Boolean(cipher);
+    const hasToken = cfg.hasToken && Boolean(cfg.cipherB64);
     const configured = hasToken && Boolean(cfg.accountId) && Boolean(cfg.projectName);
     const available = configured && vaultAvail.ok;
     let unavailableReason: string | null = null;
@@ -765,12 +736,11 @@ export class CloudflarePagesConfigStore {
 
   /** 仅主进程与 PublishStore 内部按需即时解密凭证，严禁通过 IPC 返回渲染层。 */
   async getCredentials(projectNameOverride?: string): Promise<CloudflareCredentials> {
-    const [cfg, cipher, vaultAvail] = await Promise.all([
+    const [cfg, vaultAvail] = await Promise.all([
       this.readStoredConfig(),
-      this.readCipher(),
       this.vault.isAvailable(),
     ]);
-    if (!cfg || !cfg.hasToken || !cipher) {
+    if (!cfg || !cfg.hasToken || !cfg.cipherB64) {
       throw new Error('尚未配置 Cloudflare Pages 部署凭证，请先填写 Account ID、项目名与 API Token。');
     }
     if (!vaultAvail.ok) {
@@ -778,7 +748,7 @@ export class CloudflarePagesConfigStore {
     }
     let apiToken: string;
     try {
-      apiToken = (await this.vault.decrypt(cipher)).trim();
+      apiToken = (await this.vault.decrypt(cfg.cipherB64)).trim();
     } catch {
       throw new Error('Cloudflare API Token 解密失败，请重新输入并保存。');
     }
@@ -820,7 +790,7 @@ export class CloudflarePagesConfigStore {
       const tokenProvided = Boolean(parsed.token);
       let plainToken = parsed.token ?? null;
       if (!plainToken && existingCfg?.hasToken) {
-        const existingCipher = await this.readCipher();
+        const existingCipher = existingCfg.cipherB64;
         if (existingCipher) {
           try {
             plainToken = (await this.vault.decrypt(existingCipher)).trim() || null;
@@ -869,18 +839,13 @@ export class CloudflarePagesConfigStore {
       const tokenLast4 = plainToken.length > 6 ? plainToken.slice(-4) : '****';
 
       await this.app.update(
-        CF_SECRET_RECORD_ID,
-        {},
-        () => ({ cipherB64, updatedAt: now }),
-        'cloudflare-secret-save',
-      );
-      await this.app.update(
         CF_CONFIG_RECORD_ID,
         {},
         () => ({
           accountId: parsed.accountId,
           projectName: parsed.projectName,
           hasToken: true,
+          cipherB64,
           tokenLast4,
           verifiedAt,
           updatedAt: now,
@@ -888,6 +853,7 @@ export class CloudflarePagesConfigStore {
         'cloudflare-config-save',
       );
 
+      await this.retireLegacyCipher(now);
       const view = await this.getView();
       return {
         ok: true,
@@ -902,8 +868,8 @@ export class CloudflarePagesConfigStore {
   async clearConfig(): Promise<CloudflareConfigView> {
     return this.withGate(async () => {
       const now = new Date().toISOString();
-      await this.app.update(CF_SECRET_RECORD_ID, {}, () => ({ clearedAt: now }), 'cloudflare-secret-clear');
       await this.app.update(CF_CONFIG_RECORD_ID, {}, () => ({ clearedAt: now }), 'cloudflare-config-clear');
+      await this.retireLegacyCipher(now);
       return this.getView();
     });
   }

@@ -29,12 +29,21 @@ export function diffRecord(prev: Obj, next: Obj): RecordPatch {
 }
 
 export function applyPatch(base: Obj, patch: RecordPatch): Obj {
-  const out: Obj = { ...base };
+  // 日志来自磁盘。一个顶层键只能有一种操作，新增键只能走 set。
+  const map = (v: unknown) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!map(patch) || Object.keys(patch).some(k => !['set', 'del', 'append'].includes(k)) ||
+      (patch.set !== undefined && !map(patch.set)) ||
+      (patch.append !== undefined && !map(patch.append)) ||
+      (patch.del !== undefined && !Array.isArray(patch.del))) throw new Error('增量格式错误');
+  const keys = [...Object.keys(patch.set ?? {}), ...Object.keys(patch.append ?? {}), ...(patch.del ?? [])];
+  if (keys.some(k => typeof k !== 'string' || k === '__proto__') || new Set(keys).size !== keys.length ||
+      patch.del?.some(k => !Object.hasOwn(base, k))) throw new Error('增量目标无效');
+  const out: Obj = { ...base, ...patch.set };
   for (const k of patch.del ?? []) delete out[k];
-  for (const [k, v] of Object.entries(patch.set ?? {})) out[k] = v;
   for (const [k, v] of Object.entries(patch.append ?? {})) {
     const cur = out[k];
-    out[k] = [...(Array.isArray(cur) ? cur : []), ...v];
+    if (!Object.hasOwn(base, k) || !Array.isArray(cur) || !Array.isArray(v)) throw new Error('缺少可追加的数组');
+    out[k] = [...cur, ...v];
   }
   return out;
 }

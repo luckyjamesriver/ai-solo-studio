@@ -16,7 +16,7 @@ interface LockState {
 }
 
 const repoLocks = new Map<string, LockState>();
-const heldRepos = new AsyncLocalStorage<Set<string>>();
+const heldRepos = new AsyncLocalStorage<Map<string, { released: boolean }>>();
 
 async function normalizeRepoKey(repo: string): Promise<string> {
   try {
@@ -29,7 +29,8 @@ async function normalizeRepoKey(repo: string): Promise<string> {
 export async function withProjectWriteLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
   const key = await normalizeRepoKey(repo);
   const currentHeld = heldRepos.getStore();
-  if (currentHeld?.has(key)) {
+  const held = currentHeld?.get(key);
+  if (held && !held.released) {
     return fn();
   }
 
@@ -49,12 +50,14 @@ export async function withProjectWriteLock<T>(repo: string, fn: () => Promise<T>
 
   await prev.catch(() => undefined);
 
-  const nextHeld = new Set(currentHeld ?? []);
-  nextHeld.add(key);
+  const token = { released: false };
+  const nextHeld = new Map(currentHeld);
+  nextHeld.set(key, token);
 
   try {
     return await heldRepos.run(nextHeld, fn);
   } finally {
+    token.released = true;
     releaseLock();
     const latest = repoLocks.get(key);
     if (latest) {

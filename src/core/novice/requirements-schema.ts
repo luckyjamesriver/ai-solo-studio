@@ -113,6 +113,13 @@ export const Step6Schema = z.object({
   specJsonSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   specMdSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   frozenHistory: z.array(FrozenHistoryEntrySchema).max(50),
+  pendingFreeze: FrozenHistoryEntrySchema.pick({ version: true, specJsonSha256: true, specMdSha256: true })
+    .extend({
+      attemptId: z.string().min(1),
+      preExistingJson: z.boolean(),
+      preExistingMd: z.boolean(),
+      startedAt: z.iso.datetime(),
+    }).nullish(),
 });
 export type Step6SummaryAndFreeze = z.infer<typeof Step6Schema>;
 
@@ -249,8 +256,8 @@ export interface RenderedFrozenSpec {
   specMdSha256: string;
 }
 
-export function sha256Hex(text: string): string {
-  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+export function sha256Hex(data: string | Uint8Array): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
 }
 
 function cleanText(s: string): string {

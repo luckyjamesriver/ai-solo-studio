@@ -305,8 +305,13 @@ export class ProviderProfileStore {
           message: '该服务商配置在连接测试期间已被删除，已中止写入以防恢复已删除凭据。',
         };
       }
+      if (latestExisting?.updatedAt !== existing?.updatedAt) {
+        return { ok: false, category: 'invalid_input', message: '连接测试期间配置已更新，请刷新后重新测试。' };
+      }
       const id = latestExisting?.id ?? `${preset.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
-      const now = new Date().toISOString();
+      // 同一毫秒内连续保存也要生成不同的版本。
+      const previous = Date.parse(latestExisting?.updatedAt ?? '') || 0;
+      const now = new Date(Math.max(Date.now(), previous + 1)).toISOString();
       let hasSecret = false;
       let last4: string | null = null;
       let secretWritten = false;

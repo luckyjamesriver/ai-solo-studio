@@ -107,13 +107,13 @@ export function DemoDiffCard({
 
   const selected = ordered.find((s) => s.id === selectedId) ?? ordered[0] ?? null;
   const isConfirmOpen = selected !== null && confirmingId === selected.id;
-  const actionDisabled = busy || reverting;
+  const actionDisabled = busy || reverting || !currentCommitSha;
 
   const beforeWeight = Math.max(20, Math.min(80, sliderRatio));
   const afterWeight = 100 - beforeWeight;
 
   const handleConfirmRevert = async () => {
-    if (!selected) return;
+    if (!selected || !currentCommitSha) return;
     const ran = await runSafeRevertAction({
       snapshotId: selected.id,
       confirmed: isConfirmOpen,

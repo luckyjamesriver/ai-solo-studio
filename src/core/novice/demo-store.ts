@@ -869,8 +869,9 @@ export class DemoStore {
   ): Promise<NoviceDemoStateView> {
     const userPatch = validateDemoAcceptanceInput(rawInput);
     const mode = userPatch?.mode ?? 'full';
+    const hasUserInput = mode === 'user_only' || userPatch?.confirmations !== undefined || userPatch?.rejectedReason !== undefined;
     return this.trackActiveOperation(() =>
-      this.withGate(async () => {
+      this.withGate(() => withProjectWriteLock(this.projectRoot, async () => {
         const { store, stored } = await this.loadOrCreateLocked(now);
         const reconciled = await this.reconcileLocked(store, stored, now);
         const cur = reconciled.value;
@@ -885,8 +886,11 @@ export class DemoStore {
         const effectiveCommitSha = workspaceClean ? headSha : null;
         const hasPending = this.hasPendingAnnotations(cur.annotations);
 
-        if (mode === 'user_only' && !workspaceClean) {
+        if (hasUserInput && !workspaceClean) {
           throw new Error('站点目录存在未保存改动，请先保存或清理改动后再完成人工体验确认。');
+        }
+        if (hasUserInput && (userPatch?.expectedCommitSha !== headSha || userPatch?.expectedStage !== cur.currentStage)) {
+          throw new Error('请刷新并核对当前版本和阶段后，再提交人工体验确认。');
         }
 
         let machineTrack = cur.acceptance.machineTrack;
@@ -932,6 +936,10 @@ export class DemoStore {
           });
         }
 
+        if (hasUserInput && mode !== 'user_only' &&
+            (await G.headSha(this.projectRoot) !== headSha || !(await G.isClean(this.projectRoot)))) {
+          throw new Error('检查期间版本或工作区已变化，请刷新后重新确认。');
+        }
         const baseUserTrack =
           !workspaceClean || cur.acceptance.userTrack.confirmedCommitSha !== effectiveCommitSha
             ? createInitialUserTrack(cur.contactFormEnabled)
@@ -970,7 +978,7 @@ export class DemoStore {
           publishUnlocked: acceptance.publishUnlocked,
         });
         return this.toStateView(saved);
-      }),
+      })),
     );
   }
 
@@ -981,8 +989,10 @@ export class DemoStore {
     if (typeof rawSnapshotIdOrSha !== 'string' || !rawSnapshotIdOrSha.trim()) {
       throw new DemoRevertForbiddenError('请指定要恢复的快照编号或基线 Commit SHA。');
     }
-    const key = rawSnapshotIdOrSha.trim();
-    if (!DEMO_ENTITY_ID_RE.test(key) && !HEX40_SHA_RE.test(key)) {
+    // 既有 IPC 仅接受一个字符串，版本化编号为 snapshotId@确认时的完整提交号。
+    const [key, expectedCurrentHeadSha, extra] = rawSnapshotIdOrSha.trim().split('@');
+    if (!key || (!DEMO_ENTITY_ID_RE.test(key) && !HEX40_SHA_RE.test(key)) ||
+        extra !== undefined || (expectedCurrentHeadSha !== undefined && !HEX40_SHA_RE.test(expectedCurrentHeadSha))) {
       throw new DemoRevertForbiddenError('无效的快照标识格式。');
     }
 
@@ -1039,6 +1049,10 @@ export class DemoStore {
       const preRevertBranch = await G.currentBranch(this.projectRoot);
       const preRevertHead = await G.headSha(this.projectRoot);
       const newHeadCommitSha = await withProjectWriteLock(this.projectRoot, async () => {
+        const actualHead = await G.headSha(this.projectRoot);
+        if (actualHead !== (expectedCurrentHeadSha ?? preRevertHead)) {
+          throw new DemoRevertForbiddenError('等待期间项目已有新保存成果，请刷新核对后再确认回退。');
+        }
         if (!(await G.isClean(this.projectRoot))) {
           throw new Error('主项目中存在未保存的改动，为防止丢失数据，请先处理后再执行快照回滚。');
         }

@@ -257,6 +257,8 @@ interface DemoUserConfirmationsInput {
 }
 
 interface DemoAcceptanceInput {
+  expectedCommitSha?: string | null;
+  expectedStage?: DemoBootstrapInput['stage'];
   userConfirmations?: DemoUserConfirmationsInput;
   rejectedReason?: string | null;
   mode?: 'full' | 'machine_only' | 'user_only';
@@ -282,12 +284,15 @@ interface PublishDnsProbeInput {
 
 interface PublishDeployInput {
   confirmDeploy: boolean;
+  expectedAccountId?: string;
+  expectedCommitSha?: string;
   projectName?: string;
   expectedProjectName?: string;
 }
 
 interface PublishRollbackInput {
   kind: 'code_tag' | 'edge_deployment';
+  expectedCurrentHeadSha?: string;
   releaseTag?: string;
   deploymentId?: string;
   confirmRollback: boolean;

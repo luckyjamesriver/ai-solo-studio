@@ -1,13 +1,12 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import * as G from '../git/git.js';
 import {
   RecordStore,
   StateConflictError,
   type CollectionDef,
   type Stored,
 } from '../persistence/index.js';
-import { createOwnedDir, readOwnedFile, removeOwnedFile, verifyOwnedDir } from '../persistence/owned-dir.js';
+import { createOwnedDir, readOwnedFile, verifyOwnedDir } from '../persistence/owned-dir.js';
 import { writeWorktreeTextFile } from '../persistence/worktree-fs.js';
 import { isInsideRoot } from '../executor/path-guard.js';
 import {
@@ -149,6 +148,7 @@ export class RequirementsStore {
   private readonly getRecordStore: () => Promise<RecordStore>;
   private readonly recordId: string;
   private gate: Promise<void> = Promise.resolve();
+  private active = 0;
 
   constructor(opts: RequirementsStoreOptions) {
     this.projectRoot = opts.projectRoot;
@@ -156,8 +156,13 @@ export class RequirementsStore {
     this.recordId = opts.recordId ?? DEFAULT_REQUIREMENT_RECORD_ID;
   }
 
+  hasActiveOperations(): boolean {
+    return this.active > 0;
+  }
+
   private withGate<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.gate.then(fn, fn);
+    this.active++;
+    const run = this.gate.then(fn, fn).finally(() => { this.active--; });
     this.gate = run.then(
       () => undefined,
       () => undefined,
@@ -223,7 +228,7 @@ export class RequirementsStore {
     const s6 = existing.value.step6;
     if (s6.status !== 'approved') {
       return {
-        reopenedDraft: s6.frozenHistory.length > 0,
+        reopenedDraft: Boolean(s6.pendingFreeze) || s6.frozenHistory.length > 0,
         approvedVersion: null,
         expectedSpecJsonSha256: null,
         expectedSpecMdSha256: null,
@@ -297,8 +302,14 @@ export class RequirementsStore {
       }
 
       const nextVersion = computeNextFrozenVersion(current);
-      const frozenAt = now.toISOString();
-      const rendered = renderFrozenSpec(current, template, { version: nextVersion, frozenAt });
+      const pending = current.step6.pendingFreeze;
+      const prior = pending?.version === nextVersion && !pending.preExistingJson && !pending.preExistingMd
+        ? renderFrozenSpec(current, template, { version: nextVersion, frozenAt: pending.startedAt })
+        : null;
+      const resume = pending && prior && pending.specJsonSha256 === prior.specJsonSha256 &&
+        pending.specMdSha256 === prior.specMdSha256 ? pending : null;
+      const frozenAt = resume?.startedAt ?? now.toISOString();
+      const rendered = resume && prior ? prior : renderFrozenSpec(current, template, { version: nextVersion, frozenAt });
       const jsonFileName = `spec.${nextVersion}.json`;
       const mdFileName = `spec.${nextVersion}.md`;
       const specJsonRelativePath = `docs/requirements/${jsonFileName}`;
@@ -326,106 +337,105 @@ export class RequirementsStore {
         throw new RequirementPathEscapeError('拒绝冻结落盘：目标目录真实路径偏离项目 docs/requirements 边界。');
       }
 
-      // 写入前双目标预检：
-      // - 若任一目标是符号链接、非普通文件或存在硬链接，直接拒绝；
-      // - 若该版本号已登记在 frozenHistory 中或已在 Git 中被跟踪为正式历史规格，拒绝静默覆盖；
-      // - 若当前记录仍为未冻结的 draft 态且磁盘残留的是未入库的冻结中断残片（单个或双文件均未入库），安全清理后允许重试。
-      const jsonCheck = await inspectFrozenTarget(leafDir, jsonFileName);
-      const mdCheck = await inspectFrozenTarget(leafDir, mdFileName);
-      const versionInHistory = current.step6.frozenHistory.some((h) => h.version === nextVersion);
-      if (jsonCheck.exists || mdCheck.exists) {
-        let trackedExisting = false;
-        if (jsonCheck.exists && mdCheck.exists) {
-          const isGitRepo = await G.isRepo(realProjectRoot).catch(() => false);
-          if (isGitRepo) {
-            const tracked = new Set(
-              await G.listTrackedPathsAtCommit(realProjectRoot, 'HEAD').catch(() => []),
-            );
-            trackedExisting =
-              tracked.has(specJsonRelativePath) || tracked.has(specMdRelativePath);
-          }
+      const targets = [
+        { name: jsonFileName, text: rendered.jsonText, hash: rendered.specJsonSha256 },
+        { name: mdFileName, text: rendered.mdText, hash: rendered.specMdSha256 },
+      ];
+      const missing = [];
+      const conflict = () => new RequirementFrozenError(
+        `已有规格文件无法确认为本次冻结所写，已保留原件。请核对 docs/requirements/spec.${nextVersion} 及其配套文件。`,
+      );
+      if (current.step6.frozenHistory.some(h => h.version === nextVersion)) throw conflict();
+      for (const item of targets) {
+        const { target, exists } = await inspectFrozenTarget(leafDir, item.name);
+        if (!exists) {
+          missing.push({ target, text: item.text });
+          continue;
         }
-        if (versionInHistory || trackedExisting) {
-          throw new RequirementFrozenError(
-            `拒绝静默覆盖已存在的冻结规格文件：docs/requirements/${jsonFileName}。请保留历史冻结证据并通过显式修订生成新版本。`,
-          );
-        }
-        if (jsonCheck.exists) await removeOwnedFile(owned, jsonFileName);
-        if (mdCheck.exists) await removeOwnedFile(owned, mdFileName);
+        if (!resume) throw conflict();
+        const disk = await readOwnedFile(owned, item.name, { maxBytes: MAX_FROZEN_SPEC_BYTES });
+        if (disk.sha256 !== item.hash) throw conflict();
       }
-      const jsonTarget = jsonCheck.target;
-      const mdTarget = mdCheck.target;
 
-      const writtenThisAttempt: string[] = [];
-      const rollbackWritten = async () => {
-        for (const name of writtenThisAttempt) {
-          await removeOwnedFile(owned, name).catch(() => undefined);
-        }
+      const intent = resume ?? {
+        attemptId: RecordStore.newAttemptId(), version: nextVersion, startedAt: frozenAt,
+        specJsonSha256: rendered.specJsonSha256, specMdSha256: rendered.specMdSha256,
+        preExistingJson: false, preExistingMd: false,
       };
-
-      let committedValue: RequirementDraft;
-      let committedRevision: number;
-      try {
-        try {
-          await writeWorktreeTextFile(jsonTarget, rendered.jsonText, { allowedRoots: [leafDir] });
-          writtenThisAttempt.push(jsonFileName);
-          await writeWorktreeTextFile(mdTarget, rendered.mdText, { allowedRoots: [leafDir] });
-          writtenThisAttempt.push(mdFileName);
-        } catch (err) {
-          throw new RequirementPathEscapeError(`冻结规格原子写入失败：${(err as Error).message}`);
-        }
-
-        const postProblem = await verifyOwnedDir(owned);
-        if (postProblem) {
-          throw new RequirementPathEscapeError(`冻结写入后目录安全复核失败：${postProblem.detail}`);
-        }
-
-        // 二次读盘核验真实字节 SHA-256，确保落盘文件与记录指纹完全一致
-        const [diskJson, diskMd] = await Promise.all([
-          readOwnedFile(owned, jsonFileName, { maxBytes: MAX_FROZEN_SPEC_BYTES }),
-          readOwnedFile(owned, mdFileName, { maxBytes: MAX_FROZEN_SPEC_BYTES }),
-        ]);
-        if (diskJson.sha256 !== rendered.specJsonSha256 || diskMd.sha256 !== rendered.specMdSha256) {
-          throw new Error('冻结规格落盘后 SHA-256 校验不一致，已中止状态流转。');
-        }
-
-        const approvedDraft: RequirementDraft = RequirementDraftSchema.parse({
-          ...current,
-          currentStep: 6,
-          step6: {
-            ...current.step6,
-            status: 'approved',
-            frozenVersion: nextVersion,
-            frozenAt,
-            specJsonSha256: rendered.specJsonSha256,
-            specMdSha256: rendered.specMdSha256,
-          },
-          updatedAt: frozenAt,
-        });
-
-        const repo = store.repo(REQUIREMENTS_COLLECTION);
-        const committed = await repo.commit(
+      const repo = store.repo(REQUIREMENTS_COLLECTION);
+      let expectedRevision = stored.revision;
+      if (!resume) {
+        const prepared = await repo.commit(
           this.recordId,
-          {
-            runId: REQUIREMENTS_RUN_ID,
-            attemptId: RecordStore.newAttemptId(),
-            expectedRevision: stored.revision,
-            note: 'requirements_freeze',
-          },
-          approvedDraft,
+          { runId: REQUIREMENTS_RUN_ID, attemptId: RecordStore.newAttemptId(), expectedRevision, note: 'requirements_freeze_pending' },
+          { ...current, step6: { ...current.step6, pendingFreeze: intent } },
         );
-        if (!committed.ok) {
-          if (committed.reason === 'conflict') {
-            throw new StateConflictError(REQUIREMENTS_COLLECTION.name, this.recordId, committed.expected, committed.actual);
+        if (!prepared.ok) {
+          if (prepared.reason === 'conflict') {
+            throw new StateConflictError(REQUIREMENTS_COLLECTION.name, this.recordId, prepared.expected, prepared.actual);
           }
-          throw new Error('更新冻结状态失败：记录运行身份已过期。');
+          throw new Error('记录冻结事务失败：记录运行身份已过期。');
         }
-        committedValue = committed.value;
-        committedRevision = committed.revision;
-      } catch (err) {
-        await rollbackWritten();
-        throw err;
+        expectedRevision = prepared.revision;
       }
+
+      // 中断时保留意图与已写文件，下次核对后仅补缺件，避免按路径回删已被用户替换的文件。
+      try {
+        for (const item of missing) {
+          await writeWorktreeTextFile(item.target, item.text, { allowedRoots: [leafDir], createOnly: true });
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw conflict();
+        throw new RequirementPathEscapeError(`冻结规格原子写入失败：${(err as Error).message}`);
+      }
+
+      const postProblem = await verifyOwnedDir(owned);
+      if (postProblem) {
+        throw new RequirementPathEscapeError(`冻结写入后目录安全复核失败：${postProblem.detail}`);
+      }
+
+      // 二次读盘核验真实字节 SHA-256，确保落盘文件与记录指纹完全一致
+      const [diskJson, diskMd] = await Promise.all([
+        readOwnedFile(owned, jsonFileName, { maxBytes: MAX_FROZEN_SPEC_BYTES }),
+        readOwnedFile(owned, mdFileName, { maxBytes: MAX_FROZEN_SPEC_BYTES }),
+      ]);
+      if (diskJson.sha256 !== rendered.specJsonSha256 || diskMd.sha256 !== rendered.specMdSha256) {
+        throw new Error('冻结规格落盘后 SHA-256 校验不一致，已中止状态流转。');
+      }
+
+      const approvedDraft: RequirementDraft = RequirementDraftSchema.parse({
+        ...current,
+        currentStep: 6,
+        step6: {
+          ...current.step6,
+          status: 'approved',
+          pendingFreeze: null,
+          frozenVersion: nextVersion,
+          frozenAt,
+          specJsonSha256: rendered.specJsonSha256,
+          specMdSha256: rendered.specMdSha256,
+        },
+        updatedAt: frozenAt,
+      });
+
+      const committed = await repo.commit(
+        this.recordId,
+        {
+          runId: REQUIREMENTS_RUN_ID,
+          attemptId: intent.attemptId,
+          expectedRevision,
+          note: 'requirements_freeze',
+        },
+        approvedDraft,
+      );
+      if (!committed.ok) {
+        if (committed.reason === 'conflict') {
+          throw new StateConflictError(REQUIREMENTS_COLLECTION.name, this.recordId, committed.expected, committed.actual);
+        }
+        throw new Error('更新冻结状态失败：记录运行身份已过期。');
+      }
+      const committedValue = committed.value;
+      const committedRevision = committed.revision;
 
       await store.appendEvent('requirements_frozen', {
         recordId: this.recordId,
