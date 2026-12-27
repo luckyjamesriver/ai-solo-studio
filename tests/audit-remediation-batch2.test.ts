@@ -2,7 +2,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { afterEach, describe, expect, it } from 'vitest';
+import * as endpoints from '../src/core/novice/contact-endpoint.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildDisclosure, DisclosureStore } from '../src/core/app/disclosure.js';
 import { OpenProjectManager } from '../src/core/app/open-projects.js';
 import { TaskPrefs } from '../src/core/app/prefs.js';
@@ -136,7 +137,15 @@ async function preparePublishProject(opts: {
       assumptions: [{ id: 'A1', statement: '纯展示站 + 外部表单网关', confirmed: true }],
     },
   });
-  await ctl.freezeRequirementSpec();
+  // 只在构造历史冻结记录时模拟旧向导，发布检查始终走真实校验器。
+  const legacy = opts.contactFormDelivery && !opts.contactFormDelivery.includes('https://')
+    ? vi.spyOn(endpoints, 'extractValidContactFormEndpoint').mockReturnValue('https://formspree.io/f/legacy')
+    : null;
+  try {
+    await ctl.freezeRequirementSpec();
+  } finally {
+    legacy?.mockRestore();
+  }
   await ctl.demoBootstrap({ stage: 'demo_3_candidate' });
   const acc = await ctl.demoRunAcceptance({
     expectedCommitSha: await G.headSha(repo), expectedStage: 'demo_3_candidate',

@@ -906,7 +906,7 @@ export class DemoStore {
         } else {
           const [sandboxRunner, authenticScaffoldTestScript, testedTree] = await Promise.all([
             this.getSandboxRunner(),
-            verifyAuthenticScaffoldScripts(this.projectRoot, cur.currentStage, cur.templateId),
+            verifyAuthenticScaffoldScripts(this.projectRoot, cur.currentStage, cur.templateId, cur.contactFormEnabled),
             G.treeOf(this.projectRoot, headSha).catch(() => ''),
           ]);
 

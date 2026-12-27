@@ -1,3 +1,4 @@
+import { mergeSiteApp } from './site-app.js';
 import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -145,6 +146,7 @@ async function readSafeFileInsideRoot(
     if (expectedSha256 && sha256Hex(buf) !== expectedSha256) {
       throw new DemoSpecNotFrozenError(`冻结规格文件（${relPath}）的内容摘要与冻结记录指纹不一致，请重新核对。`);
     }
+    if (!buf.equals(Buffer.from(buf.toString('utf8')))) throw new Error('文件不是有效的 UTF-8，已停止更新。');
     return buf.toString('utf8');
   } finally {
     await fh?.close().catch(() => undefined);
@@ -851,101 +853,21 @@ body {
 `;
 }
 
-function renderAppJs(spec: ParsedFrozenSpec, stage: DemoStage): string {
-  const honesty = getDemoStageHonesty(stage);
-  const delivery = spec.chapters.ch4_coreUserJourney.contactFormDelivery.trim() || '未启用在线表单';
-  const contactEnabled = spec.chapters.ch4_coreUserJourney.contactFormEnabled;
-
-  return `// 纯本地展示站交互脚本（零外网依赖，按三级 Demo 诚实状态切换行为）
-(function () {
-  const STAGE = ${JSON.stringify(stage)};
-  const HONESTY_LABEL = ${JSON.stringify(honesty.honestyLabel)};
-  const CONTACT_ENABLED = ${JSON.stringify(contactEnabled)};
-  const CONTACT_DELIVERY = ${JSON.stringify(delivery)};
-  const memorySandboxSubmissions = [];
-
-  const menuBtn = document.getElementById('mobile-menu-toggle');
-  const navList = document.getElementById('primary-nav-list');
-  if (menuBtn && navList) {
-    menuBtn.addEventListener('click', function () {
-      const expanded = menuBtn.getAttribute('aria-expanded') === 'true';
-      menuBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
-      navList.classList.toggle('is-open', !expanded);
-    });
+function renderPackageJson(siteName: string, existing: string | null): string {
+  const custom = existing === null ? {} : JSON.parse(existing);
+  if (!custom || typeof custom !== 'object' || Array.isArray(custom) ||
+      ('scripts' in custom && (!custom.scripts || typeof custom.scripts !== 'object' || Array.isArray(custom.scripts)))) {
+    throw new Error('package.json 或 scripts 格式无效，已保留原文件。');
   }
-
-  const form = document.getElementById('studio-contact-form');
-  const feedback = document.getElementById('form-feedback');
-  const sandboxList = document.getElementById('sandbox-submissions');
-
-  if (!form || !feedback) return;
-
-  form.addEventListener('submit', function (event) {
-    event.preventDefault();
-    if (STAGE === 'demo_1_visual') {
-      feedback.textContent = HONESTY_LABEL;
-      return;
-    }
-
-    const nameInput = document.getElementById('visitor-name');
-    const contactInput = document.getElementById('visitor-contact');
-    const messageInput = document.getElementById('visitor-message');
-
-    const visitorName = nameInput && 'value' in nameInput ? String(nameInput.value).trim() : '';
-    const visitorContact = contactInput && 'value' in contactInput ? String(contactInput.value).trim() : '';
-    const visitorMessage = messageInput && 'value' in messageInput ? String(messageInput.value).trim() : '';
-
-    if (!visitorName || !visitorContact || !visitorMessage) {
-      feedback.textContent = '请先完整填写称呼、回访联系方式与咨询内容。';
-      return;
-    }
-
-    if (STAGE === 'demo_2_interactive') {
-      memorySandboxSubmissions.push({
-        visitorName: visitorName,
-        visitorContact: visitorContact,
-        visitorMessage: visitorMessage,
-        submittedAt: new Date().toLocaleTimeString('zh-CN'),
-      });
-      feedback.textContent =
-        '【交互演示稿】已在当前页面内存沙箱记录本次模拟提交（刷新页面即清空，未写入外部存储）。';
-      if (sandboxList) {
-        sandboxList.innerHTML = '';
-        memorySandboxSubmissions.forEach(function (entry, idx) {
-          const li = document.createElement('li');
-          li.textContent =
-            '#' + (idx + 1) + ' ' + entry.visitorName + '（' + entry.visitorContact + '）：' + entry.visitorMessage;
-          sandboxList.appendChild(li);
-        });
-      }
-      form.reset();
-      return;
-    }
-
-    if (!CONTACT_ENABLED) {
-      feedback.textContent =
-        '【真实预览稿】当前站点按冻结方案不启用在线留言收集，访客可通过页面公示的联系渠道沟通。';
-      return;
-    }
-
-    feedback.textContent =
-      '【真实预览稿】表单校验通过，正式上线后将按已确认去向（' +
-      CONTACT_DELIVERY +
-      '）投递；上线后请从外网实测并确认收到真实通知邮件。';
-    form.reset();
-  });
-})();
-`;
-}
-
-function renderPackageJson(siteName: string): string {
   const pkg = {
     name: 'novice-showcase-site',
     version: '0.1.0',
     private: true,
     type: 'module',
     description: `${siteName} — AI Solo Studio 新手建站展示站项目`,
+    ...custom,
     scripts: {
+      ...custom.scripts,
       build: 'node scripts/build-site.mjs',
       test: 'node scripts/test-site.mjs',
     },
@@ -957,6 +879,7 @@ export async function verifyAuthenticScaffoldScripts(
   projectRoot: string,
   stage: DemoStage,
   templateId: string | null,
+  contactEnabled: boolean,
 ): Promise<boolean> {
   const template = findNoviceTemplate(templateId);
   if (!template) return false;
@@ -974,7 +897,7 @@ export async function verifyAuthenticScaffoldScripts(
   );
   if (diskBuild === null || diskTest === null) return false;
   const expectedBuildSha = sha256Hex(renderBuildSiteScript());
-  const expectedTestSha = sha256Hex(renderTestSiteScript(stage, template));
+  const expectedTestSha = sha256Hex(renderTestSiteScript(stage, template, contactEnabled));
   return (
     sha256Hex(diskBuild) === expectedBuildSha &&
     sha256Hex(diskTest) === expectedTestSha
@@ -1024,7 +947,7 @@ console.log('静态展示站构建核验通过：共检查 ' + requiredFiles.len
 `;
 }
 
-function renderTestSiteScript(stage: DemoStage, template: NoviceTemplate): string {
+function renderTestSiteScript(stage: DemoStage, template: NoviceTemplate, contactEnabled: boolean): string {
   const honesty = getDemoStageHonesty(stage);
   return `import fs from 'node:fs';
 import path from 'node:path';
@@ -1052,13 +975,30 @@ for (const imgTag of html.matchAll(/<img\\b([^>]*)>/gi)) {
 }
 
 // 站内锚点死链接核验：所有 href="#<id>" 导航或按钮必须指向页面中真实存在的 id
-const declaredIds = new Set();
-for (const idMatch of html.matchAll(/\\bid\\s*=\\s*["']([^"']+)["']/gi)) {
-  declaredIds.add(idMatch[1]);
+const markup = html.replace(/<!--[\\s\\S]*?-->|<(script|style|template)\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>/gi, '');
+const tags = [...markup.matchAll(/<(\\/?[a-z][\\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)].map(m => {
+  const attrs = new Map();
+  for (const a of m[2].matchAll(/\\s+([^\\s=/>]+)(?:\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+)))?/g)) {
+    attrs.set(a[1].toLowerCase(), a[2] ?? a[3] ?? a[4] ?? '');
+  }
+  return { tag: m[1].toLowerCase(), attrs };
+});
+const declaredIds = new Set(tags.map(t => t.attrs.get('id')));
+for (const { attrs } of tags) {
+  const href = attrs.get('href');
+  if (href?.startsWith('#') && href.length > 1) {
+    assertCondition(declaredIds.has(href.slice(1)), '页面存在指向不存在区块的死链接：' + href);
+  }
 }
-for (const hrefMatch of html.matchAll(/\\bhref\\s*=\\s*["']#([^"'\\s]+)["']/gi)) {
-  const targetId = hrefMatch[1];
-  assertCondition(declaredIds.has(targetId), '页面存在指向不存在区块的死链接：#' + targetId);
+if (${contactEnabled}) {
+  const start = tags.findIndex(t => t.tag === 'form' && t.attrs.get('id') === 'studio-contact-form');
+  const end = tags.findIndex((t, i) => i > start && t.tag === '/form');
+  assertCondition(start >= 0 && end > start, '缺少在线留言表单');
+  const controls = tags.slice(start + 1, end);
+  for (const [tag, id] of [['input', 'visitor-name'], ['input', 'visitor-contact'], ['textarea', 'visitor-message']]) {
+    assertCondition(controls.some(t => t.tag === tag && t.attrs.get('id') === id && t.attrs.has('required')
+      && (${stage === 'demo_1_visual'} || !t.attrs.has('disabled'))), '缺少必填留言控件：' + id);
+  }
 }
 
 console.log('展示站自动化结构与合规自检全部通过（阶段：' + ${JSON.stringify(stage)} + '）。');
@@ -1217,11 +1157,14 @@ export async function scaffoldNoviceSite(
     const existingGitignore = await readSafeFileInsideRoot(realRoot, '.gitignore').catch(
       () => null,
     );
+    const existingApp = opts.preserveCustomizations ? await readSafeFileInsideRoot(realRoot, 'app.js') : null;
+    const existingPackage = opts.preserveCustomizations ? await readSafeFileInsideRoot(realRoot, 'package.json') : null;
+    const contact = loaded.spec.chapters.ch4_coreUserJourney;
     const existingHtml = opts.preserveCustomizations
-      ? await readSafeFileInsideRoot(realRoot, 'index.html').catch(() => null)
+      ? await readSafeFileInsideRoot(realRoot, 'index.html')
       : null;
     const existingCss = opts.preserveCustomizations
-      ? await readSafeFileInsideRoot(realRoot, 'styles.css').catch(() => null)
+      ? await readSafeFileInsideRoot(realRoot, 'styles.css')
       : null;
 
     const siteName = loaded.spec.chapters.ch0_overview.siteName.trim();
@@ -1233,15 +1176,18 @@ export async function scaffoldNoviceSite(
     const nextCss =
       existingCss !== null ? existingCss : renderStylesCss(loaded.template);
     const buildScript = renderBuildSiteScript();
-    const testScript = renderTestSiteScript(opts.stage, loaded.template);
+    const testScript = renderTestSiteScript(opts.stage, loaded.template, contact.contactFormEnabled);
 
     const filesToWrite: readonly [string, string][] = [
       ['.gitignore', mergeGitignoreContent(existingGitignore)],
       ['LICENSE', renderLicenseFile(loaded.template)],
-      ['package.json', renderPackageJson(siteName)],
+      ['package.json', renderPackageJson(siteName, existingPackage)],
       ['index.html', nextHtml],
       ['styles.css', nextCss],
-      ['app.js', renderAppJs(loaded.spec, opts.stage)],
+      ['app.js', mergeSiteApp(existingApp ?? '', {
+        stage: opts.stage, contactEnabled: contact.contactFormEnabled,
+        delivery: opts.stage === 'demo_3_candidate' ? contact.contactFormDelivery.trim() : '仅本地演示',
+      })],
       ['scripts/build-site.mjs', buildScript],
       ['scripts/test-site.mjs', testScript],
     ];

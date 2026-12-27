@@ -1,3 +1,4 @@
+import { extractValidContactFormEndpoint } from './contact-endpoint.js';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -551,8 +552,8 @@ export function buildBusinessPlanCard(
 
   if (draft.step2.visitorRoles.length === 0) blockingIssues.push('Step 2：请至少填写一个访客角色');
   if (!draft.step2.coreUserJourney.trim()) blockingIssues.push('Step 2：请描述核心访客行动路径');
-  if (draft.step2.contactFormEnabled && !draft.step2.contactFormDelivery.trim()) {
-    blockingIssues.push('Step 2：已开启留言/咨询表单，请说明接收方式（如邮箱或第三方表单网关）');
+  if (draft.step2.contactFormEnabled && !extractValidContactFormEndpoint(draft.step2.contactFormDelivery)) {
+    blockingIssues.push('Step 2：在线留言表单需要填写表单接收服务的 https:// 网址。也可先关闭表单，在页面直接展示邮箱或微信。');
   }
 
   if (draft.step3.pages.length === 0) blockingIssues.push('Step 3：请至少确认 1 个页面');

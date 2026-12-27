@@ -3985,7 +3985,7 @@ describe('阶段 N2B：6 步建站需求向导、开源模板画廊与默认入�
     await a.page.getByTestId('step2-visitor-roles').fill('潜在拍摄客户\n品牌合作方');
     await a.page.getByTestId('step2-core-journey').fill('首页浏览精选画廊 → 查看价格与简介 → 进入联系页提交预约咨询');
     await a.page.getByTestId('step2-contact-enabled').check();
-    await a.page.getByTestId('step2-contact-delivery').fill('通过 Formspree 表单网关转发至摄影师邮箱');
+    await a.page.getByTestId('step2-contact-delivery').fill('通过 Formspree 表单网关转发至摄影师邮箱（https://formspree.io/f/mphotodemo）');
     await a.page.getByTestId('step2-transactions-admin').check();
     await a.page.getByTestId('step2-scope-reminder').waitFor();
     await a.page.getByTestId('wizard-next').click();
@@ -4096,7 +4096,7 @@ describe('阶段 N3B：新手站点 Demo 工作台、点选批注、对比回滚
           primaryDevices: ['mobile', 'desktop'],
           coreUserJourney: '首页浏览精选画廊 → 查看价格与简介 → 进入联系页提交预约咨询',
           contactFormEnabled: true,
-          contactFormDelivery: '通过 Formspree 表单网关转发至摄影师邮箱',
+          contactFormDelivery: '通过 Formspree 表单网关转发至摄影师邮箱（https://formspree.io/f/mphotodemo）',
           involvesTransactionsOrAdmin: false,
         },
         step3: {

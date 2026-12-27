@@ -47,7 +47,7 @@ function makeReadyView(overrides?: { approved?: boolean; currentStep?: number })
         primaryDevices: ['mobile', 'desktop'],
         coreUserJourney: '首页浏览画廊 → 查看价格 → 联系页留言',
         contactFormEnabled: true,
-        contactFormDelivery: 'Formspree 转发至邮箱',
+        contactFormDelivery: 'Formspree 转发至邮箱（https://formspree.io/f/mphotodemo）',
         involvesTransactionsOrAdmin: true,
       },
       step3: {

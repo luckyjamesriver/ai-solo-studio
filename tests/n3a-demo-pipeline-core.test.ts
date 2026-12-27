@@ -91,7 +91,7 @@ async function prepareApprovedProject(opts: {
       coreUserJourney: '进入首页浏览精选作品 → 查看套餐价格 → 填写档期与拍摄意向提交留言',
       contactFormEnabled,
       contactFormDelivery: contactFormEnabled
-        ? '通过 Formspree 转发至摄影师工作邮箱 studio@example.com'
+        ? '通过 Formspree 转发至摄影师工作邮箱 studio@example.com（https://formspree.io/f/mphotodemo）'
         : '',
       involvesTransactionsOrAdmin: false,
       transactionOrAdminNote: '',

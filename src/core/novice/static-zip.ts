@@ -1,3 +1,4 @@
+import { mergeSiteApp } from './site-app.js';
 import { constants as fsConstants } from 'node:fs';
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
@@ -196,7 +197,7 @@ export function synthesizeProductionAppJs(
   },
 ): string {
   if (!opts.contactFormEnabled) {
-    return sourceJs;
+    return mergeSiteApp(sourceJs, { endpoint: null, label: '' });
   }
   const validEndpoint = opts.contactFormEndpoint
     ? extractValidContactFormEndpoint(opts.contactFormEndpoint)
@@ -207,107 +208,7 @@ export function synthesizeProductionAppJs(
     );
   }
   const deliveryLabel = (opts.contactFormDelivery ?? validEndpoint).trim();
-  return `// 生产态静态展示站交互脚本（由受控发布流水线合成真实留言表单投递逻辑）
-(function () {
-  const DELIVERY_ENDPOINT = ${JSON.stringify(validEndpoint)};
-  const DELIVERY_LABEL = ${JSON.stringify(deliveryLabel)};
-
-  const menuBtn = document.getElementById('mobile-menu-toggle');
-  const navList = document.getElementById('primary-nav-list');
-  if (menuBtn && navList) {
-    menuBtn.addEventListener('click', function () {
-      const expanded = menuBtn.getAttribute('aria-expanded') === 'true';
-      menuBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
-      navList.classList.toggle('is-open', !expanded);
-    });
-  }
-
-  const form = document.getElementById('studio-contact-form');
-  const feedback = document.getElementById('form-feedback');
-  const submitBtn = document.getElementById('contact-submit-btn');
-
-  if (!form || !feedback) return;
-
-  let submitting = false;
-
-  form.addEventListener('submit', function (event) {
-    event.preventDefault();
-    if (submitting) return;
-
-    const nameInput = document.getElementById('visitor-name');
-    const contactInput = document.getElementById('visitor-contact');
-    const messageInput = document.getElementById('visitor-message');
-
-    const visitorName = nameInput && 'value' in nameInput ? String(nameInput.value).trim() : '';
-    const visitorContact = contactInput && 'value' in contactInput ? String(contactInput.value).trim() : '';
-    const visitorMessage = messageInput && 'value' in messageInput ? String(messageInput.value).trim() : '';
-
-    if (!visitorName || !visitorContact || !visitorMessage) {
-      feedback.textContent = '请先完整填写称呼、回访联系方式与咨询内容。';
-      return;
-    }
-
-    const endpoint =
-      (form.getAttribute && (form.getAttribute('data-delivery-endpoint') || form.getAttribute('action'))) ||
-      DELIVERY_ENDPOINT;
-
-    if (!endpoint || !/^https:\\/\\//i.test(endpoint)) {
-      feedback.textContent = '留言投递地址未正确配置，你填写的内容已保留，请联系站点负责人。';
-      return;
-    }
-
-    if (typeof fetch !== 'function') {
-      feedback.textContent = '当前浏览环境不支持异步发送留言，你填写的内容已保留。';
-      return;
-    }
-
-    submitting = true;
-    if (submitBtn && 'disabled' in submitBtn) submitBtn.disabled = true;
-    feedback.textContent = '正在发送留言，请稍候…';
-
-    Promise.resolve()
-      .then(function () {
-        return fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({
-            name: visitorName,
-            contact: visitorContact,
-            message: visitorMessage,
-            visitorName: visitorName,
-            visitorContact: visitorContact,
-            visitorMessage: visitorMessage,
-            source: DELIVERY_LABEL,
-          }),
-        });
-      })
-      .then(function (response) {
-        if (response && response.ok) {
-          feedback.textContent = '留言已发送成功，我们会尽快通过你留下的联系方式回访。';
-          if (typeof form.reset === 'function') {
-            form.reset();
-          }
-          return;
-        }
-        const statusCode = response && typeof response.status === 'number' ? response.status : 0;
-        feedback.textContent =
-          '留言发送失败（服务端返回状态 ' +
-          statusCode +
-          '），你填写的内容已保留，请稍后重试。';
-      })
-      .catch(function () {
-        feedback.textContent = '网络异常，留言未能发送，你填写的内容已保留，请检查网络后重试。';
-      })
-      .then(function () {
-        submitting = false;
-        if (submitBtn && 'disabled' in submitBtn) submitBtn.disabled = false;
-      });
-  });
-})();
-`;
+  return mergeSiteApp(sourceJs, { endpoint: validEndpoint, label: deliveryLabel });
 }
 
 /**
@@ -489,9 +390,10 @@ export async function assembleProductionSiteBundle(
         ...(validatedFormEndpoint ? { contactFormEndpoint: validatedFormEndpoint } : {}),
       });
       buf = Buffer.from(cleaned, 'utf8');
-    } else if (safeRel === 'app.js' && opts.contactFormEnabled) {
+    } else if (safeRel === 'app.js' && opts.contactFormEnabled !== undefined) {
+      if (!buf.equals(Buffer.from(buf.toString('utf8')))) throw new StaticBundleSecurityError('app.js 不是有效的 UTF-8。');
       const prodJs = synthesizeProductionAppJs(buf.toString('utf8'), {
-        contactFormEnabled: true,
+        contactFormEnabled: opts.contactFormEnabled,
         contactFormEndpoint: validatedFormEndpoint,
         ...(opts.contactFormDelivery ? { contactFormDelivery: opts.contactFormDelivery } : {}),
       });
