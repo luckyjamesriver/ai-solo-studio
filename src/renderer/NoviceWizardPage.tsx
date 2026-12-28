@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { runGuardedAsyncAction } from './novice/guarded-action.js';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import {
   studio,
   type AssetReadiness,
@@ -39,7 +40,28 @@ export const WIZARD_STEPS: readonly WizardStepMeta[] = [
   { step: 6, title: '方案汇总与冻结', subtitle: '审阅业务方案卡、清零阻断项并冻结规格' },
 ];
 
+export type WizardLeaveGuard = (leave: () => void) => void;
+
+export function isWizardStepDirty(
+  draft: RequirementDraft | null,
+  step: WizardStepNumber,
+  form: RequirementDraftPatch,
+  loading = false,
+): boolean {
+  if (!draft || loading || step === 6 || draft.step6.status === 'approved') return false;
+  const key = `step${step}` as const;
+  const saved: Record<string, unknown> = draft[key];
+  return Object.entries(form[key] ?? {}).some(([field, value]) => {
+    const previous = saved[field];
+    if (!Array.isArray(value)) return value !== previous;
+    return !Array.isArray(previous) || value.length !== previous.length ||
+      value.some((item, i) => item !== previous[i]);
+  });
+}
+
 export interface NoviceWizardPageProps {
+  leaveGuardRef?: React.Ref<WizardLeaveGuard>;
+  switchingMode?: boolean;
   projectId: string | null;
   projects: OpenProjectSummary[];
   initialStep?: WizardStepNumber;
@@ -82,30 +104,14 @@ export interface GuardedWizardSaveContext {
  * 同步防重入与序列号防乱序的草稿保存执行器（供组件与单测共用）。
  */
 export async function runGuardedWizardSave(ctx: GuardedWizardSaveContext): Promise<RequirementDraftView | null> {
-  if (!ctx.projectId || !ctx.hasLoadedDraft || ctx.savingRef.current || ctx.freezingRef.current) {
-    return null;
-  }
-  ctx.savingRef.current = true;
-  const seq = ++ctx.seqRef.current;
-  ctx.setSaving(true);
-  ctx.setError(null);
-  ctx.setNotice(null);
-  try {
-    const updated = await ctx.invokeSave(ctx.projectId, ctx.patch);
-    if (!ctx.mountedRef.current || ctx.seqRef.current !== seq) return null;
-    ctx.onSuccess(updated);
-    return updated;
-  } catch (err) {
-    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
-      ctx.setError(err instanceof Error ? err.message : String(err));
-    }
-    return null;
-  } finally {
-    ctx.savingRef.current = false;
-    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
-      ctx.setSaving(false);
-    }
-  }
+  const { projectId } = ctx;
+  if (!projectId || !ctx.hasLoadedDraft || ctx.freezingRef.current) return null;
+  return runGuardedAsyncAction({
+    ...ctx,
+    busyRef: ctx.savingRef,
+    setBusy: ctx.setSaving,
+    run: () => ctx.invokeSave(projectId, ctx.patch),
+  });
 }
 
 export interface GuardedWizardFreezeContext {
@@ -129,30 +135,14 @@ export interface GuardedWizardFreezeContext {
 export async function runGuardedWizardFreeze(
   ctx: GuardedWizardFreezeContext,
 ): Promise<FreezeRequirementResult | null> {
-  if (!ctx.projectId || !ctx.hasLoadedDraft || !ctx.canFreeze || ctx.savingRef.current || ctx.freezingRef.current) {
-    return null;
-  }
-  ctx.freezingRef.current = true;
-  const seq = ++ctx.seqRef.current;
-  ctx.setFreezing(true);
-  ctx.setError(null);
-  ctx.setNotice(null);
-  try {
-    const res = await ctx.invokeFreeze(ctx.projectId);
-    if (!ctx.mountedRef.current || ctx.seqRef.current !== seq) return null;
-    ctx.onSuccess(res);
-    return res;
-  } catch (err) {
-    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
-      ctx.setError(err instanceof Error ? err.message : String(err));
-    }
-    return null;
-  } finally {
-    ctx.freezingRef.current = false;
-    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
-      ctx.setFreezing(false);
-    }
-  }
+  const { projectId } = ctx;
+  if (!projectId || !ctx.hasLoadedDraft || !ctx.canFreeze || ctx.savingRef.current) return null;
+  return runGuardedAsyncAction({
+    ...ctx,
+    busyRef: ctx.freezingRef,
+    setBusy: ctx.setFreezing,
+    run: () => ctx.invokeFreeze(projectId),
+  });
 }
 
 function clampStep(n: number): WizardStepNumber {
@@ -166,6 +156,8 @@ function clampStep(n: number): WizardStepNumber {
  * 面向非技术新手收集并冻结网站需求，不出现底层技术术语，不提供手填路径输入框。
  */
 export function NoviceWizardPage({
+  leaveGuardRef,
+  switchingMode = false,
   projectId,
   projects,
   initialStep,
@@ -278,7 +270,7 @@ export function NoviceWizardPage({
     setPrivacyAndDataNote(d.step5.privacyAndDataNote);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     if (initialView) {
       syncFormFromDraft(initialView.draft);
@@ -309,7 +301,12 @@ export function NoviceWizardPage({
     }
   }, [initialStep]);
 
-  useEffect(() => {
+  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    savingRef.current = freezingRef.current = false;
+    setSaving(false);
+    setFreezing(false);
+    setPendingLeave(null);
     if (initialView) return;
     if (!effectiveProjectId) {
       draftSeqRef.current += 1;
@@ -345,7 +342,7 @@ export function NoviceWizardPage({
 
   const draft = view?.draft ?? null;
   const isFrozen = draft?.step6.status === 'approved';
-  const controlsDisabled = !draft || loading || saving || freezing;
+  const controlsDisabled = !draft || loading || saving || freezing || switchingMode || !!pendingLeave;
   const inputsDisabled = controlsDisabled || isFrozen;
 
   const buildCurrentStepPatch = (targetStep: WizardStepNumber): RequirementDraftPatch => {
@@ -440,6 +437,36 @@ export function NoviceWizardPage({
         if (okNotice) setNotice(okNotice);
       },
     });
+
+  const dirty = isWizardStepDirty(draft, step, buildCurrentStepPatch(step), loading);
+  useLayoutEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+
+  const requestLeave: WizardLeaveGuard = (leave) => {
+    if (savingRef.current || freezingRef.current || pendingLeave || switchingMode) return;
+    if (dirty) setPendingLeave(() => leave);
+    else leave();
+  };
+  useImperativeHandle(leaveGuardRef, () => requestLeave);
+
+  const confirmLeave = async (save: boolean) => {
+    if (!pendingLeave || !draft || savingRef.current) return;
+    if (save) {
+      if (!await persistPatch(buildCurrentStepPatch(step)) || !mountedRef.current) return;
+    } else {
+      syncFormFromDraft(draft);
+      setError(null);
+    }
+    setPendingLeave(null);
+    pendingLeave();
+  };
 
   const handleNavigateStep = async (targetStep: WizardStepNumber) => {
     if (!draft || controlsDisabled) return;
@@ -542,7 +569,10 @@ export function NoviceWizardPage({
               data-testid="wizard-project-select"
               value={effectiveProjectId}
               disabled={saving || freezing}
-              onChange={(e) => onSelectProject(e.target.value)}
+              onChange={(e) => {
+                const id = e.target.value;
+                requestLeave(() => onSelectProject(id));
+              }}
             >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -551,12 +581,18 @@ export function NoviceWizardPage({
               ))}
             </select>
           )}
+          {effectiveProjectId && (
+            <button type="button" className="secondary" data-testid="wizard-choose-other-project"
+              onClick={() => requestLeave(onChooseProject)}>
+              选择其他项目文件夹
+            </button>
+          )}
           {effectiveProjectId && onOpenProjectBoard && (
             <button
               type="button"
               className="secondary"
               data-testid="wizard-open-project-board"
-              onClick={() => onOpenProjectBoard(effectiveProjectId)}
+              onClick={() => requestLeave(() => onOpenProjectBoard(effectiveProjectId))}
             >
               进入项目看板（{currentProjectName}）
             </button>
@@ -566,13 +602,27 @@ export function NoviceWizardPage({
               type="button"
               className="secondary"
               data-testid="wizard-back-setup"
-              onClick={onBackToSetup}
+              onClick={() => requestLeave(onBackToSetup)}
             >
               返回环境与 AI 准备
             </button>
           )}
         </div>
       </div>
+
+      {pendingLeave ? (
+        <section className="box" role="alertdialog" aria-label="当前步骤有未保存修改" data-testid="wizard-dirty-guard">
+          <p>当前步骤有未保存修改。离开前要保存吗？</p>
+          <div className="row">
+            <button type="button" disabled={saving} data-testid="wizard-dirty-save-leave"
+              onClick={() => void confirmLeave(true)}>保存并离开</button>
+            <button type="button" className="secondary" disabled={saving} data-testid="wizard-dirty-discard-leave"
+              onClick={() => void confirmLeave(false)}>放弃修改并离开</button>
+            <button type="button" className="secondary" autoFocus disabled={saving} data-testid="wizard-dirty-stay"
+              onClick={() => setPendingLeave(null)}>继续编辑</button>
+          </div>
+        </section>
+      ) : dirty && <p role="status" className="muted">当前步骤有未保存修改</p>}
 
       {error && (
         <p role="alert" className="error" data-testid="wizard-error">
@@ -595,7 +645,7 @@ export function NoviceWizardPage({
             <button
               type="button"
               data-testid="wizard-choose-project"
-              onClick={onChooseProject}
+              onClick={() => requestLeave(onChooseProject)}
             >
               选择项目文件夹
             </button>

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import lockfile from 'proper-lockfile';
 import { z } from 'zod';
-import { CorruptRecordError, StaleRunError, StateConflictError, UnsupportedSchemaError, WriterLockedError } from './errors.js';
+import { CorruptRecordError, UnsupportedSchemaError, WriterLockedError } from './errors.js';
 import { appendLineDurable, atomicWrite, removeFile, truncateTo } from './files.js';
 import { applyPatch, diffRecord, type RecordPatch } from './patch.js';
 import { requireLocalVolume, type VolumeProbe } from './volume.js';

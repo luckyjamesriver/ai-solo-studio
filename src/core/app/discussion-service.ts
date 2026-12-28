@@ -17,9 +17,7 @@ import {
   type ApprovedThreadPlanPayload,
   type ChatStepName,
   type ChatTarget,
-  type Decision,
   type DiscussionBudgetView,
-  type DiscussionChatMessage,
   type DiscussionChatsView,
   type DiscussionSnapshot,
   type DiscussionStepStatus,
@@ -543,7 +541,7 @@ export class DiscussionService {
   }
 
   /** 开始讨论前锁定当前角色配置到线程记录中（此后修改设置不影响该线程）。 */
-  async prepareStart(task: Task, threadId: string, preset: DiscussionPreset): Promise<ResolvedThinkerSet> {
+  async prepareStart(_task: Task, threadId: string, preset: DiscussionPreset): Promise<ResolvedThinkerSet> {
     const snap = await inspectDiscussion(this.opts.repo, threadId, { consentStore: this.consent });
     if (snap.started) {
       return await this.resolveStartedPlan(snap);

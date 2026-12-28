@@ -40,7 +40,7 @@ import {
   type UnavailableReason,
   type UncheckedKind,
 } from '../checks/scripts.js';
-import type { CheckUnknownReason, HostCheckEvidence } from '../evidence/model.js';
+import type { CheckUnknownReason } from '../evidence/model.js';
 import { configFingerprintKey, pathIdentityHash } from '../evidence/model.js';
 import { configFingerprintProblems, evidenceIdentityProblem, hasTrustedBuildPass, hasTrustedTestPass } from '../evidence/validate.js';
 import { adjudicateCheckResult, adjudicateStoredProof, adjudicateTaskEvidence, adjudicateTrialEvidenceSet } from '../evidence/adjudicate.js';

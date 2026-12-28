@@ -3,7 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { git } from '../../git/git.js';
 import { ConsentStore, FlowEngine, BUDGET_NOTE, gitignoreHasStudio, loadRequiredContext, type FlowOutcome, type FlowUI } from '../flow/index.js';
-import { exportTask, importReport, reviewImportedReport, saveImportRecord, type TaskManifest } from '../handoff/index.js';
+import { exportTask, importReport, reviewImportedReport, saveImportRecord } from '../handoff/index.js';
 import { ManifestStore } from '../../persistence/manifest.js';
 import { parseArgs, USAGE } from './args.js';
 import { defaultRegistry, resolveThinkers, ThinkerSelectionError, type ThinkerRegistry } from './presets.js';

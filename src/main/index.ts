@@ -49,7 +49,6 @@ import {
   type AiChannelId,
   type GlobalAiSettingsView,
 } from '../core/app/ai-settings.js';
-import { TaskStore } from '../core/task/store.js';
 import { TaskController } from '../core/app/task-controller.js';
 import { TaskPrefs } from '../core/app/prefs.js';
 import { OpenProjectManager, type WorkbenchEntry } from '../core/app/open-projects.js';

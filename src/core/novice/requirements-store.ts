@@ -1,3 +1,4 @@
+import { SerialGate } from '../proc/serial-gate.js';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -148,8 +149,7 @@ export class RequirementsStore {
   private readonly projectRoot: string;
   private readonly getRecordStore: () => Promise<RecordStore>;
   private readonly recordId: string;
-  private gate: Promise<void> = Promise.resolve();
-  private active = 0;
+  private readonly gate = new SerialGate();
 
   constructor(opts: RequirementsStoreOptions) {
     this.projectRoot = opts.projectRoot;
@@ -158,17 +158,7 @@ export class RequirementsStore {
   }
 
   hasActiveOperations(): boolean {
-    return this.active > 0;
-  }
-
-  private withGate<T>(fn: () => Promise<T>): Promise<T> {
-    this.active++;
-    const run = this.gate.then(fn, fn).finally(() => { this.active--; });
-    this.gate = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+    return this.gate.hasActive();
   }
 
   private async loadOrCreateLocked(now: Date): Promise<{ store: RecordStore; stored: Stored<RequirementDraft> }> {
@@ -204,7 +194,7 @@ export class RequirementsStore {
   }
 
   async getOrCreateDraft(now: Date = new Date()): Promise<RequirementDraftView> {
-    return this.withGate(async () => {
+    return this.gate.runTracked(async () => {
       const { stored } = await this.loadOrCreateLocked(now);
       return toView(stored);
     });
@@ -247,7 +237,7 @@ export class RequirementsStore {
 
   async saveDraftPatch(rawPatch: unknown, now: Date = new Date()): Promise<RequirementDraftView> {
     const patch = validateRequirementDraftPatch(rawPatch);
-    return this.withGate(async () => {
+    return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const wasApproved = stored.value.step6.status === 'approved';
       const prevVersion = stored.value.step6.frozenVersion;
@@ -286,7 +276,7 @@ export class RequirementsStore {
   }
 
   async freezeSpec(now: Date = new Date()): Promise<FreezeRequirementResult> {
-    return this.withGate(async () => {
+    return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const current = stored.value;
 

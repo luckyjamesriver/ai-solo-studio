@@ -1,7 +1,7 @@
 import type { ExitOutcome, DeniedOperation } from '../executor/types.js';
 import type { CheckResult } from '../checks/scripts.js';
 import type { FileChange } from '../git/git.js';
-import { adjudicateCheckResult, type CheckAdjudication, type EvidenceIdentityContextForAdjudication } from '../evidence/adjudicate.js';
+import { adjudicateCheckResult, type EvidenceIdentityContextForAdjudication } from '../evidence/adjudicate.js';
 
 /**
  * 验收卡（AISS-A1 语义修正）：

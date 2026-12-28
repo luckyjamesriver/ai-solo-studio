@@ -266,12 +266,6 @@ async function collectFingerprints(dir: string, opts: RunCheckOptions, withInven
 }
 
 /** 相对任务基线提交评估测试范围是否被削弱。 */
-async function currentRunnerIdentity(dir: string): Promise<{ name: string; version: string; packageJsonSha256: string } | undefined> {
-  const scripts = await detectScripts(dir);
-  const runner = scripts.test ? await detectTestRunner(dir, scripts.test) : undefined;
-  return runner ? { name: runner.name, version: runner.version, packageJsonSha256: runner.packageJsonSha256 } : undefined;
-}
-
 async function assessTestScope(
   dir: string,
   opts: RunCheckOptions,
@@ -567,7 +561,7 @@ export async function runCheck(dir: string, name: CheckName, runner: SandboxComm
     const evidence = evidenceFor('unverified', unknownReason, 'weak', { scope, ...extra });
     return { name, status: 'unverified', unknownReason, reason, outcome, output, durationMs: r.durationMs, ...(evidence ? { evidence } : {}) };
   };
-  const failed = (reasonText: string, extra: Partial<HostCheckEvidence> = {}): CheckResult => {
+  const failed = (extra: Partial<HostCheckEvidence> = {}): CheckResult => {
     const evidence = evidenceFor('failed', undefined, 'trusted', { scope, ...extra });
     return { name, status: 'failed', outcome, output, durationMs: r.durationMs, ...(evidence ? { evidence } : {}) };
   };
@@ -575,9 +569,8 @@ export async function runCheck(dir: string, name: CheckName, runner: SandboxComm
   // R1-01 失败优先（也覆盖报告缺失/损坏/复用等组合）：真实进程失败永远先于报告状态判定，
   // 不得因为报告问题降级成「可由用户确认放行」的 unverified。
   if (outcome.kind !== 'exited' || outcome.code !== 0) {
-    const why = outcome.kind === 'timed_out' ? '测试进程超时被终止' : outcome.kind !== 'exited' ? `测试进程异常终止（${outcome.kind}）` : `测试进程退出码 ${outcome.code}`;
     const partial = reportParse.status === 'ok' ? { report: buildReportEvidence({ plan, parse: reportParse, stdoutSummary: parseStdoutSummary(r.stdout) }) } : {};
-    return failed(`${why}，本次不能算通过。`, partial);
+    return failed(partial);
   }
   if (reportParse.status === 'missing') {
     return unverified(
@@ -598,7 +591,7 @@ export async function runCheck(dir: string, name: CheckName, runner: SandboxComm
   const withReport: Partial<HostCheckEvidence> = { report };
 
   // 报告是权威事实：报告里的真实失败同样最高优先（即使外层脚本把失败退出码吞成 0）
-  if (counts.failed > 0) return failed(`结构化报告显示有 ${counts.failed} 项测试失败。`, withReport);
+  if (counts.failed > 0) return failed(withReport);
   // 结构性“没有真实测试”先于完整性细节判定（零测试 / 全跳过本身已经是否决项）
   if (counts.total === 0) return unverified('tests_not_executed', '测试运行器正常结束，但报告显示没有执行任何测试用例（零测试不算通过）。', withReport);
   if (counts.passed === 0 && counts.skipped + counts.todo > 0) {

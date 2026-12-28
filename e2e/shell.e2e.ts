@@ -3968,6 +3968,79 @@ describe('阶段 N2B：6 步建站需求向导、开源模板画廊与默认入�
     expect(await c.page.getByTestId('workbench-novice-entry').isVisible()).toBe(true);
   });
 
+  it('Wave 3 向导离开前可继续编辑、放弃或保存', async () => {
+    const data = mk('n2b-wizard-e2e');
+    const proj = gitProject('n2b-photo-studio', { 'README.md': '# Photo Studio\n' });
+
+    const a = await launch(data);
+    await a.page.getByRole('button', { name: '暂不同意，先看看' }).click();
+    await a.page.getByTestId('env-onboarding').waitFor();
+    await a.page.getByTestId('onboarding-continue').click();
+    await a.page.getByTestId('workbench').waitFor();
+
+    // 通过侧栏进入需求向导，无项目时展示友好引导（无手填路径框），通过系统对话框选项目
+    await a.page.getByTestId('nav-novice-wizard').click();
+    await a.page.getByTestId('wizard-no-project').waitFor();
+    await stubDialog(a.app, proj);
+    await a.page.getByTestId('wizard-choose-project').click();
+    await a.page.getByTestId('wizard-panel-1').waitFor();
+
+    const byId = (id: string) => a.page.getByTestId(id);
+    const name = byId('step1-site-name');
+    const canUnload = () => a.page.evaluate(() =>
+      window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+    expect(await canUnload()).toBe(true);
+    await name.fill('未保存的网站');
+    expect(await canUnload()).toBe(false);
+    for (const id of ['wizard-back-setup', 'wizard-choose-other-project', 'nav-open-project', 'nav-settings']) {
+      await byId(id).click();
+      await byId('wizard-dirty-stay').click();
+      expect(await name.inputValue()).toBe('未保存的网站');
+    }
+    await byId('nav-workbench').click();
+    await byId('wizard-dirty-guard').waitFor({ timeout: 3000 });
+    await byId('wizard-dirty-stay').click();
+    expect(await name.inputValue()).toBe('未保存的网站');
+    await byId('entry-mode-pro').click();
+    await byId('wizard-dirty-discard-leave').click();
+    await byId('workbench').waitFor();
+    await byId('nav-novice-wizard').click();
+    expect(await name.inputValue()).not.toBe('未保存的网站');
+    const invalid = '字'.repeat(121);
+    await name.fill(invalid);
+    await byId('wizard-open-project-board').click();
+    await byId('wizard-dirty-save-leave').click();
+    await byId('wizard-error').waitFor();
+    expect(await name.inputValue()).toBe(invalid);
+    await byId('wizard-dirty-stay').click();
+    await name.fill('保存的网站');
+    await byId('nav-workbench').click();
+    await byId('wizard-dirty-save-leave').click();
+    await byId('workbench').waitFor();
+    await byId('nav-novice-wizard').click();
+    expect(await name.inputValue()).toBe('保存的网站');
+    expect(await canUnload()).toBe(true);
+    const other = gitProject('w3-other', { 'README.md': '# Other' });
+    await stubDialog(a.app, other);
+    await byId('wizard-choose-other-project').click();
+    const select = byId('wizard-project-select');
+    await select.waitFor();
+    await a.page.waitForFunction(() => document.querySelector<HTMLInputElement>('[data-testid="step1-site-name"]')?.value === '');
+    const current = await select.inputValue();
+    const target = await select.locator('option').evaluateAll((items, id) =>
+      items.map((item) => (item as HTMLOptionElement).value).find((value) => value !== id)!, current);
+    await name.fill('另一个项目');
+    await select.selectOption(target);
+    await byId('wizard-dirty-stay').click();
+    expect(await select.inputValue()).toBe(current);
+    expect(await name.inputValue()).toBe('另一个项目');
+    await select.selectOption(target);
+    await byId('wizard-dirty-discard-leave').click();
+    expect(await name.inputValue()).toBe('保存的网站');
+    await select.selectOption(current);
+    expect(await name.inputValue()).toBe('');
+  });
+
   it('6 步需求向导全流程：选项目 → 填 Step 1–5 + 模板画廊双端预览选 MIT 模板 → Step 6 清零阻断并冻结落盘 spec.v1.0.{json,md}', async () => {
     const data = mk('n2b-wizard-e2e');
     const proj = gitProject('n2b-photo-studio', { 'README.md': '# Photo Studio\n' });

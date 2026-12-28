@@ -1,3 +1,4 @@
+import { SerialGate } from '../proc/serial-gate.js';
 import crypto from 'node:crypto';
 import { AppStore, type AppStoreOptions } from './app-store.js';
 import type { SecretVault } from './secret-vault.js';
@@ -96,7 +97,7 @@ function defaultLabel(presetName: string, model: string): string {
  */
 export class ProviderProfileStore {
   private readonly app: AppStore;
-  private gate: Promise<void> = Promise.resolve();
+  private readonly gate = new SerialGate();
 
   constructor(
     dataDir: string,
@@ -105,15 +106,6 @@ export class ProviderProfileStore {
     private readonly budgetGuard?: BudgetGuardHook,
   ) {
     this.app = new AppStore(dataDir, storeOpts);
-  }
-
-  private withGate<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.gate.then(fn, fn);
-    this.gate = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 
   private async readProfilesMap(): Promise<Record<string, StoredProviderProfile>> {
@@ -295,7 +287,7 @@ export class ProviderProfileStore {
       };
     }
 
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const latestProfiles = await this.readProfilesMap();
       const latestExisting = existingId ? latestProfiles[existingId] : undefined;
       if (existingId && !latestExisting) {
@@ -498,7 +490,7 @@ export class ProviderProfileStore {
 
   async deleteProfile(id: string, onDeleted?: (id: string) => Promise<void> | void): Promise<ProviderProfileView[]> {
     if (!PROVIDER_PROFILE_ID_RE.test(id)) throw new Error('无效的配置编号。');
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       // 先从配置清单摘除引用，再删除对应加密密文，杜绝“配置显示可用但密文已丢失”的半删除态
       await this.app.update(
         PROFILES_RECORD_ID,

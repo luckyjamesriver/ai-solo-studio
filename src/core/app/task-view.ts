@@ -2,16 +2,13 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { ExternalImportSummary, Task, TimelineEntry } from '../task/model.js';
 import type { TaskState } from '../task/state.js';
-import type { DeniedOperation } from '../executor/types.js';
 import type { FileChange } from '../git/git.js';
 import { describePermissions, type PermissionSummary } from './permission-text.js';
 import { blockedReadLocations } from '../executor/modes.js';
 import { extractIncomplete } from '../acceptance/incomplete.js';
 import { filterDiagnosticNoise } from './noise.js';
-import { deniedImpactText, deniedText, exitFailureText, notCheckedText, safeRelPath, scrubAiText } from '../acceptance/texts.js';
-import { evidenceStatusText } from '../acceptance/card.js';
-import { saveChecksTextFor } from '../evidence/adjudicate.js';
-import { adjudicateTaskEvidence } from '../evidence/adjudicate.js';
+import { deniedImpactText, deniedText, exitFailureText, safeRelPath, scrubAiText } from '../acceptance/texts.js';
+import { adjudicateTaskEvidence, saveChecksTextFor } from '../evidence/adjudicate.js';
 import { MESSAGES } from '../task/messages.js';
 import {
   classifyTaskState,

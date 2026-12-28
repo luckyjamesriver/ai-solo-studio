@@ -1,3 +1,4 @@
+import { SerialGate } from '../proc/serial-gate.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { AppStore, type AppStoreOptions } from '../app/app-store.js';
@@ -645,7 +646,7 @@ export class CloudflarePagesClient {
  */
 export class CloudflarePagesConfigStore {
   private readonly app: AppStore;
-  private gate: Promise<void> = Promise.resolve();
+  private readonly gate = new SerialGate();
 
   constructor(
     dataDir: string,
@@ -653,15 +654,6 @@ export class CloudflarePagesConfigStore {
     storeOpts: AppStoreOptions = {},
   ) {
     this.app = new AppStore(dataDir, storeOpts);
-  }
-
-  private withGate<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.gate.then(fn, fn);
-    this.gate = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 
   private async readStoredConfig(): Promise<StoredCloudflareConfig | null> {
@@ -777,7 +769,7 @@ export class CloudflarePagesConfigStore {
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }
 
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const avail = await this.vault.isAvailable();
       if (!avail.ok) {
         return {
@@ -866,7 +858,7 @@ export class CloudflarePagesConfigStore {
   }
 
   async clearConfig(): Promise<CloudflareConfigView> {
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const now = new Date().toISOString();
       await this.app.update(CF_CONFIG_RECORD_ID, {}, () => ({ clearedAt: now }), 'cloudflare-config-clear');
       await this.retireLegacyCipher(now);

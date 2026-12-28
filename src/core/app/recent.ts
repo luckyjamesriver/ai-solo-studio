@@ -32,7 +32,7 @@ const normalize = (raw: { entries?: unknown } | null): RecentEntry[] => {
 
 export class RecentProjects {
   private readonly app: AppStore;
-  constructor(private readonly dir: string, private readonly pathOpts: ProjectPathOptions = {}, storeOpts: OpenOptions = {}) {
+  constructor(dir: string, private readonly pathOpts: ProjectPathOptions = {}, storeOpts: OpenOptions = {}) {
     this.app = new AppStore(dir, storeOpts);
   }
 

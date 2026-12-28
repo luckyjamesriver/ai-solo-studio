@@ -1,4 +1,4 @@
-import { scanSiteHtml, editHtml, type HtmlEdit } from './site-html.js';
+import { escapeHtml, scanSiteHtml, editHtml, type HtmlEdit } from './site-html.js';
 import { mergeSiteApp } from './site-app.js';
 import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -78,15 +78,6 @@ export interface LoadedFrozenSpec {
   template: NoviceTemplate;
   rawJsonText: string;
   relativePath: string;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 async function readSafeBytes(

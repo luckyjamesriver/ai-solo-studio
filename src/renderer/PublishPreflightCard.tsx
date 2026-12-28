@@ -13,19 +13,19 @@ export interface PublishPreflightCardProps {
 }
 
 const CATEGORY_LABELS: Record<PreflightCheckCategory, string> = {
-  gate: '发布前置门禁',
-  workspace: '版本与工作区',
+  gate: '发布条件',
+  workspace: '网站版本与本地文件',
   privacy_contact: '隐私与联系方式',
-  not_found_page: '404 静态兜底页',
+  not_found_page: '页面找不到时的提示',
   contact_form: '留言表单与收信',
   license: '开源许可证署名',
   security: '敏感凭证扫描',
-  a11y: '无障碍基线',
+  a11y: '基本无障碍要求',
 };
 
 /**
- * 发布前准备检查卡（Pre-flight）与地区合规分流指引卡（AISS-N4B）。
- * 100% 消费核心层确定的检查报告与深度冻结合规指引，不伪造通过状态。
+ * 发布前准备检查卡（发布前体检）与地区合规分流指引卡（AISS-N4B）。
+ * 只展示核心层确定的检查报告与深度冻结合规指引，不伪造通过状态。
  */
 export function PublishPreflightCard({
   preflight,
@@ -38,13 +38,13 @@ export function PublishPreflightCard({
 
   return (
     <div className="stack" data-testid="publish-preflight-section">
-      {/* 1. Pre-flight 确定性离线发布前检查 */}
+      {/* 1. 发布前体检 确定性离线发布前检查 */}
       <section className="box stack" data-testid="publish-preflight-card">
         <div className="row sb">
           <div className="grow">
-            <h2>发布前准备检查（Pre-flight）</h2>
+            <h2>发布前体检</h2>
             <p className="muted">
-              离线核验冻结规格、Demo 3 双轨解锁、干净工作区与版本一致性、404 兜底、隐私联系、开源署名、零明文密钥及无障碍基线。
+              在本机检查网站版本、页面内容、安全性和无障碍体验。
             </p>
           </div>
           <div className="row">
@@ -55,9 +55,9 @@ export function PublishPreflightCard({
             >
               {preflight
                 ? isReady
-                  ? 'Pre-flight 通过，可进入发布'
-                  : 'Pre-flight 存在阻断项'
-                : '尚未运行 Pre-flight'}
+                  ? '已通过，可以发布'
+                  : '有问题需要处理'
+                : '尚未检查'}
             </span>
             <button
               type="button"
@@ -65,19 +65,19 @@ export function PublishPreflightCard({
               disabled={busy}
               onClick={() => void onRunPreflight()}
             >
-              {runningPreflight ? '正在运行发布前检查…' : '运行发布前检查（Pre-flight）'}
+              {runningPreflight ? '正在运行发布前检查…' : '开始体检'}
             </button>
           </div>
         </div>
 
         {!preflight ? (
           <p className="muted" data-testid="publish-preflight-empty">
-            点击上方「运行发布前检查（Pre-flight）」核实当前干净版本是否满足上线条件；只有 8 项检查全部通过后，才会开放部署与静态包导出按钮。
+            请先检查当前版本。全部 8 项通过后，才能上线或导出。
           </p>
         ) : (
           <div className="stack">
             <div className="row publish-meta-strip">
-              {preflight.specVersion && <span className="tag">冻结规格 {preflight.specVersion}</span>}
+              {preflight.specVersion && <span className="tag">已确认的需求 {preflight.specVersion}</span>}
               {preflight.checkedCommitSha && (
                 <span className="tag">
                   核验版本 <code>{preflight.checkedCommitSha.slice(0, 7)}</code>
@@ -85,7 +85,7 @@ export function PublishPreflightCard({
               )}
               {preflight.willAutoGenerate404Page && (
                 <span className="tag ok" data-testid="publish-404-autogen-badge">
-                  打包时自动生成零外链离线 404.html
+                  打包时自动生成提示页（404.html）
                 </span>
               )}
               {preflight.hasExisting404Page && (
@@ -138,7 +138,7 @@ export function PublishPreflightCard({
         <div>
           <h2>{complianceGuide.headline}</h2>
           <div className="box wbox" data-testid="publish-compliance-disclaimer">
-            <strong>责任与合规边界声明</strong>
+            <strong>哪些手续需要自己办理</strong>
             <p className="muted">{complianceGuide.honestyDisclaimer}</p>
           </div>
         </div>

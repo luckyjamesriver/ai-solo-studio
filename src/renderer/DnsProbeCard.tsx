@@ -56,9 +56,9 @@ export function DnsProbeCard({
     <section className="box stack" data-testid="publish-dns-card">
       <div className="row sb">
         <div className="grow">
-          <h2>域名绑定与真实 DNS / HTTPS 状态探测</h2>
+          <h2>设置域名并检查能否访问</h2>
           <p className="muted">
-            填写你已拥有的纯域名以生成 CNAME 解析指引，并可随时发起真实 DNS 与证书可达性探测（如实展示未检测到 / 同步中 / 已生效，不展示虚假百分比）。
+            填入你的域名，按下表到域名服务商处添加记录，再回来检查是否生效。
           </p>
         </div>
         {cloudflareProjectName ? (
@@ -72,12 +72,12 @@ export function DnsProbeCard({
 
       <div className="publish-domain-form">
         <div className="grow">
-          <label htmlFor="publish-domain-input">自定义域名（纯域名，不含协议头或路径）</label>
+          <label htmlFor="publish-domain-input">你的域名</label>
           <input
             id="publish-domain-input"
             type="text"
             data-testid="publish-domain-input"
-            placeholder="例如：studio.example.com（纯域名，勿带协议头或斜杠）"
+            placeholder="例如：studio.example.com（只填域名）"
             value={domainInput}
             disabled={busy}
             onChange={(e) => setDomainInput(e.target.value)}
@@ -110,7 +110,7 @@ export function DnsProbeCard({
       {/* 解析指引表 */}
       {recordsGuide.length > 0 ? (
         <div className="stack" data-testid="publish-dns-guide-section">
-          <strong>DNS 解析记录指引表</strong>
+          <strong>在域名服务商处填写以下记录</strong>
           <div className="publish-table-wrap">
             <table className="publish-dns-table" data-testid="publish-dns-guide-table">
               <thead>
@@ -160,7 +160,7 @@ export function DnsProbeCard({
             disabled={busy}
             onChange={(e) => setCheckHttps(e.target.checked)}
           />
-          <span>同时探测公网 HTTPS 证书与响应可达性</span>
+          <span>同时检查证书和网站能否安全访问</span>
         </label>
         <div className="row">
           {!disclosureAccepted && onOpenDisclosure && (
@@ -185,7 +185,7 @@ export function DnsProbeCard({
               })
             }
           >
-            {probingDns ? '正在发起真实 DNS 探测…' : '探测真实 DNS 与证书状态'}
+            {probingDns ? '正在检查域名…' : '检查域名是否生效'}
           </button>
         </div>
       </div>
@@ -222,7 +222,7 @@ export function DnsProbeCard({
 
           <div className="publish-dns-facts">
             <div>
-              <strong>观测到的 CNAME：</strong>
+              <strong>查到的 CNAME：</strong>
               {lastProbe.observedCnames.length > 0 ? (
                 <span>
                   {lastProbe.observedCnames.map((c) => (
@@ -236,7 +236,7 @@ export function DnsProbeCard({
               )}
             </div>
             <div>
-              <strong>观测到的 IP 记录：</strong>
+              <strong>查到的 IP 记录：</strong>
               {lastProbe.observedAddresses.length > 0 ? (
                 <span>
                   {lastProbe.observedAddresses.map((ip) => (
