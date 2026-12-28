@@ -16,7 +16,8 @@ export interface SiteElement {
 export function scanSiteHtml(html: string) {
   const elements: SiteElement[] = [];
   const stack: SiteElement[] = [];
-  const token = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w:-]*)(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>/i;
+  const token = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w:-]*)(?=[\t\n\f\r />])/i;
+  const space = (c: string | undefined) => c !== undefined && /[\t\n\f\r ]/.test(c);
   let cursor = 0;
   let templateDepth = 0;
   while (cursor < html.length) {
@@ -27,6 +28,9 @@ export function scanSiteHtml(html: string) {
     if (!match[2]) continue;
     const tag = match[2].toLowerCase();
     if (match[1]) {
+      const end = html.indexOf('>', cursor);
+      if (end < 0) throw new Error('HTML 结束标签未闭合：' + tag);
+      cursor = end + 1;
       if (templateDepth) {
         if (tag === 'template') templateDepth--;
         continue;
@@ -41,6 +45,51 @@ export function scanSiteHtml(html: string) {
       }
       continue;
     }
+    const attrs = new Map<string, string>();
+    const spans = new Map<string, [number, number]>();
+    while (cursor < html.length) {
+      while (space(html[cursor])) cursor++;
+      if (html[cursor] === '>') break;
+      if (html[cursor] === '/') {
+        cursor++;
+        while (space(html[cursor])) cursor++;
+        if (html[cursor] !== '>') throw new Error('HTML 自闭合标记后存在多余字符');
+        break;
+      }
+      const nameStart = cursor;
+      while (cursor < html.length && !/[\t\n\f\r "'<>/=]/.test(html[cursor]!)) cursor++;
+      if (cursor === nameStart) throw new Error('HTML 属性名无效：' + tag);
+      const key = html.slice(nameStart, cursor).toLowerCase();
+      if (attrs.has(key)) throw new Error('HTML 属性重复：' + key);
+      let end = cursor;
+      let value = '';
+      while (space(html[cursor])) cursor++;
+      if (html[cursor] === '=') {
+        cursor++;
+        while (space(html[cursor])) cursor++;
+        const quote = html[cursor];
+        if (quote === '"' || quote === "'") {
+          cursor++;
+          const close = html.indexOf(quote, cursor);
+          if (close < 0) throw new Error('HTML 属性引号未闭合：' + key);
+          value = html.slice(cursor, close);
+          cursor = close + 1;
+        } else {
+          const valueStart = cursor;
+          while (cursor < html.length && !space(html[cursor]) && html[cursor] !== '>') {
+            if (/["'=<`]/.test(html[cursor]!)) throw new Error('HTML 属性值无效：' + key);
+            cursor++;
+          }
+          if (cursor === valueStart) throw new Error('HTML 属性缺少值：' + key);
+          value = html.slice(valueStart, cursor);
+        }
+        end = cursor;
+      }
+      attrs.set(key, value);
+      spans.set(key, [nameStart, end]);
+    }
+    if (html[cursor] !== '>') throw new Error('HTML 起始标签未闭合：' + tag);
+    cursor++;
     if (tag === 'template') { templateDepth++; continue; }
     const openEnd = cursor;
     let close = -1;
@@ -53,19 +102,12 @@ export function scanSiteHtml(html: string) {
     if (templateDepth) continue;
     const parent = stack.at(-1);
     const node: SiteElement = {
-      tag, attrs: new Map(), spans: new Map(), start, openEnd,
+      tag, attrs, spans, start, openEnd,
       close, end: close < 0 ? -1 : cursor, parent, disabled: false, disabledByParent: !!parent?.disabled,
     };
     if (tag === 'legend' && parent?.tag === 'fieldset' && !parent.firstLegend) {
       parent.firstLegend = node;
       node.disabledByParent = parent.disabledByParent;
-    }
-    const offset = start + 1 + tag.length;
-    for (const a of match[3]!.matchAll(/\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
-      const key = a[1]!.toLowerCase();
-      if (node.attrs.has(key)) throw new Error('HTML 属性重复：' + key);
-      node.attrs.set(key, a[2] ?? a[3] ?? a[4] ?? '');
-      node.spans.set(key, [offset + a.index, offset + a.index + a[0].length]);
     }
     node.disabled = node.disabledByParent ||
       (/^(fieldset|input|textarea|button|select)$/.test(tag) && node.attrs.has('disabled'));

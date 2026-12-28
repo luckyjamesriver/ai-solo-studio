@@ -426,16 +426,16 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         await delay(100);
         if (!groupGone()) {
           signalGroup('SIGKILL');
-          afterKill();
           for (let i = 0; i < 25 && !groupGone(); i++) await delay(20);
         }
-        if (!groupGone()) {
+        afterKill();
+        const { code, forced } = await drained;
+        // 强制排空时可能仍有后代持有管道。macOS 用户态无法仅靠进程组核实 setsid 且关闭全部继承 fd 的后代。
+        if (!groupGone() || forced) {
           finish({ status: 'unavailable', terminationUnconfirmed: true,
             reason: '已发出停止信号，但沙箱内仍有后代进程未确认退出。' });
           return;
         }
-        afterKill();
-        const code = await drained;
         finish(req.signal?.aborted ? cancelled : result(code));
       };
       const abort = () => { void terminate(); };
@@ -454,9 +454,9 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         if (!stopping) finish({ status: 'unavailable', reason: err.message });
       });
       let afterKill: () => void;
-      const drained = new Promise<number | null>(done => {
-        afterKill = onChildDrained(child, (code) => {
-          done(code);
+      const drained = new Promise<{ code: number | null; forced: boolean }>(done => {
+        afterKill = onChildDrained(child, (code, _signal, forced) => {
+          done({ code, forced });
           if (!stopping) finish(result(code));
         }, () => clearTimeout(timer));
       });

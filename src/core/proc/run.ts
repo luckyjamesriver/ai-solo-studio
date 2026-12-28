@@ -79,16 +79,16 @@ function decodeUtf8WithinBudget(chunks: Buffer[]): string {
 /** 主进程退出后允许管道排空。继承写端的后代不能无限延长等待。 */
 export function onChildDrained(
   child: ChildProcess,
-  done: (code: number | null, signal: NodeJS.Signals | null) => void,
+  done: (code: number | null, signal: NodeJS.Signals | null, forcedDrain: boolean) => void,
   onExit?: () => void,
 ) {
   let timer: NodeJS.Timeout | undefined;
   let finished = false;
-  const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+  const finish = (code: number | null, signal: NodeJS.Signals | null, forcedDrain: boolean) => {
     if (finished) return;
     finished = true;
     clearTimeout(timer);
-    done(code, signal);
+    done(code, signal, forcedDrain);
   };
   const drain = (code: number | null, signal: NodeJS.Signals | null) => {
     if (finished || timer) return;
@@ -96,14 +96,14 @@ export function onChildDrained(
       child.stdout?.destroy();
       child.stderr?.destroy();
       child.stdin?.destroy();
-      finish(code, signal);
+      finish(code, signal, true);
     }, 250);
   };
   child.once('exit', (code, signal) => {
     onExit?.();
     drain(code, signal);
   });
-  child.once('close', finish);
+  child.once('close', (code, signal) => finish(code, signal, false));
   return () => drain(null, 'SIGKILL');
 }
 

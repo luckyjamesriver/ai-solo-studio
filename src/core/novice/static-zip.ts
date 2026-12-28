@@ -151,11 +151,17 @@ export function sanitizeHtmlForProductionBundle(
     checkForm(opts.contactFormEnabled);
   }
   const edits: HtmlEdit[] = [];
+  function removeAttribute(span: [number, number] | undefined) {
+    if (!span) return;
+    const [start, end] = span;
+    // 右侧紧跟下一属性时保留左侧空格，防止标签名和属性名粘连。
+    const trim = start > 0 && /\s/.test(html[start - 1]!) && (end >= html.length || /[\s/>]/.test(html[end]!));
+    edits.push([trim ? start - 1 : start, end, '']);
+  }
   if (banner) edits.push([banner.start, banner.end, '']);
   for (const node of elements) {
     if (node.tag === 'html') {
-      const stage = node.spans.get('data-demo-stage');
-      if (stage) edits.push([...stage, '']);
+      removeAttribute(node.spans.get('data-demo-stage'));
     }
     if (node.tag === 'title') {
       const title = html.slice(node.openEnd, node.close);
@@ -165,8 +171,7 @@ export function sanitizeHtmlForProductionBundle(
   if (form && opts.contactFormEnabled && opts.contactFormEndpoint) {
     const endpoint = escapeHtml(opts.contactFormEndpoint);
     for (const attr of ['action', 'method', 'data-delivery-endpoint', 'data-form-mode']) {
-      const span = form.spans.get(attr);
-      if (span) edits.push([...span, '']);
+      removeAttribute(form.spans.get(attr));
     }
     const pos = form.openEnd - 1;
     edits.push([pos, pos, ` action="${endpoint}" method="POST" data-form-mode="production_delivery" data-delivery-endpoint="${endpoint}"`]);

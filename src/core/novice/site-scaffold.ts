@@ -881,7 +881,8 @@ function renderPackageJson(siteName: string, existing: string | null): string {
 }
 
 export async function managedPackageDigest(root: string) {
-  const raw = await readSafeFileInsideRoot(root, 'package.json');
+  const realRoot = await fsp.realpath(root);
+  const raw = await readSafeFileInsideRoot(realRoot, 'package.json');
   if (!raw) return null;
   const scripts = JSON.parse(raw)?.scripts;
   if (scripts?.build !== managedScripts.build || scripts.test !== managedScripts.test ||

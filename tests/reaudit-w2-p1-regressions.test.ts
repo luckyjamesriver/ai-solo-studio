@@ -3,6 +3,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OpenProjectManager } from '../src/core/app/open-projects.js';
+import { MESSAGES } from '../src/core/task/messages.js';
+import { scanSiteHtml } from '../src/core/novice/site-html.js';
 import { TaskController } from '../src/core/app/task-controller.js';
 import { TaskPrefs } from '../src/core/app/prefs.js';
 import { FakeExecutor } from '../src/core/executor/adapters/fake.js';
@@ -262,6 +265,7 @@ describe('C 计费、执行和生命周期', () => {
     expect(job.events).toBeInstanceOf(Channel);
     const blocked = events.filter(e => e.type === 'blocked');
     expect(blocked).toHaveLength(terminationUnconfirmed ? 1 : 0);
+    if (terminationUnconfirmed) expect(events.at(-1)).toMatchObject({ denied: [blocked[0]?.operation] });
     if (terminationUnconfirmed) expect(blocked[0]?.operation.description).toContain('后代进程未确认退出');
   });
 
@@ -691,5 +695,139 @@ describe('R2 进程、握手、列表与诊断', () => {
     const err = new G.GitError('git worktree 失败', 'fatal: config.lock exists\nhttps://user:password@repo.invalid/path');
     expect(err.message).toMatch(/^git worktree 失败.*config\.lock/);
     expect(err.message).not.toMatch(/password|[\r\n]/);
+  });
+});
+
+describe('R3 增量复审', () => {
+  it('P1-1 自检识别紧跟引号的禁用与非提交属性', async () => {
+    const { repo, ctl } = await project();
+    await ctl.demoBootstrap('demo_3_candidate');
+    const file = path.join(repo, 'index.html');
+    const source = await fs.readFile(file, 'utf8');
+    const check = () => spawnSync(process.execPath, ['scripts/test-site.mjs'], { cwd: repo }).status;
+    expect(check()).toBe(0);
+    for (const html of [
+      source.replace('id="contact-submit-btn"', '$&disabled'),
+      source.replace('type="submit"', '').replace('id="contact-submit-btn"', '$&type="button"'),
+      source.replace('id="visitor-name"', '$&disabled'),
+    ]) {
+      await fs.writeFile(file, html);
+      expect.soft(check()).toBe(1);
+    }
+  });
+
+  it('P1-1 双向紧邻属性只保留冻结网关，删除首属性不粘连', () => {
+    for (const attrs of [
+      'id="studio-contact-form"action="https://evil.example"data-delivery-endpoint="https://evil.example"',
+      'action="https://evil.example"id="studio-contact-form"',
+      "method='GET'id='studio-contact-form'data-form-mode='demo'",
+    ]) {
+      const html = sanitizeHtmlForProductionBundle(
+        `<html data-demo-stage="demo"lang="zh"><form ${attrs}></form></html>`,
+        { contactFormEnabled: true, contactFormEndpoint: endpoint },
+      );
+      expect.soft(html).not.toMatch(/evil\.example|data-demo-stage|GET/);
+      expect.soft(html).toMatch(/^<html\s+lang="zh"><form\s+id=/);
+      for (const key of ['action', 'data-delivery-endpoint']) {
+        expect.soft(html.match(new RegExp(key + '=[^ >]+', 'g'))).toEqual([key + '="' + endpoint + '"']);
+      }
+      expect.soft(html.match(/method=[^ >]+/g)).toEqual(['method="POST"']);
+    }
+  });
+
+  it('P1-1 属性跨度不吞空格，拒绝孤立残片、未闭引号和重复属性', () => {
+    const html = '<input id = "v"required name=visitor disabled />';
+    const el = scanSiteHtml(html).elements[0]!;
+    expect.soft([...el.spans.values()].map(([s, e]) => html.slice(s, e)))
+      .toEqual(['id = "v"', 'required', 'name=visitor', 'disabled']);
+    for (const attrs of ['a="x"A="y"', 'disabled"x"', '/ bad', '=x', 'x=', 'x=a=b', 'x=a"b"', 'x=a`b', '<bad', 'x="open']) {
+      expect.soft(() => scanSiteHtml('<input ' + attrs + '>'), attrs).toThrow();
+    }
+  });
+
+  it('P1-2 持续写盘失败后工作台、验收、项目锁与开工一致，磁盘原件不变', async () => {
+    const { repo, ctl } = await project();
+    await ctl.list();
+    const runner = ctl['r']();
+    await G.commitPaths(repo, ['docs/requirements/spec.v1.0.json', 'docs/requirements/spec.v1.0.md'], '冻结测试规格');
+    const confirmed = async (file: string) => {
+      const other = new TaskRunner({ repo, runChecks: false, executor: new FakeExecutor([{ do: 'write', path: file, content: 'ok' }]) });
+      const { id } = await other.create(file);
+      await other.setPlan(id, { goal: file, inScope: [], outOfScope: [], risks: [], irreversible: [], criteria: [] });
+      await other.approve(id);
+      await other.start(id);
+      await other.confirm(id, { overall: true });
+      return id;
+    };
+    const saved = await confirmed('saved.txt');
+    expect(await runner.save(saved, { confirmUnchecked: true })).toMatchObject({ ok: true });
+    const pending = await confirmed('pending.txt');
+    await expect(ctl.start(pending, false)).rejects.toThrow('任务必须先经你批准才能开工。');
+    const head = await G.headSha(repo);
+    const t = await runner.create('持续中断');
+    await runner.setPlan(t.id, { goal: '核对', inScope: [], outOfScope: [], risks: [], irreversible: [], criteria: [] });
+    await runner.approve(t.id);
+    const save = runner.store.save.bind(runner.store);
+    vi.spyOn(runner.store, 'save').mockImplementation(async (task, opts) => {
+      if (task.id === t.id && task.exit) throw new Error('R3_DISK');
+      return save(task, opts);
+    });
+    await expect(runner.start(t.id)).rejects.toThrow('R3_DISK');
+    const disk = await runner.store.get(t.id);
+    expect(disk?.state).toBe('running');
+    expect(disk?.manualReview).toBeUndefined();
+    const manager = new OpenProjectManager();
+    manager.open({ id: 'r3', path: repo, controller: ctl, recordStore: await ctl.openRecordStore() });
+    const board = await manager.getWorkbench();
+    expect.soft(board.counts.running).toBe(0);
+    expect.soft(board.projects[0]).toMatchObject({ runningCount: 0, hasAbnormal: true, manualReviewLocked: true });
+    expect.soft(board.needsDecision.find(entry => entry.taskId === t.id)).toMatchObject({ taskId: t.id, isAbnormal: true, statusLabel: '已锁定' });
+    expect.soft((await ctl.list()).tasks.find(task => task.id === t.id)).toMatchObject({ running: false, layer: { isAbnormal: true } });
+    expect.soft(await ctl.hasRunningTasks()).toBe(false);
+    expect.soft(await ctl.getAcceptanceView(t.id)).toMatchObject({
+      readOnly: true, abnormalReason: expect.stringContaining('执行中断'), verdict: expect.stringContaining('执行中断'),
+    });
+    const locked = { ok: false, reason: 'project_locked', blockingTaskId: t.id };
+    expect.soft(await runner.save(pending, { confirmUnchecked: true })).toMatchObject(locked);
+    expect.soft(await runner.undo(saved)).toMatchObject(locked);
+    expect.soft(await G.headSha(repo)).toBe(head);
+    expect.soft((await ctl.stop(t.id)).layer.isAbnormal).toBe(true);
+    await expect.soft(ctl.demoBootstrap()).rejects.toThrow(MESSAGES.abnormal);
+    await expect.soft(ctl.start(t.id, false)).rejects.toThrow(MESSAGES.abnormal);
+    expect(await runner.store.get(t.id)).toEqual(disk);
+  });
+
+  it('P2-1 通过项目符号链接首次初始化和机器验收一次成功', async () => {
+    const { repo } = await project();
+    await RecordStore.closeAll();
+    const dir = await tmpDir();
+    dirs.push(dir);
+    const alias = path.join(dir, 'alias');
+    await fs.symlink(repo, alias, 'dir');
+    const ctl = new TaskController({
+      repo: alias, prefs: new TaskPrefs(dir), makeExecutor: () => new FakeExecutor([]),
+      fallbackSandboxRunner: testSandboxRunner(), pickDirectory: async () => null,
+    });
+    const before = await G.headSha(repo);
+    const initialized = await ctl.demoBootstrap('demo_3_candidate');
+    expect(initialized.initialized).toBe(true);
+    expect(await G.headSha(repo)).not.toBe(before);
+    expect((await ctl.demoGetState()).currentCommitSha).toBe(await G.headSha(repo));
+    expect((await ctl.demoRunAcceptance()).acceptance.machineTrack.status).toBe('passed');
+  });
+
+  it.runIf(process.platform === 'darwin')('P2-2 不同进程组仍持有输出管道时不可确认已停止', async () => {
+    const cwd = await tmpDir('w2-drain-');
+    dirs.push(cwd);
+    const ac = new AbortController();
+    const child = "require('node:fs').writeFileSync('ready','1');setTimeout(()=>{},1100)";
+    const parent = "require('node:child_process').spawn(process.execPath,['-e'," + JSON.stringify(child) + "],{detached:true,stdio:'inherit'})";
+    const result = new SeatbeltSandboxRunner().runCommand({ cwd, env: {}, argv: [process.execPath, '-e', parent], timeoutMs: 5000, signal: ac.signal });
+    try {
+      await vi.waitFor(() => fs.access(path.join(cwd, 'ready')), { timeout: 3500, interval: 15 });
+    } finally {
+      ac.abort();
+    }
+    expect(await result).toMatchObject({ status: 'unavailable', terminationUnconfirmed: true, reason: expect.stringContaining('未确认退出') });
   });
 });

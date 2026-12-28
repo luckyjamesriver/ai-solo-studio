@@ -175,6 +175,12 @@ export class TaskRunner extends EventEmitter {
   isLiveRunning(t: Task): boolean {
     return t.state === 'running' && (!t.runId || this.interruptedRuns.get(t.id) !== t.runId);
   }
+
+  /** 持续写盘失败时只投影到读视图，保留磁盘记录供下次启动核对。 */
+  decorateTask(t: Task): Task {
+    if (t.state !== 'running' || this.isLiveRunning(t) || t.manualReview) return t;
+    return { ...t, manualReview: { reason: '执行中断，未能保存结束状态，请重新打开项目核对。', at: t.updatedAt } };
+  }
   private taskSandboxes = new Map<string, SandboxCommandRunner | undefined>();
   /** start() 已进入、尚未结束的任务；停止请求只要落在这个窗口内就必须生效。 */
   private starting = new Set<string>();
@@ -1604,7 +1610,9 @@ export class TaskRunner extends EventEmitter {
 
   private async findProjectLock(excludeTaskId: string): Promise<Task | null> {
     for (const listed of await this.store.list()) {
-      if (listed.id !== excludeTaskId && listed.manualReview) return listed;
+      if (listed.id === excludeTaskId) continue;
+      const task = this.decorateTask(listed);
+      if (task.manualReview) return task;
     }
     return null;
   }
