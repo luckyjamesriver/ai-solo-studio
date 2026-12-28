@@ -243,7 +243,10 @@ export class TaskController {
       projectRoot: this.o.repo,
       getRecordStore: () => this.openRecordStore(),
       createTask: (request, taskId) => this.create(request, taskId),
-      listTasks: () => this.listTasksRaw(),
+      getTask: async id => {
+        await this.ready();
+        return this.r().store.get(id);
+      },
       getSandboxRunner: () => this.r().resolveProjectSandboxRunner(),
       checkProjectBlockingReason: async () => {
         if ((await this.hasActiveTaskOperations()) || this.publish?.hasActiveOperations()) {

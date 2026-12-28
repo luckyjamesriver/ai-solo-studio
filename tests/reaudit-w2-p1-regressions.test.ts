@@ -136,8 +136,10 @@ describe('B 批注与修订', () => {
     const replace = { replaceAnnotationId: annotation.id };
     await expect(ctl.demoSubmitAnnotation(replace)).rejects.toThrow();
     const list = ctl.listTasksRaw.bind(ctl);
-    const undone = vi.spyOn(ctl, 'listTasksRaw').mockImplementation(async () =>
-      (await list()).map(task => ({ ...task, state: 'undone' as const })));
+    const undone = vi.spyOn(ctl['demoStore']() as any, 'getTask').mockImplementation(async (id: unknown) => {
+      const task = (await list()).find(t => t.id === id);
+      return task ? { ...task, state: 'undone' } : null;
+    });
     const state = await ctl.demoGetState();
     expect(page(state)).toContain('重新生成修改任务');
     expect(page(state)).toContain('忽略此条批注');
@@ -516,5 +518,70 @@ describe('R2 站点与发布', () => {
     const { preflight } = await ctl.publishRunPreflight();
     expect(preflight.blockingReasons.join(' ')).toContain('同步');
     expect(preflight.items.some(i => i.code === 'demo_stage_not_candidate')).toBe(false);
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe('R2 批注恢复', () => {
+  it('P1-1 任务查询异常或结果不完整时，已提交批注不报失败也不能重派', async () => {
+    const { ctl } = await project();
+    await ctl.demoBootstrap();
+    const list = vi.spyOn(ctl, 'listTasksRaw').mockRejectedValue(new Error('unavailable'));
+    const lookup = vi.spyOn(ctl['demoStore']() as any, 'getTask').mockRejectedValue(new Error('记录损坏'));
+    const { annotation } = await ctl.demoSubmitAnnotation(pin);
+    expect((await ctl.demoGetState()).recoverableAnnotationIds).toEqual([]);
+    list.mockResolvedValue([]);
+    ctl['r']().store.problems = [{ id: annotation.linkedTaskId!, error: new Error('记录损坏') }];
+    expect((await ctl.demoGetState()).recoverableAnnotationIds).toEqual([]);
+    await expect(ctl.demoSubmitAnnotation({ replaceAnnotationId: annotation.id })).rejects.toThrow();
+    lookup.mockRestore();
+    list.mockRestore();
+    expect(await ctl.listTasksRaw()).toHaveLength(1);
+  });
+
+  async function interrupted() {
+    const { ctl, repo } = await project();
+    await ctl.demoBootstrap();
+    vi.spyOn(ctl, 'create').mockRejectedValueOnce(new Error('interrupted'));
+    await expect(ctl.demoSubmitAnnotation(pin)).rejects.toThrow('interrupted');
+    const view = await ctl.demoGetState();
+    return { ctl, repo, view, id: view.annotations[0]!.id };
+  }
+
+  it('P2-1 缺失任务不显示无效链接，重派后恢复真实链接', async () => {
+    const { ctl, view, id } = await interrupted();
+    expect(page(view)).not.toContain('查看任务');
+    expect(page(view)).toContain('重新生成修改任务');
+    expect(page(view)).toContain('忽略此条批注');
+    const res = await ctl.demoSubmitAnnotation({ replaceAnnotationId: id });
+    expect(page(res.state)).toContain('查看任务 ' + res.task.id);
+  });
+
+  it('P2-2 错峰跨控制器重派不产生第二个任务', async () => {
+    const { ctl, repo, id } = await interrupted();
+    const dir = await tmpDir();
+    dirs.push(dir);
+    const other = new TaskController({ repo, prefs: new TaskPrefs(dir), makeExecutor: () => new FakeExecutor([]), pickDirectory: async () => null });
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const original = ctl.create.bind(ctl);
+    vi.spyOn(ctl, 'create').mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return original(...args);
+    });
+    const first = ctl.demoSubmitAnnotation({ replaceAnnotationId: id });
+    await entered.promise;
+    const second = other.demoSubmitAnnotation({ replaceAnnotationId: id });
+    const done = Promise.allSettled([first, second]);
+    await Promise.race([second.catch(() => {}), new Promise(r => setTimeout(r, 450))]);
+    release.resolve();
+    expect((await done).map(r => r.status)).toEqual(['fulfilled', 'rejected']);
+    expect((await ctl.listTasksRaw()).map(t => t.id)).toEqual([(await ctl.demoGetState()).annotations[0]!.linkedTaskId]);
   });
 });

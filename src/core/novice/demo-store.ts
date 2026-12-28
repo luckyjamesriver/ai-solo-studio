@@ -99,6 +99,8 @@ export interface NoviceDemoStateView {
   specFrozen: boolean;
   specSyncRequired?: boolean;
   recoverableAnnotationIds?: string[];
+  linkedAnnotationIds?: string[];
+  unknownTaskAnnotationIds?: string[];
   currentStage: DemoStage | null;
   honestyMeta: DemoStageHonestyMeta | null;
   allStagesMeta: DemoStageHonestyMeta[];
@@ -137,8 +139,8 @@ export interface DemoStoreOptions {
   getRecordStore: () => Promise<RecordStore>;
   /** 100% 复用现有 TaskController.createTask 在独立 worktree 创建施工任务 */
   createTask: (request: string, taskId: string) => Promise<TaskView>;
-  /** 读取当前项目任务列表，用于自动回填已保存批注任务的真实 mergeCommit 与对比快照 */
-  listTasks?: () => Promise<Task[]>;
+  /** 只有明确读到 null 才是缺失。读取异常不得当作任务不存在。 */
+  getTask?: (id: string) => Promise<Task | null>;
   /** 复用 TaskController / TaskRunner 的受限沙箱命令运行器，绝不宿主直跑脚本 */
   getSandboxRunner: () => Promise<SandboxCommandRunner | undefined>;
   /** 检查项目是否存在施工中任务或 manualReview 异常锁定 */
@@ -176,7 +178,7 @@ export class DemoStore {
   private readonly projectRoot: string;
   private readonly getRecordStore: () => Promise<RecordStore>;
   private readonly createTaskFn: (request: string, taskId: string) => Promise<TaskView>;
-  private readonly listTasksFn: (() => Promise<Task[]>) | undefined;
+  private readonly getTask: DemoStoreOptions['getTask'];
   private readonly getSandboxRunner: () => Promise<SandboxCommandRunner | undefined>;
   private readonly checkProjectBlockingReason: (() => Promise<string | null>) | undefined;
   private readonly resolveRequirementFreezeState:
@@ -203,7 +205,7 @@ export class DemoStore {
     this.projectRoot = opts.projectRoot;
     this.getRecordStore = opts.getRecordStore;
     this.createTaskFn = opts.createTask;
-    this.listTasksFn = opts.listTasks;
+    this.getTask = opts.getTask;
     this.getSandboxRunner = opts.getSandboxRunner;
     this.checkProjectBlockingReason = opts.checkProjectBlockingReason;
     this.resolveRequirementFreezeState = opts.resolveRequirementFreezeState;
@@ -302,6 +304,20 @@ export class DemoStore {
     };
   }
 
+  private async annotationTasks(rec: NoviceDemoRecord) {
+    const tasks = new Map<string, Task | null>();
+    if (!this.getTask) return tasks;
+    for (const { linkedTaskId: id } of rec.annotations) {
+      if (!id || tasks.has(id)) continue;
+      try {
+        tasks.set(id, await this.getTask(id));
+      } catch {
+        // 保持未知，展示批注但不允许重派或忽略。
+      }
+    }
+    return tasks;
+  }
+
   /**
    * 自动对账：
    * 1. 若某条视觉批注关联的 Task 已保存合入主线（`state === 'saved'` 且具备真实 40 位 `mergeCommit`），
@@ -313,6 +329,7 @@ export class DemoStore {
     store: RecordStore,
     stored: Stored<NoviceDemoRecord>,
     now: Date,
+    snapshot?: Map<string, Task | null>,
   ): Promise<Stored<NoviceDemoRecord>> {
     const cur = stored.value;
     if (!cur.initialized || !cur.currentStage) {
@@ -325,91 +342,79 @@ export class DemoStore {
     let nextCurrentSha = cur.currentCommitSha;
     let nextAcceptance = cur.acceptance;
 
-    const linkedAnnotations = nextAnnotations.filter((a) => a.linkedTaskId !== null);
-    if (linkedAnnotations.length > 0 && this.listTasksFn) {
-      let tasks: Task[] | null = null;
-      try {
-        tasks = await this.listTasksFn();
-      } catch {
-        // 读取任务列表异常时不按“空列表”误删或篡改已有批注状态，保守跳过本轮任务同步
-        tasks = null;
-      }
-      if (tasks !== null) {
-        const taskById = new Map(tasks.map((t) => [t.id, t]));
-        for (const ann of nextAnnotations) {
-          if (!ann.linkedTaskId) continue;
-          const matched = taskById.get(ann.linkedTaskId);
-          if (!matched) continue;
+    const taskById = snapshot ?? await this.annotationTasks(cur);
+    for (const ann of nextAnnotations) {
+      if (!ann.linkedTaskId) continue;
+      const matched = taskById.get(ann.linkedTaskId);
+      if (!matched) continue;
 
-          const mergeSha = matched.saveRecord?.mergeCommit;
-          if (matched.state === 'saved' && mergeSha && HEX40_SHA_RE.test(mergeSha)) {
-            if (ann.resolvedCommitSha !== mergeSha || ann.status !== 'resolved') {
-              ann.resolvedCommitSha = mergeSha;
-              ann.status = 'resolved';
-              mutated = true;
-              nextCurrentSha = mergeSha;
-              const parentSha =
-                (await G.resolveCommit(this.projectRoot, `${mergeSha}^1`)) ??
-                matched.worktree?.baseSha ??
-                cur.currentCommitSha;
-              if (
-                parentSha &&
-                HEX40_SHA_RE.test(parentSha) &&
-                parentSha !== mergeSha &&
-                !nextSnapshots.some((s) => s.afterCommitSha === mergeSha)
-              ) {
-                const changedFiles = await G.changedFilesBetween(
-                  this.projectRoot,
-                  parentSha,
-                  mergeSha,
-                );
-                if (changedFiles.length > 0) {
-                  nextSnapshots.push(
-                    createDemoDiffSnapshot({
-                      demoStage: ann.demoStage,
-                      beforeCommitSha: parentSha,
-                      afterCommitSha: mergeSha,
-                      changedFiles,
-                      summary: `完成视觉批注修改：${ann.comment.slice(0, 80)}`,
-                      annotationIds: [ann.id],
-                      createdAt: now.toISOString(),
-                    }),
-                  );
-                }
-              }
-            }
-          } else if (
-            matched.state === 'discarded' ||
-            matched.state === 'discard_cleanup_pending'
+      const mergeSha = matched.saveRecord?.mergeCommit;
+      if (matched.state === 'saved' && mergeSha && HEX40_SHA_RE.test(mergeSha)) {
+        if (ann.resolvedCommitSha !== mergeSha || ann.status !== 'resolved') {
+          ann.resolvedCommitSha = mergeSha;
+          ann.status = 'resolved';
+          mutated = true;
+          nextCurrentSha = mergeSha;
+          const parentSha =
+            (await G.resolveCommit(this.projectRoot, `${mergeSha}^1`)) ??
+            matched.worktree?.baseSha ??
+            cur.currentCommitSha;
+          if (
+            parentSha &&
+            HEX40_SHA_RE.test(parentSha) &&
+            parentSha !== mergeSha &&
+            !nextSnapshots.some((s) => s.afterCommitSha === mergeSha)
           ) {
-            // 关联任务已放弃：批注标记为已放弃，不再永久阻断发布确认
-            if (ann.status !== 'discarded' || ann.resolvedCommitSha !== null) {
-              ann.status = 'discarded';
-              ann.resolvedCommitSha = null;
-              mutated = true;
-            }
-          } else if (matched.state === 'undone') {
-            // 已保存的关联任务被撤销：重新打开批注为 pending，避免冒充已解决
-            if (ann.resolvedCommitSha !== null || ann.status !== 'pending') {
-              ann.resolvedCommitSha = null;
-              ann.status = 'pending';
-              mutated = true;
-              nextAcceptance = buildDualTrackAcceptance(
-                nextAcceptance.machineTrack,
-                applyUserTrackPatch(
-                  nextAcceptance.userTrack,
-                  { confirmations: { annotationsResolved: false } },
-                  {
-                    contactFormEnabled: cur.contactFormEnabled,
-                    hasPendingAnnotations: true,
-                    currentCommitSha: nextCurrentSha,
-                    currentStage: cur.currentStage,
-                    now,
-                  },
-                ),
+            const changedFiles = await G.changedFilesBetween(
+              this.projectRoot,
+              parentSha,
+              mergeSha,
+            );
+            if (changedFiles.length > 0) {
+              nextSnapshots.push(
+                createDemoDiffSnapshot({
+                  demoStage: ann.demoStage,
+                  beforeCommitSha: parentSha,
+                  afterCommitSha: mergeSha,
+                  changedFiles,
+                  summary: `完成视觉批注修改：${ann.comment.slice(0, 80)}`,
+                  annotationIds: [ann.id],
+                  createdAt: now.toISOString(),
+                }),
               );
             }
           }
+        }
+      } else if (
+        matched.state === 'discarded' ||
+        matched.state === 'discard_cleanup_pending'
+      ) {
+        // 关联任务已放弃：批注标记为已放弃，不再永久阻断发布确认
+        if (ann.status !== 'discarded' || ann.resolvedCommitSha !== null) {
+          ann.status = 'discarded';
+          ann.resolvedCommitSha = null;
+          mutated = true;
+        }
+      } else if (matched.state === 'undone') {
+        // 已保存的关联任务被撤销：重新打开批注为 pending，避免冒充已解决
+        if (ann.resolvedCommitSha !== null || ann.status !== 'pending') {
+          ann.resolvedCommitSha = null;
+          ann.status = 'pending';
+          mutated = true;
+          nextAcceptance = buildDualTrackAcceptance(
+            nextAcceptance.machineTrack,
+            applyUserTrackPatch(
+              nextAcceptance.userTrack,
+              { confirmations: { annotationsResolved: false } },
+              {
+                contactFormEnabled: cur.contactFormEnabled,
+                hasPendingAnnotations: true,
+                currentCommitSha: nextCurrentSha,
+                currentStage: cur.currentStage,
+                now,
+              },
+            ),
+          );
         }
       }
     }
@@ -467,12 +472,19 @@ export class DemoStore {
     return this.commitRecordLocked(store, stored.revision, updated, 'novice_demo_reconcile');
   }
 
-  private async recoverableAnnotations(rec: NoviceDemoRecord): Promise<string[]> {
-    const pending = rec.annotations.filter(a => !a.resolvedCommitSha && a.status !== 'discarded');
-    if (!pending.length || !this.listTasksFn) return [];
-    const tasks = new Map((await this.listTasksFn()).map(t => [t.id, t.state]));
-    return pending.filter(a => !a.linkedTaskId || !tasks.has(a.linkedTaskId) ||
-      tasks.get(a.linkedTaskId) === 'undone').map(a => a.id);
+  private annotationLinks(rec: NoviceDemoRecord, tasks: Map<string, Task | null>) {
+    const linkedAnnotationIds: string[] = [];
+    const unknownTaskAnnotationIds: string[] = [];
+    const recoverableAnnotationIds: string[] = [];
+    for (const a of rec.annotations) {
+      const task = a.linkedTaskId ? tasks.get(a.linkedTaskId) : null;
+      if (task) linkedAnnotationIds.push(a.id);
+      if (task === undefined) unknownTaskAnnotationIds.push(a.id);
+      if (!a.resolvedCommitSha && a.status !== 'discarded' && (task === null || task?.state === 'undone')) {
+        recoverableAnnotationIds.push(a.id);
+      }
+    }
+    return { linkedAnnotationIds, unknownTaskAnnotationIds, recoverableAnnotationIds };
   }
 
   private needsSync(rec: NoviceDemoRecord, snap: RequirementFreezeSnapshot): boolean {
@@ -483,7 +495,7 @@ export class DemoStore {
     );
   }
 
-  private async toStateView(stored: Stored<NoviceDemoRecord>): Promise<NoviceDemoStateView> {
+  private async toStateView(stored: Stored<NoviceDemoRecord>, snapshot?: Map<string, Task | null>): Promise<NoviceDemoStateView> {
     const rec = stored.value;
     const freezeSnap = await this.queryFreezeSnapshot();
     const specFrozen = freezeSnap.reopenedDraft
@@ -508,7 +520,7 @@ export class DemoStore {
       initialized: rec.initialized,
       specFrozen,
       specSyncRequired: this.needsSync(rec, freezeSnap),
-      recoverableAnnotationIds: await this.recoverableAnnotations(rec),
+      ...this.annotationLinks(rec, snapshot ?? await this.annotationTasks(rec)),
       currentStage: rec.currentStage,
       honestyMeta,
       allStagesMeta: listAllDemoStageHonesty(),
@@ -556,8 +568,9 @@ export class DemoStore {
   async getState(now: Date = new Date()): Promise<NoviceDemoStateView> {
     return this.withGate(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
-      const reconciled = await this.reconcileLocked(store, stored, now);
-      return this.toStateView(reconciled);
+      const snapshot = await this.annotationTasks(stored.value);
+      const reconciled = await this.reconcileLocked(store, stored, now, snapshot);
+      return this.toStateView(reconciled, snapshot);
     });
   }
 
@@ -733,88 +746,95 @@ export class DemoStore {
     now: Date = new Date(),
   ): Promise<SubmitDemoAnnotationResult<TaskView | null>> {
     return this.trackActiveOperation(() =>
-      this.withGate(async () => {
-      const { store, stored } = await this.loadOrCreateLocked(now);
-      const reconciled = await this.reconcileLocked(store, stored, now);
-      const cur = reconciled.value;
-      if (!cur.initialized || !cur.currentStage) {
-        throw new Error('请先初始化站点 Demo 后，再提交视觉点选批注。');
-      }
+      this.withGate(() => withProjectWriteLock(this.projectRoot, async () => {
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const snapshot = await this.annotationTasks(stored.value);
+        const reconciled = await this.reconcileLocked(store, stored, now, snapshot);
+        const cur = reconciled.value;
+        if (!cur.initialized || !cur.currentStage) {
+          throw new Error('请先初始化站点 Demo 后，再提交视觉点选批注。');
+        }
 
-      const action = AnnotationActionSchema.safeParse(rawInput);
-      const request = action.success ? action.data : null;
-      const dismiss = request && 'dismissAnnotationId' in request;
-      const id = request && ('dismissAnnotationId' in request ? request.dismissAnnotationId : request.replaceAnnotationId);
-      const existing = cur.annotations.find(a => a.id === id);
-      if (request && (!existing || !(await this.recoverableAnnotations(cur)).includes(existing.id))) {
-        throw new Error('该批注已处理或仍有关联任务，请刷新后查看。');
-      }
-      if (!existing && cur.annotations.length >= MAX_VISUAL_ANNOTATIONS) {
-        throw new Error('当前项目的视觉批注记录已达到上限，已拒绝新增，未创建孤儿任务。');
-      }
+        const action = AnnotationActionSchema.safeParse(rawInput);
+        const request = action.success ? action.data : null;
+        const dismiss = request && 'dismissAnnotationId' in request;
+        const id = request && ('dismissAnnotationId' in request ? request.dismissAnnotationId : request.replaceAnnotationId);
+        const existing = cur.annotations.find(a => a.id === id);
+        if (request && (!existing || !this.annotationLinks(cur, snapshot).recoverableAnnotationIds.includes(existing.id))) {
+          throw new Error('该批注已处理或仍有关联任务，请刷新后查看。');
+        }
+        if (!existing && cur.annotations.length >= MAX_VISUAL_ANNOTATIONS) {
+          throw new Error('当前项目的视觉批注记录已达到上限，已拒绝新增，未创建孤儿任务。');
+        }
 
-      // 先保存关联，再按预留编号建任务。若第二步中断，缺少任务的批注仍可重派或忽略。
-      const iso = now.toISOString();
-      const reservedId = dismiss ? null : TaskStore.newId();
-      const annotation: VisualAnnotation = {
-        ...(existing ?? validateVisualAnnotationInput(rawInput, cur.currentStage)),
-        id: existing?.id ?? createDemoEntityId('ann'),
-        demoStage: cur.currentStage,
-        createdAt: existing?.createdAt ?? iso,
-        linkedTaskId: reservedId,
-        resolvedCommitSha: null,
-        status: dismiss ? 'discarded' : 'pending',
-      };
-      const nextAnnotations = existing
-        ? cur.annotations.map(a => a.id === existing.id ? annotation : a)
-        : [...cur.annotations, annotation];
-      const nextUserTrack = applyUserTrackPatch(
-        cur.acceptance.userTrack,
-        { confirmations: { annotationsResolved: false } },
-        {
-          contactFormEnabled: cur.contactFormEnabled,
-          hasPendingAnnotations: this.hasPendingAnnotations(nextAnnotations),
-          currentCommitSha: cur.currentCommitSha,
-          currentStage: cur.currentStage,
-          now,
-        },
-      );
-      const nextAcceptance = buildDualTrackAcceptance(
-        cur.acceptance.machineTrack,
-        nextUserTrack,
-      );
+        // 先保存关联，再按预留编号建任务。若第二步中断，缺少任务的批注仍可重派或忽略。
+        const iso = now.toISOString();
+        const reservedId = dismiss ? null : TaskStore.newId();
+        const annotation: VisualAnnotation = {
+          ...(existing ?? validateVisualAnnotationInput(rawInput, cur.currentStage)),
+          id: existing?.id ?? createDemoEntityId('ann'),
+          demoStage: cur.currentStage,
+          createdAt: existing?.createdAt ?? iso,
+          linkedTaskId: reservedId,
+          resolvedCommitSha: null,
+          status: dismiss ? 'discarded' : 'pending',
+        };
+        const nextAnnotations = existing
+          ? cur.annotations.map(a => a.id === existing.id ? annotation : a)
+          : [...cur.annotations, annotation];
+        const nextUserTrack = applyUserTrackPatch(
+          cur.acceptance.userTrack,
+          { confirmations: { annotationsResolved: false } },
+          {
+            contactFormEnabled: cur.contactFormEnabled,
+            hasPendingAnnotations: this.hasPendingAnnotations(nextAnnotations),
+            currentCommitSha: cur.currentCommitSha,
+            currentStage: cur.currentStage,
+            now,
+          },
+        );
+        const nextAcceptance = buildDualTrackAcceptance(
+          cur.acceptance.machineTrack,
+          nextUserTrack,
+        );
 
-      const nextRecord: NoviceDemoRecord = {
-        ...cur,
-        annotations: nextAnnotations,
-        acceptance: nextAcceptance,
-        updatedAt: iso,
-      };
+        const nextRecord: NoviceDemoRecord = {
+          ...cur,
+          annotations: nextAnnotations,
+          acceptance: nextAcceptance,
+          updatedAt: iso,
+        };
 
-      const saved = await this.commitRecordLocked(
-        store,
-        reconciled.revision,
-        nextRecord,
-        'novice_demo_submit_annotation',
-      );
-      const createdTask = reservedId
-        ? await this.createTaskFn(formatVisualAnnotationTaskRequest(annotation, { siteName: cur.siteName }), reservedId)
-        : null;
-      await store.appendEvent(dismiss ? 'novice_demo_annotation_dismissed' : 'novice_demo_annotation_submitted', {
-        recordId: this.recordId,
-        annotationId: annotation.id,
-        linkedTaskId: reservedId,
-        demoStage: annotation.demoStage,
-        pagePath: annotation.pagePath,
-        selector: annotation.selector,
-      });
+        // 在持久化前完成所有可能失败的视图查询，成功建任务后只补回已知的关联。
+        const state = await this.toStateView({ ...reconciled, value: nextRecord }, snapshot);
+        const saved = await this.commitRecordLocked(
+          store,
+          reconciled.revision,
+          nextRecord,
+          'novice_demo_submit_annotation',
+        );
+        const createdTask = reservedId
+          ? await this.createTaskFn(formatVisualAnnotationTaskRequest(annotation, { siteName: cur.siteName }), reservedId)
+          : null;
+        await store.appendEvent(dismiss ? 'novice_demo_annotation_dismissed' : 'novice_demo_annotation_submitted', {
+          recordId: this.recordId,
+          annotationId: annotation.id,
+          linkedTaskId: reservedId,
+          demoStage: annotation.demoStage,
+          pagePath: annotation.pagePath,
+          selector: annotation.selector,
+        });
 
-      return {
-        state: await this.toStateView(saved),
-        annotation: { ...annotation, boundingBox: { ...annotation.boundingBox } },
-        task: createdTask,
-      };
-      }),
+        return {
+          state: {
+            ...state, revision: saved.revision,
+            unknownTaskAnnotationIds: state.unknownTaskAnnotationIds?.filter(id => id !== annotation.id),
+            linkedAnnotationIds: createdTask ? [...(state.linkedAnnotationIds ?? []), annotation.id] : state.linkedAnnotationIds,
+          },
+          annotation: { ...annotation, boundingBox: { ...annotation.boundingBox } },
+          task: createdTask,
+        };
+      })),
     );
   }
 

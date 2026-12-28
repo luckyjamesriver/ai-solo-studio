@@ -963,6 +963,8 @@ export function NoviceDemoPage({
                 selectorPresets={state.currentStage === 'demo_3_candidate' && !state.contactFormEnabled
                   ? PIN_SELECTOR_PRESETS.filter(p => p.value !== '#studio-contact-form') : PIN_SELECTOR_PRESETS}
                 recoverableIds={state.recoverableAnnotationIds ?? []}
+                linkedIds={state.linkedAnnotationIds ?? []}
+                unknownIds={state.unknownTaskAnnotationIds ?? []}
                 onRetry={id => void handleAnnotationAction({ replaceAnnotationId: id })}
                 onDismiss={id => void handleAnnotationAction({ dismissAnnotationId: id })}
                 selectorInput={selectorInput}

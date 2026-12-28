@@ -21,6 +21,8 @@ export interface DemoAnnotationSectionProps {
   onSubmitAnnotation: () => void;
   onCancelPin: () => void;
   recoverableIds: readonly string[];
+  linkedIds: readonly string[];
+  unknownIds: readonly string[];
   onRetry: (id: string) => void;
   onDismiss: (id: string) => void;
   onOpenTask: (projectId: string, taskId: string) => void;
@@ -44,7 +46,7 @@ export function DemoAnnotationSection({
   onCommentChange,
   onSubmitAnnotation,
   onCancelPin,
-  recoverableIds, onRetry, onDismiss, onOpenTask,
+  recoverableIds, linkedIds, unknownIds, onRetry, onDismiss, onOpenTask,
 }: DemoAnnotationSectionProps) {
   return (
     <>
@@ -199,7 +201,7 @@ export function DemoAnnotationSection({
                       ({Math.round(ann.boundingBox.x)}, {Math.round(ann.boundingBox.y)})
                     </span>
                   </div>
-                  {ann.linkedTaskId && (
+                  {ann.linkedTaskId && linkedIds.includes(ann.id) && (
                     <button
                       type="button"
                       className="link"
@@ -211,6 +213,7 @@ export function DemoAnnotationSection({
                   )}
                 </div>
                 <p>{ann.comment}</p>
+                {unknownIds.includes(ann.id) && <p role="status">暂时无法核实关联任务，请刷新后重试。</p>}
                 {recoverableIds.includes(ann.id) && (
                   <div className="row">
                     <span>修改未生效</span>

@@ -1062,6 +1062,13 @@ function pageSlots(html: string, replaceContact: boolean) {
     const key = el.tag === 'title' || el.tag === 'html' ? el.tag :
       el.attrs.get('class')?.split(/\s+/).find(c => classes.has(c));
     if (!key) continue;
+    if (key === 'title') {
+      const split = html.lastIndexOf(' — 【', el.close);
+      if (split < el.openEnd) syncConflict('页面标题');
+      add('标题站名', el.openEnd, split);
+      add('标题阶段', split, el.close);
+      continue;
+    }
     if (!['html', 'img', 'section', 'article'].includes(el.tag)) add(key, el.openEnd, el.close);
     for (const name of ['data-demo-stage', 'href', 'src', 'alt', 'data-section-card', 'aria-labelledby', 'id']) {
       const span = el.spans.get(name);

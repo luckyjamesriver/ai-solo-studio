@@ -389,7 +389,7 @@ describe('AISS-N3B 模块 2：回环预览 URL 校验、iframe 最小权限与�
       createElement(NoviceDemoPage, {
         projectId: SAMPLE_PROJECT.id,
         projects: [SAMPLE_PROJECT],
-        initialState: makeDemoState({ annotations: [annotation] }),
+        initialState: makeDemoState({ annotations: [annotation], linkedAnnotationIds: [annotation.id] }),
         onSelectProject: () => undefined,
         onChooseProject: () => undefined,
         onJumpToWizardStep6: () => undefined,
