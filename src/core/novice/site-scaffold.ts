@@ -860,6 +860,8 @@ body {
 `;
 }
 
+const managedScripts = { build: 'node scripts/build-site.mjs', test: 'node scripts/test-site.mjs' };
+
 function renderPackageJson(siteName: string, existing: string | null): string {
   const custom = existing === null ? {} : JSON.parse(existing);
   if (!custom || typeof custom !== 'object' || Array.isArray(custom) ||
@@ -873,21 +875,19 @@ function renderPackageJson(siteName: string, existing: string | null): string {
     type: 'module',
     description: `${siteName} — AI Solo Studio 新手建站展示站项目`,
     ...custom,
-    scripts: {
-      ...custom.scripts,
-      build: 'node scripts/build-site.mjs',
-      test: 'node scripts/test-site.mjs',
-    },
+    scripts: { ...custom.scripts, ...managedScripts },
   };
   return `${JSON.stringify(pkg, null, 2)}\n`;
 }
 
-export async function hasManagedPackage(root: string) {
+export async function managedPackageDigest(root: string) {
   const raw = await readSafeFileInsideRoot(root, 'package.json');
-  if (!raw) return false;
+  if (!raw) return null;
   const scripts = JSON.parse(raw)?.scripts;
-  return scripts?.build === 'node scripts/build-site.mjs' && scripts.test === 'node scripts/test-site.mjs' &&
-    !['prebuild', 'postbuild', 'pretest', 'posttest'].some(hook => Object.hasOwn(scripts, hook));
+  if (scripts?.build !== managedScripts.build || scripts.test !== managedScripts.test ||
+      ['prebuild', 'postbuild', 'pretest', 'posttest'].some(hook => Object.hasOwn(scripts, hook))) return null;
+  // 与 checks/scripts 的 DIGEST_KEYS 顺序一致，只签发固定命令，不二次读取可变文件。
+  return sha256Hex(JSON.stringify(managedScripts));
 }
 
 export async function verifyAuthenticScaffoldScripts(
@@ -910,7 +910,7 @@ export async function verifyAuthenticScaffoldScripts(
   const diskTest = await readSafeFileInsideRoot(realRoot, 'scripts/test-site.mjs').catch(
     () => null,
   );
-  if (diskBuild === null || diskTest === null || !(await hasManagedPackage(realRoot).catch(() => false))) return false;
+  if (diskBuild === null || diskTest === null || !(await managedPackageDigest(realRoot).catch(() => null))) return false;
   const expectedBuildSha = sha256Hex(renderBuildSiteScript());
   const expectedTestSha = sha256Hex(renderTestSiteScript(stage, template, contactEnabled));
   return (

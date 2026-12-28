@@ -4,7 +4,6 @@ import path from 'node:path';
 import type { TaskView } from '../app/task-view.js';
 import {
   runProjectChecks,
-  scriptsDigest,
   type SandboxCommandRunner,
 } from '../checks/scripts.js';
 import * as G from '../git/git.js';
@@ -57,7 +56,7 @@ import {
   DemoSpecNotFrozenError,
   hasVerifiedFrozenSpec,
   scaffoldNoviceSite,
-  hasManagedPackage,
+  managedPackageDigest,
   verifyAuthenticScaffoldScripts,
 } from './site-scaffold.js';
 
@@ -614,7 +613,7 @@ export class DemoStore {
             : {}),
         });
 
-        const approvedDigest = await hasManagedPackage(this.projectRoot) ? await scriptsDigest(this.projectRoot) : null;
+        const approvedDigest = await managedPackageDigest(this.projectRoot);
         const iso = now.toISOString();
         const nextSnapshots = current.snapshots.map((s) => ({ ...s }));
         if (
@@ -665,7 +664,7 @@ export class DemoStore {
           siteName: scaffolded.siteName,
           contactFormEnabled: scaffolded.contactFormEnabled,
           contactFormDelivery: scaffolded.contactFormDelivery,
-          authorizedScriptsDigest: approvedDigest ?? null,
+          authorizedScriptsDigest: approvedDigest,
           scaffoldScriptsDigest: scaffolded.scaffoldScriptsDigest,
           baselineCommitSha: current.baselineCommitSha ?? scaffolded.afterCommitSha,
           currentCommitSha: scaffolded.afterCommitSha,
@@ -956,7 +955,7 @@ export class DemoStore {
 
           // 严格传入 bootstrap 固化的 authorizedScriptsDigest，绝不在运行前一刻现场自签，防止未经授权的篡改脚本绕过门禁
           const checksOutcome = await runProjectChecks(this.projectRoot, sandboxRunner, {
-            ...(cur.authorizedScriptsDigest && await hasManagedPackage(this.projectRoot).catch(() => false)
+            ...(cur.authorizedScriptsDigest && cur.authorizedScriptsDigest === await managedPackageDigest(this.projectRoot).catch(() => null)
               ? { authorizedDigest: cur.authorizedScriptsDigest }
               : {}),
             identity: {

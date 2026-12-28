@@ -490,6 +490,8 @@ describe('R2 站点与发布', () => {
       ]) expect.soft(await check(bad)).toBe(1);
       const legend = h.replace(/(<form\b[^>]*>)/, '$1<fieldset disabled><legend>').replace('</form>', '</legend></fieldset></form>');
       expect(await check(legend)).toBe(0);
+      expect(await check(legend.replace('<legend>', '<template><legend></legend></template><legend>'))).toBe(0);
+      expect(await check(legend.replace('<legend>', '<legend></legend><legend>'))).toBe(1);
       await fs.writeFile(file, h);
     }
   });

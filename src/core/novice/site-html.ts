@@ -38,10 +38,21 @@ export function scanSiteHtml(html: string) {
       continue;
     }
     if (tag === 'template') { templateDepth++; continue; }
+    const openEnd = token.lastIndex;
+    let close = -1;
+    if (/^(script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(tag)) {
+      const closing = new RegExp('</' + tag + '\\s*>', 'ig');
+      closing.lastIndex = token.lastIndex;
+      const end = closing.exec(html);
+      if (!end) throw new Error('HTML 缺少结束标签：' + tag);
+      close = end.index;
+      token.lastIndex = closing.lastIndex;
+    }
+    if (templateDepth) continue;
     const parent = stack.at(-1);
     const node: SiteElement = {
-      tag, attrs: new Map(), spans: new Map(), start: match.index, openEnd: token.lastIndex,
-      close: -1, end: -1, parent, disabled: false, disabledByParent: !!parent?.disabled,
+      tag, attrs: new Map(), spans: new Map(), start: match.index, openEnd,
+      close, end: close < 0 ? -1 : token.lastIndex, parent, disabled: false, disabledByParent: !!parent?.disabled,
     };
     if (tag === 'legend' && parent?.tag === 'fieldset' && !parent.firstLegend) {
       parent.firstLegend = node;
@@ -56,17 +67,10 @@ export function scanSiteHtml(html: string) {
     }
     node.disabled = node.disabledByParent ||
       (/^(fieldset|input|textarea|button|select)$/.test(tag) && node.attrs.has('disabled'));
-    if (!templateDepth) elements.push(node);
-    if (/^(script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(tag)) {
-      const closing = new RegExp('</' + tag + '\\s*>', 'ig');
-      closing.lastIndex = token.lastIndex;
-      const end = closing.exec(html);
-      if (!end) throw new Error('HTML 缺少结束标签：' + tag);
-      node.close = end.index;
-      node.end = token.lastIndex = closing.lastIndex;
-    } else if (/^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/.test(tag)) {
+    elements.push(node);
+    if (/^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/.test(tag)) {
       node.close = node.end = node.openEnd;
-    } else if (!templateDepth) stack.push(node);
+    } else if (close < 0) stack.push(node);
   }
   function unique(label: string, matches: SiteElement[], tag?: string) {
     const el = matches[0];
