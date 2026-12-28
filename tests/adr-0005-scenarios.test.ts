@@ -418,7 +418,13 @@ describe('ADR 0005 验收场景', () => {
       return t.id;
     };
     const [a, b] = [await mk('A'), await mk('B')];
-    await Promise.all([runner.start(a), runner.start(b)]); // 并行执行
+    await Promise.all([a, b].map(async (id, index) => {
+      try { await runner.start(id); }
+      catch (err) {
+        if (err instanceof G.GitError) throw new Error(`并行施工 ${index === 0 ? 'A' : 'B'}，${err.message}`);
+        throw err;
+      }
+    }));
     // 隔离：各自的副本里是各自的内容，主项目没有被动过
     const ta = (await runner.store.get(a))!;
     const tb = (await runner.store.get(b))!;

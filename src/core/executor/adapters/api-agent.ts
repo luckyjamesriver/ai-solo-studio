@@ -225,7 +225,9 @@ async function executeRunCommandTool(
     ...(ctx.startOpts.taskId ? { taskId: ctx.startOpts.taskId } : {}),
     ...(ctx.startOpts.fullTrustRecords ? { fullTrustRecords: ctx.startOpts.fullTrustRecords } : {}),
   });
-  if (ctx.signal.aborted) return { text: '已取消命令。', isError: true };
+  if (ctx.signal.aborted && !(execRes.status === 'unavailable' && execRes.terminationUnconfirmed)) {
+    return { text: '已取消命令。', isError: true };
+  }
   if (execRes.status === 'unavailable') {
     return {
       text: ctx.recordDenied({

@@ -505,6 +505,7 @@ export function App() {
   };
 
   const upsertTask = (projectId: string, t: TaskView) => {
+    refreshSeqRef.current[projectId] = (refreshSeqRef.current[projectId] ?? 0) + 1;
     setTasksByProject((prev) => {
       const cur = prev[projectId] ?? { tasks: [], preferredMode: 'standard' as const };
       const tasks = cur.tasks.some((x) => x.id === t.id)
@@ -516,10 +517,7 @@ export function App() {
 
   const createTask = async (projectId: string, req: string) => {
     setError(null);
-    const seq = (refreshSeqRef.current[projectId] ?? 0) + 1;
-    refreshSeqRef.current[projectId] = seq;
     const t = await studio().createTask(projectId, req);
-    refreshSeqRef.current[projectId] = seq + 1;
     upsertTask(projectId, t);
     setScreen({ kind: 'task', projectId, taskId: t.id });
     refreshWorkbench();
@@ -799,8 +797,6 @@ export function App() {
               refreshWorkbench();
             }}
             onTaskReplaced={(nextTask) => {
-              const seq = (refreshSeqRef.current[screen.projectId] ?? 0) + 1;
-              refreshSeqRef.current[screen.projectId] = seq;
               upsertTask(screen.projectId, nextTask);
               setScreen({ kind: 'task', projectId: screen.projectId, taskId: nextTask.id });
               refreshProjectTasks(screen.projectId);

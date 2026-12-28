@@ -237,7 +237,7 @@ describe('C 计费、执行和生命周期', () => {
     expect(await pending).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('取消') });
     expect(Date.now() - started).toBeLessThan(1500);
   });
-  it('§4.1 API stop 直达正在运行的命令', async () => {
+  it.each([false, true])('§4.1 API stop 直达正在运行的命令，停止未确认 %s', async terminationUnconfirmed => {
     const cwd = await tmpDir('w2-api-');
     dirs.push(cwd);
     let signal: AbortSignal | undefined;
@@ -251,7 +251,7 @@ describe('C 计费、执行和生命周期', () => {
           signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
           void job.stop();
         });
-        return { status: 'unavailable', reason: '取消' };
+        return { status: 'unavailable', terminationUnconfirmed, reason: terminationUnconfirmed ? '后代进程未确认退出' : '取消' };
       } },
     });
     const job = executor.start({ cwd, prompt: '测试命令' });
@@ -260,6 +260,9 @@ describe('C 计费、执行和生命周期', () => {
     expect(signal?.aborted).toBe(true);
     expect(events.at(-1)).toMatchObject({ type: 'exit', outcome: { kind: 'stopped' } });
     expect(job.events).toBeInstanceOf(Channel);
+    const blocked = events.filter(e => e.type === 'blocked');
+    expect(blocked).toHaveLength(terminationUnconfirmed ? 1 : 0);
+    if (terminationUnconfirmed) expect(blocked[0]?.operation.description).toContain('后代进程未确认退出');
   });
 
   it('§4.1 移除临时工作树失败时重试，连续失败明确报告', async () => {
@@ -628,5 +631,63 @@ describe('R2 运行中断', () => {
       clearTimeout(timer);
       ch.close();
     }
+  });
+});
+
+describe('R2 进程、握手、列表与诊断', () => {
+  it.runIf(process.platform === 'darwin')('P1-10 真实 Seatbelt 取消后 1.2 秒后代无写入', async () => {
+    const cwd = await tmpDir('w2-seatbelt-');
+    dirs.push(cwd);
+    const ac = new AbortController();
+    const child = "process.on('SIGTERM',()=>{});const fs=require('fs');fs.writeFileSync('ready','1');setTimeout(()=>fs.writeFileSync('after','late'),1000)";
+    const parent = "require('child_process').spawn(process.execPath,['-e'," + JSON.stringify(child) + "],{stdio:'inherit'}).on('exit',()=>process.exit(0))";
+    const result = new SeatbeltSandboxRunner().runCommand({ cwd, env: {}, argv: [process.execPath, '-e', parent], timeoutMs: 6000, signal: ac.signal });
+    try {
+      await vi.waitFor(() => fs.access(path.join(cwd, 'ready')), { timeout: 3500, interval: 15 });
+    } finally {
+      ac.abort();
+    }
+    expect(await result).toMatchObject({ status: 'unavailable', reason: '已取消命令。' });
+    await new Promise(r => setTimeout(r, 1200));
+    await expect(fs.access(path.join(cwd, 'after'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('P2-3 拒绝畸形、空参数和多次 ping', async () => {
+    for (const args of [['{'], ['{}'], ['{"note":" "}'], ['{"note":"ok"}', '{"note":"ok"}']]) {
+      const calls = args.map((a, i) => ({ id: String(i), type: 'function', function: { name: 'ping_workspace', arguments: a } }));
+      const r = await testProviderConnection({ ...model, fetchImpl: async (_, init) =>
+        JSON.parse(String(init?.body)).tools ? Response.json({ choices: [{ message: { tool_calls: calls } }] }) : response() });
+      expect.soft(r).toMatchObject({ ok: true, toolCallingSupported: false });
+    }
+  });
+
+  it('P2-4 变更发出后开始的旧列表不得覆盖创建或停止结果', async () => {
+    const ts = await import('typescript');
+    const src = await fs.readFile('src/renderer/App.tsx', 'utf8');
+    const snippet = src.slice(src.indexOf('  const refreshProjectTasks ='), src.indexOf('  const loadProjectData ='))
+      + src.slice(src.indexOf('  const upsertTask ='), src.indexOf('  const closeProject ='));
+    const js = ts.transpileModule(snippet, { compilerOptions: { target: ts.ScriptTarget.ES2023 } }).outputText;
+    for (const action of ['createTask', 'stopTask']) {
+      const write = deferred<unknown>();
+      const list = deferred<unknown>();
+      let state: any = {};
+      const actions = new Function('useCallback', 'studio', 'refreshSeqRef', 'mountedRef', 'setTasksByProject',
+        'setScreen', 'setError', 'refreshWorkbench', js + ';return {createTask,stopTask,refreshProjectTasks}')(
+        (f: unknown) => f, () => ({ [action]: () => write.promise, listTasks: () => list.promise }),
+        { current: {} }, { current: true }, (fn: Function) => { state = fn(state); }, vi.fn(), vi.fn(), vi.fn());
+      const change = actions[action]('p', 'n');
+      const stale = actions.refreshProjectTasks('p');
+      write.resolve({ id: 'n', running: false });
+      await change;
+      list.resolve({ tasks: [] });
+      await stale;
+      expect.soft(state.p.tasks).toEqual([{ id: 'n', running: false }]);
+    }
+  });
+
+  it('P2-7 建树异常附单行脱敏诊断且保留前缀', () => {
+    const err = new G.GitError('git worktree 失败', 'fatal: config.lock exists\nhttps://user:password@repo.invalid/path');
+    expect(err.message).toMatch(/^git worktree 失败.*config\.lock/);
+    expect(err.message).not.toMatch(/password|[\r\n]/);
   });
 });

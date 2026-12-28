@@ -664,7 +664,9 @@ export async function testProviderConnection(opts: {
     };
   }
 
-  if (!step2.toolCalls.some(call => call.name === PING_TOOL.name)) {
+  const [ping] = step2.toolCalls;
+  if (step2.toolCalls.length !== 1 || ping?.name !== PING_TOOL.name ||
+      typeof ping.arguments.note !== 'string' || !ping.arguments.note.trim()) {
     return {
       ok: true, toolCallingSupported: false,
       warning: '连接通过，但模型未按要求调用测试工具。可用于讨论，暂不能执行修改任务。',

@@ -1,5 +1,6 @@
 import { onChildDrained } from '../../proc/run.js';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -369,6 +370,7 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         child = spawn(this.command, ['-p', profile, ...req.argv], {
           cwd,
           env: childEnv,
+          detached: true,
           shell: false,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
@@ -381,7 +383,7 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       let timedOut = false;
       let stdout = '';
       let stderr = '';
-      let killEscalation: NodeJS.Timeout | undefined;
+      let stopping = false;
 
       const appendCap = (cur: string, chunk: string) => {
         const next = cur + chunk;
@@ -392,25 +394,54 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (killEscalation) clearTimeout(killEscalation);
         req.signal?.removeEventListener('abort', abort);
-        resolve(req.signal?.aborted ? cancelled : res);
+        resolve(res);
       };
+      const result = (code: number | null): SandboxExecResult => ({
+        status: 'ran', exitCode: code, stdout, stderr, timedOut, durationMs: Date.now() - started,
+      });
 
-      const kill = () => {
-        if (child.exitCode === null && child.signalCode === null && child.kill('SIGKILL')) afterKill();
+      // 独立进程组的组长退出后，后代仍可能运行并持有输出管道。
+      const pgid = child.pid;
+      const groupGone = () => {
+        if (!pgid || pgid <= 1) return false;
+        try { process.kill(-pgid, 0); }
+        catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
+        return false;
       };
-      const abort = () => {
+      const signalGroup = (signal: NodeJS.Signals) => {
+        if (pgid && pgid > 1) {
+          try { process.kill(-pgid, signal); return; }
+          catch { /* 组信号不可用时仍尝试停止直属子进程 */ }
+        }
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill(signal); } catch { /* 下方统一核实 */ }
+        }
+      };
+      const terminate = async () => {
+        if (settled || stopping) return;
+        stopping = true;
         clearTimeout(timer);
-        if (killEscalation) clearTimeout(killEscalation);
-        kill();
+        signalGroup('SIGTERM');
+        await delay(100);
+        if (!groupGone()) {
+          signalGroup('SIGKILL');
+          afterKill();
+          for (let i = 0; i < 25 && !groupGone(); i++) await delay(20);
+        }
+        if (!groupGone()) {
+          finish({ status: 'unavailable', terminationUnconfirmed: true,
+            reason: '已发出停止信号，但沙箱内仍有后代进程未确认退出。' });
+          return;
+        }
+        afterKill();
+        const code = await drained;
+        finish(req.signal?.aborted ? cancelled : result(code));
       };
+      const abort = () => { void terminate(); };
       const timer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {}
-        killEscalation = setTimeout(kill, 800);
+        void terminate();
       }, Math.max(50, req.timeoutMs));
 
       child.stdout?.setEncoding('utf8').on('data', (c: string) => {
@@ -419,17 +450,16 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       child.stderr?.setEncoding('utf8').on('data', (c: string) => {
         stderr = appendCap(stderr, c);
       });
-      child.on('error', (err) => finish({ status: 'unavailable', reason: err.message }));
-      const afterKill = onChildDrained(child, (code) => {
-        finish({
-          status: 'ran',
-          exitCode: code,
-          stdout,
-          stderr,
-          timedOut,
-          durationMs: Date.now() - started,
-        });
-      }, () => clearTimeout(timer));
+      child.on('error', (err) => {
+        if (!stopping) finish({ status: 'unavailable', reason: err.message });
+      });
+      let afterKill: () => void;
+      const drained = new Promise<number | null>(done => {
+        afterKill = onChildDrained(child, (code) => {
+          done(code);
+          if (!stopping) finish(result(code));
+        }, () => clearTimeout(timer));
+      });
       req.signal?.addEventListener('abort', abort, { once: true });
       if (req.signal?.aborted) abort();
     });
