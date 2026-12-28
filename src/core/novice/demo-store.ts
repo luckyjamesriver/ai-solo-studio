@@ -1,3 +1,4 @@
+import { SerialGate } from '../proc/serial-gate.js';
 import { TaskStore } from '../task/store.js';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -185,19 +186,11 @@ export class DemoStore {
     | undefined;
   private readonly previewRegistry: DemoPreviewRegistry;
   private readonly recordId: string;
-  private gate: Promise<void> = Promise.resolve();
+  private readonly gate = new SerialGate();
   private disposed = false;
-  private activeOperations = 0;
 
   hasActiveOperations(): boolean {
-    return this.activeOperations > 0;
-  }
-
-  private trackActiveOperation<T>(fn: () => Promise<T>): Promise<T> {
-    this.activeOperations += 1;
-    return fn().finally(() => {
-      this.activeOperations -= 1;
-    });
+    return this.gate.hasActive();
   }
 
   constructor(opts: DemoStoreOptions) {
@@ -210,15 +203,6 @@ export class DemoStore {
     this.resolveRequirementFreezeState = opts.resolveRequirementFreezeState;
     this.previewRegistry = opts.previewRegistry ?? globalDemoPreviewRegistry;
     this.recordId = opts.recordId ?? DEFAULT_NOVICE_DEMO_RECORD_ID;
-  }
-
-  private withGate<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.gate.then(fn, fn);
-    this.gate = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 
   private async queryFreezeSnapshot(): Promise<RequirementFreezeSnapshot> {
@@ -565,7 +549,7 @@ export class DemoStore {
   }
 
   async getState(now: Date = new Date()): Promise<NoviceDemoStateView> {
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const snapshot = await this.annotationTasks(stored.value);
       const reconciled = await this.reconcileLocked(store, stored, now, snapshot);
@@ -575,8 +559,7 @@ export class DemoStore {
 
   async bootstrap(rawInput?: unknown, now: Date = new Date()): Promise<NoviceDemoStateView> {
     const parsedInput = validateDemoBootstrapInput(rawInput);
-    return this.trackActiveOperation(() =>
-      this.withGate(() =>
+    return this.gate.runTracked(() =>
       withProjectWriteLock(this.projectRoot, async () => {
         await this.assertProjectReadyForWrite();
         const freezeSnap = await this.queryFreezeSnapshot();
@@ -689,11 +672,11 @@ export class DemoStore {
         });
         return this.toStateView(saved);
       }),
-    ));
+    );
   }
 
   async startPreview(now: Date = new Date()): Promise<DemoPreviewView> {
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       if (this.disposed) {
         throw new Error('当前项目已关闭，无法启动本地预览服务。');
       }
@@ -721,7 +704,7 @@ export class DemoStore {
   }
 
   async stopPreview(): Promise<DemoPreviewView> {
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const info = await this.previewRegistry.stopForProject(this.projectRoot);
       return {
         ...info,
@@ -735,7 +718,7 @@ export class DemoStore {
   async dispose(): Promise<void> {
     this.disposed = true;
     await this.previewRegistry.stopForProject(this.projectRoot).catch(() => undefined);
-    await this.withGate(async () => {
+    await this.gate.run(async () => {
       await this.previewRegistry.stopForProject(this.projectRoot).catch(() => undefined);
     });
   }
@@ -744,8 +727,8 @@ export class DemoStore {
     rawInput: unknown,
     now: Date = new Date(),
   ): Promise<SubmitDemoAnnotationResult<TaskView | null>> {
-    return this.trackActiveOperation(() =>
-      this.withGate(() => withProjectWriteLock(this.projectRoot, async () => {
+    return this.gate.runTracked(() =>
+      withProjectWriteLock(this.projectRoot, async () => {
         const { store, stored } = await this.loadOrCreateLocked(now);
         const snapshot = await this.annotationTasks(stored.value);
         const reconciled = await this.reconcileLocked(store, stored, now, snapshot);
@@ -833,7 +816,7 @@ export class DemoStore {
           annotation: { ...annotation, boundingBox: { ...annotation.boundingBox } },
           task: createdTask,
         };
-      })),
+      }),
     );
   }
 
@@ -851,8 +834,7 @@ export class DemoStore {
     },
     now: Date = new Date(),
   ): Promise<DemoDiffSnapshot> {
-    return this.trackActiveOperation(() =>
-      this.withGate(async () => {
+    return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const cur = stored.value;
       if (!cur.initialized || !cur.currentStage) {
@@ -899,8 +881,7 @@ export class DemoStore {
       };
       await this.commitRecordLocked(store, stored.revision, nextRecord, 'novice_demo_record_snapshot');
       return snap;
-      }),
-    );
+    });
   }
 
   async runAcceptance(
@@ -910,8 +891,8 @@ export class DemoStore {
     const userPatch = validateDemoAcceptanceInput(rawInput);
     const mode = userPatch?.mode ?? 'full';
     const hasUserInput = mode === 'user_only' || userPatch?.confirmations !== undefined || userPatch?.rejectedReason !== undefined;
-    return this.trackActiveOperation(() =>
-      this.withGate(() => withProjectWriteLock(this.projectRoot, async () => {
+    return this.gate.runTracked(() =>
+      withProjectWriteLock(this.projectRoot, async () => {
         const { store, stored } = await this.loadOrCreateLocked(now);
         const reconciled = await this.reconcileLocked(store, stored, now);
         const cur = reconciled.value;
@@ -1021,7 +1002,7 @@ export class DemoStore {
           publishUnlocked: acceptance.publishUnlocked,
         });
         return this.toStateView(saved);
-      })),
+      }),
     );
   }
 
@@ -1039,9 +1020,8 @@ export class DemoStore {
       throw new DemoRevertForbiddenError('无效的快照标识格式。');
     }
 
-    return this.trackActiveOperation(() =>
-      this.withGate(async () => {
-        await this.assertProjectReadyForWrite();
+    return this.gate.runTracked(async () => {
+      await this.assertProjectReadyForWrite();
       const { store, stored } = await this.loadOrCreateLocked(now);
       const reconciled = await this.reconcileLocked(store, stored, now);
       const cur = reconciled.value;
@@ -1184,7 +1164,6 @@ export class DemoStore {
         revertedToBeforeSha: resolvedBefore,
         newHeadCommitSha,
       };
-      }),
-    );
+    });
   }
 }

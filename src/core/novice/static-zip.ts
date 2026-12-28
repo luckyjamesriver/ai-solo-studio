@@ -1,4 +1,4 @@
-import { scanSiteHtml, editHtml, type HtmlEdit } from './site-html.js';
+import { escapeHtml, scanSiteHtml, editHtml, type HtmlEdit } from './site-html.js';
 import { mergeSiteApp } from './site-app.js';
 import { constants as fsConstants } from 'node:fs';
 import crypto from 'node:crypto';
@@ -114,15 +114,6 @@ const TEXT_SCAN_EXTS = new Set([
   '.xml',
   '.webmanifest',
 ]);
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 function extractSiteTitleFromIndexHtml(html: string): string {
   const m = html.match(/<title>([\s\S]*?)<\/title>/i);

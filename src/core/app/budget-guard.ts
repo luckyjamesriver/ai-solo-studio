@@ -1,3 +1,4 @@
+import { SerialGate } from '../proc/serial-gate.js';
 import { AppStore, type AppStoreOptions } from './app-store.js';
 import type { BudgetCheckResult, BudgetGuardHook } from '../executor/api/client.js';
 
@@ -261,7 +262,7 @@ function toStatus(state: BudgetGuardState): BudgetGuardStatus {
  */
 export class BudgetGuard implements BudgetGuardHook {
   private readonly app: AppStore;
-  private gate: Promise<void> = Promise.resolve();
+  private readonly gate = new SerialGate();
   private inFlightRequests = 0;
   /** 记账落盘失败时的同月 fail-closed 内存缓冲，防止持久化异常导致计数丢失或绕过熔断。 */
   private unpersisted: { monthKey: string; requests: number; costCny: number } = {
@@ -272,15 +273,6 @@ export class BudgetGuard implements BudgetGuardHook {
 
   constructor(dataDir: string, storeOpts: AppStoreOptions = {}) {
     this.app = new AppStore(dataDir, storeOpts);
-  }
-
-  private withGate<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.gate.then(fn, fn);
-    this.gate = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 
   private syncUnpersistedMonth(currentMonth: string): void {
@@ -307,7 +299,7 @@ export class BudgetGuard implements BudgetGuardHook {
 
   async updateConfig(rawPatch: unknown, now: Date = new Date()): Promise<BudgetGuardStatus> {
     const patch = validateBudgetGuardPatch(rawPatch);
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const saved = await this.app.update(
         BUDGET_RECORD_ID,
         defaultState(now) as unknown as Record<string, unknown>,
@@ -330,7 +322,7 @@ export class BudgetGuard implements BudgetGuardHook {
   }
 
   async checkBeforeRequest(now: Date = new Date()): Promise<BudgetCheckResult> {
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const raw = await this.app.read(BUDGET_RECORD_ID);
       let { state, rolledOver } = sanitizeStoredState(raw, now);
       if (rolledOver) {
@@ -387,7 +379,7 @@ export class BudgetGuard implements BudgetGuardHook {
     if (typeof addRequests !== 'number' || !Number.isInteger(addRequests) || addRequests < 0) {
       throw new Error('请求计数增量必须为非负整数。');
     }
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const currentMonth = monthKeyOf(now);
       this.syncUnpersistedMonth(currentMonth);
       const totalAddCost = roundCny(addCost + this.unpersisted.costCny);

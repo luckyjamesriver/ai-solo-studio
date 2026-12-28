@@ -1,3 +1,4 @@
+import { SerialGate } from '../proc/serial-gate.js';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -220,8 +221,7 @@ export class PublishStore {
   private readonly dnsResolver: DnsResolverLike | undefined;
   private readonly fetchFn: typeof fetch | undefined;
   private readonly recordId: string;
-  private gate: Promise<void> = Promise.resolve();
-  private activeOperations = 0;
+  private readonly gate = new SerialGate();
 
   constructor(opts: PublishStoreOptions) {
     this.projectRoot = opts.projectRoot;
@@ -243,14 +243,7 @@ export class PublishStore {
 
   /** 是否存在正在进行中的发布导出、云端部署、DNS 探测或发布回滚操作（用于阻断中途关闭项目）。 */
   hasActiveOperations(): boolean {
-    return this.activeOperations > 0;
-  }
-
-  private trackActiveOperation<T>(fn: () => Promise<T>): Promise<T> {
-    this.activeOperations += 1;
-    return fn().finally(() => {
-      this.activeOperations -= 1;
-    });
+    return this.gate.hasActive();
   }
 
   /** 单一规范解析当前项目的目标 Cloudflare Pages 项目名，保证确认展示、DNS 指引与实际上传目标完全一致。 */
@@ -264,15 +257,6 @@ export class PublishStore {
     if (rec.cloudflareProjectName) return rec.cloudflareProjectName.toLowerCase();
     if (cfConfig.projectName) return cfConfig.projectName.toLowerCase();
     return null;
-  }
-
-  private withGate<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.gate.then(fn, fn);
-    this.gate = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 
   private async assertProjectReadyForWrite(): Promise<void> {
@@ -468,14 +452,14 @@ export class PublishStore {
   }
 
   async getState(now: Date = new Date()): Promise<NovicePublishStateView> {
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const { stored } = await this.loadOrCreateLocked(now);
       return this.toStateView(stored);
     });
   }
 
   async runPreflight(now: Date = new Date()): Promise<PublishPreflightResult> {
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const { demoState, preflight } = await this.evaluatePreflightLocked(now);
       const nextRecord: NovicePublishRecord = {
@@ -512,7 +496,7 @@ export class PublishStore {
         ? null
         : validateCustomDomain(parsed.customDomain);
 
-    return this.withGate(async () => {
+    return this.gate.run(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const nextProjectName =
         parsed.projectName !== undefined
@@ -548,8 +532,8 @@ export class PublishStore {
   ): Promise<PublishDnsProbeResult> {
     const parsed = validatePublishDnsProbeInput(rawInput);
 
-    return this.trackActiveOperation(() =>
-      this.withGate(async () => {
+    return this.gate.runTracked(
+      async () => {
         await this.assertDisclosureAccepted();
         const { store, stored } = await this.loadOrCreateLocked(now);
         const cfView = this.cloudflareConfigStore
@@ -599,13 +583,13 @@ export class PublishStore {
           state: await this.toStateView(saved),
           probe,
         };
-      }),
+      },
     );
   }
 
   async exportStaticZip(now: Date = new Date()): Promise<PublishExportStaticZipResult> {
-    return this.trackActiveOperation(() =>
-      this.withGate(async () => {
+    return this.gate.runTracked(
+      async () => {
         await this.assertProjectReadyForWrite();
         const { store, stored } = await this.loadOrCreateLocked(now);
         const { demoState, liveHeadSha, workspaceClean, preflight } =
@@ -765,7 +749,7 @@ export class PublishStore {
             generated404Page: bundle.generated404Page,
           },
         };
-      }),
+      },
     );
   }
 
@@ -793,8 +777,8 @@ export class PublishStore {
   ): Promise<PublishDeployCloudflareResult> {
     const parsed = validatePublishDeployInput(rawInput);
 
-    return this.trackActiveOperation(() =>
-      this.withGate(async () => {
+    return this.gate.runTracked(
+      async () => {
         await this.assertDisclosureAccepted();
         await this.assertProjectReadyForWrite();
 
@@ -953,7 +937,7 @@ export class PublishStore {
           state: await this.toStateView(saved, demoState),
           release,
         };
-      }),
+      },
     );
   }
 
@@ -963,8 +947,7 @@ export class PublishStore {
   ): Promise<PublishRollbackResult> {
     const parsed = validatePublishRollbackInput(rawInput);
 
-    return this.trackActiveOperation(() =>
-      this.withGate(async () => {
+    return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const cur = stored.value;
 
@@ -1095,7 +1078,6 @@ export class PublishStore {
         deploymentDomain: rolled.deploymentDomain,
         state: await this.toStateView(saved),
       };
-    }),
-    );
+    });
   }
 }
