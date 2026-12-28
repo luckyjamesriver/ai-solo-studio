@@ -353,7 +353,7 @@ interface StudioApi {
   demoBootstrap(projectId: string, input?: DemoBootstrapInput): Promise<NoviceDemoStateView>;
   demoStartPreview(projectId: string): Promise<DemoPreviewView>;
   demoStopPreview(projectId: string): Promise<DemoPreviewView>;
-  demoSubmitAnnotation(projectId: string, input: DemoAnnotationInput): Promise<SubmitDemoAnnotationResult>;
+  demoSubmitAnnotation(projectId: string, input: DemoAnnotationInput): Promise<SubmitDemoAnnotationResult<TaskView | null>>;
   demoRunAcceptance(projectId: string, input?: DemoAcceptanceInput): Promise<NoviceDemoStateView>;
   demoRevertSnapshot(projectId: string, id: `${string}@${string}`): Promise<RevertDemoSnapshotResult>;
   publishGetCloudflareConfig(): Promise<CloudflareConfigView>;

@@ -60,7 +60,7 @@ function buildCompleteDraftPatches() {
         primaryDevices: ['mobile' as const, 'desktop' as const],
         coreUserJourney: '进入首页浏览精选画廊 → 查看服务价格与简介 → 进入联系页填写拍摄意向留言 → 收到确认提示',
         contactFormEnabled: true,
-        contactFormDelivery: '通过 Formspree 表单网关转发至 studio@example.com',
+        contactFormDelivery: '通过 Formspree 表单网关转发至 studio@example.com（https://formspree.io/f/mphotodemo）',
         involvesTransactionsOrAdmin: true,
         transactionOrAdminNote: '未来希望支持定金预约，首期仅做咨询引流',
       },

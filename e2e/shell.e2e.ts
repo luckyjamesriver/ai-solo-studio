@@ -2055,6 +2055,7 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
           max_tokens?: number;
+          tools?: { name?: string; function?: { name?: string } }[];
           messages?: { role?: string; content?: string }[];
         };
         const url = req.url ?? '';
@@ -2067,6 +2068,7 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
             return;
           }
           const userMsg = (body.messages ?? []).filter((m) => m.role === 'user').pop()?.content ?? '';
+          const ping = body.tools?.some((tool) => tool.function?.name === 'ping_workspace');
           let content = 'OK';
           if ((body.max_tokens ?? 0) > 64 && userMsg.includes('"requirement_checks"')) {
             content = JSON.stringify({
@@ -2092,7 +2094,16 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
             JSON.stringify({
               id: 'chatcmpl_e2e_ok',
               model: 'deepseek-chat',
-              choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+              choices: ping
+                ? [{
+                    message: {
+                      role: 'assistant',
+                      content: null,
+                      tool_calls: [{ id: 'tc_ping', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } }],
+                    },
+                    finish_reason: 'tool_calls',
+                  }]
+                : [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
               usage: (body.max_tokens ?? 0) > 64 ? { prompt_tokens: 310, completion_tokens: 95 } : { prompt_tokens: 6, completion_tokens: 2 },
             }),
           );
@@ -2107,6 +2118,7 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
           return;
         }
         const userText = body.messages?.[0]?.content ?? '';
+        const ping = body.tools?.some((tool) => tool.name === 'ping_workspace');
         let out: unknown = 'ok';
         if ((body.max_tokens ?? 0) > 64) {
           if (userText.includes('"resolutions"')) {
@@ -2138,9 +2150,10 @@ describe('阶段 5b：项目简介、Claude API Key 与 AI 角色配置（E2E）
             type: 'message',
             role: 'assistant',
             model: 'claude-opus-5-5',
-            stop_reason: 'end_turn',
-            content:
-              typeof out === 'string'
+            stop_reason: ping ? 'tool_use' : 'end_turn',
+            content: ping
+              ? [{ type: 'tool_use', id: 'tu_ping', name: 'ping_workspace', input: { note: 'ok' } }]
+              : typeof out === 'string'
                 ? [{ type: 'text', text: out }]
                 : [{ type: 'thinking', thinking: 'reasoning' }, { type: 'text', text: JSON.stringify(out) }],
             usage: (body.max_tokens ?? 0) > 64 ? { input_tokens: 420, output_tokens: 135 } : { input_tokens: 8, output_tokens: 2 },
@@ -2939,7 +2952,7 @@ describe('阶段 8A · 多 AI API 执行者接入、连接测试、工具执行�
           );
           return;
         }
-        if (toolNames.includes('PING_TOOL')) {
+        if (toolNames.includes('ping_workspace')) {
           res.end(
             JSON.stringify({
               model: body.model,
@@ -2948,7 +2961,7 @@ describe('阶段 8A · 多 AI API 执行者接入、连接测试、工具执行�
                   message: {
                     role: 'assistant',
                     content: null,
-                    tool_calls: [{ id: 'tc_ping', type: 'function', function: { name: 'PING_TOOL', arguments: '{}' } }],
+                    tool_calls: [{ id: 'tc_ping', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } }],
                   },
                   finish_reason: 'tool_calls',
                 },
@@ -2982,14 +2995,14 @@ describe('阶段 8A · 多 AI API 执行者接入、连接测试、工具执行�
           tools?: { name?: string }[];
         };
         res.writeHead(200, { 'content-type': 'application/json' });
-        if ((body.tools ?? []).some((t) => t.name === 'PING_TOOL')) {
+        if ((body.tools ?? []).some((t) => t.name === 'ping_workspace')) {
           res.end(
             JSON.stringify({
               id: 'msg_ant_ping',
               type: 'message',
               role: 'assistant',
               stop_reason: 'tool_use',
-              content: [{ type: 'tool_use', id: 'tu_1', name: 'PING_TOOL', input: {} }],
+              content: [{ type: 'tool_use', id: 'tu_1', name: 'ping_workspace', input: { note: 'ok' } }],
             }),
           );
           return;
@@ -3474,7 +3487,7 @@ describe('阶段 8C：脱离 Codex 的独立检查沙箱 E2E（macOS Seatbelt）
           tools?: { function?: { name?: string } }[];
         };
         res.writeHead(200, { 'content-type': 'application/json' });
-        if ((body.tools ?? []).some((t) => t.function?.name === 'PING_TOOL')) {
+        if ((body.tools ?? []).some((t) => t.function?.name === 'ping_workspace')) {
           res.end(
             JSON.stringify({
               model: body.model,
@@ -3483,7 +3496,7 @@ describe('阶段 8C：脱离 Codex 的独立检查沙箱 E2E（macOS Seatbelt）
                   message: {
                     role: 'assistant',
                     content: null,
-                    tool_calls: [{ id: 'tc_ping', type: 'function', function: { name: 'PING_TOOL', arguments: '{}' } }],
+                    tool_calls: [{ id: 'tc_ping', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } }],
                   },
                   finish_reason: 'tool_calls',
                 },
@@ -3718,7 +3731,7 @@ describe('阶段 N1B：新手模式接入向导、DeepSeek 三步连通与本地
     const GOOD_KEY = 'sk-ds-novice-7788';
     const BAD_KEY = 'sk-ds-wrong-0000';
 
-    // 1. 启动本地假 DeepSeek OpenAI-compat 服务（支持 auth + PING_TOOL 工具调用握手）
+    // 1. 启动本地假 DeepSeek OpenAI-compat 服务（支持 auth + ping_workspace 工具调用握手）
     const dsSrv = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c as Buffer));
@@ -3734,7 +3747,7 @@ describe('阶段 N1B：新手模式接入向导、DeepSeek 三步连通与本地
         };
         const toolNames = (body.tools ?? []).map((t) => t.function?.name ?? '');
         res.writeHead(200, { 'content-type': 'application/json' });
-        if (toolNames.includes('PING_TOOL')) {
+        if (toolNames.includes('ping_workspace')) {
           res.end(
             JSON.stringify({
               model: body.model ?? 'deepseek-chat',
@@ -3743,7 +3756,7 @@ describe('阶段 N1B：新手模式接入向导、DeepSeek 三步连通与本地
                   message: {
                     role: 'assistant',
                     content: null,
-                    tool_calls: [{ id: 'tc_ping_n1b', type: 'function', function: { name: 'PING_TOOL', arguments: '{}' } }],
+                    tool_calls: [{ id: 'tc_ping_n1b', type: 'function', function: { name: 'ping_workspace', arguments: '{"note":"ok"}' } }],
                   },
                   finish_reason: 'tool_calls',
                 },
@@ -3985,7 +3998,7 @@ describe('阶段 N2B：6 步建站需求向导、开源模板画廊与默认入�
     await a.page.getByTestId('step2-visitor-roles').fill('潜在拍摄客户\n品牌合作方');
     await a.page.getByTestId('step2-core-journey').fill('首页浏览精选画廊 → 查看价格与简介 → 进入联系页提交预约咨询');
     await a.page.getByTestId('step2-contact-enabled').check();
-    await a.page.getByTestId('step2-contact-delivery').fill('通过 Formspree 表单网关转发至摄影师邮箱');
+    await a.page.getByTestId('step2-contact-delivery').fill('通过 Formspree 表单网关转发至摄影师邮箱（https://formspree.io/f/mphotodemo）');
     await a.page.getByTestId('step2-transactions-admin').check();
     await a.page.getByTestId('step2-scope-reminder').waitFor();
     await a.page.getByTestId('wizard-next').click();
@@ -4096,7 +4109,7 @@ describe('阶段 N3B：新手站点 Demo 工作台、点选批注、对比回滚
           primaryDevices: ['mobile', 'desktop'],
           coreUserJourney: '首页浏览精选画廊 → 查看价格与简介 → 进入联系页提交预约咨询',
           contactFormEnabled: true,
-          contactFormDelivery: '通过 Formspree 表单网关转发至摄影师邮箱',
+          contactFormDelivery: '通过 Formspree 表单网关转发至摄影师邮箱（https://formspree.io/f/mphotodemo）',
           involvesTransactionsOrAdmin: false,
         },
         step3: {

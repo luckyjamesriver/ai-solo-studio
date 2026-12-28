@@ -73,6 +73,7 @@ export class PublishForbiddenError extends Error {
 
 export interface NovicePublishStateView {
   demoInitialized: boolean;
+  specSyncRequired?: boolean;
   demoStage: DemoStage | null;
   publishUnlocked: boolean;
   customDomain: string | null;
@@ -393,15 +394,16 @@ export class PublishStore {
 
     return {
       demoInitialized: demoState.initialized,
+      specSyncRequired: Boolean(demoState.specSyncRequired),
       demoStage: demoState.currentStage,
-      publishUnlocked: demoState.acceptance.publishUnlocked,
+      publishUnlocked: !demoState.specSyncRequired && demoState.acceptance.publishUnlocked,
       customDomain: rec.customDomain,
       cloudflareProjectName: effectiveProjectName,
       latestDeploymentId: rec.latestDeploymentId,
       latestDeploymentDomain: rec.latestDeploymentDomain,
       releaseTags,
       releases: rec.releases.map((r) => ({ ...r })),
-      lastPreflight: rec.lastPreflight ? structuredClone(rec.lastPreflight) : null,
+      lastPreflight: !demoState.specSyncRequired && rec.lastPreflight ? structuredClone(rec.lastPreflight) : null,
       lastDnsProbe: effectiveProjectName && rec.lastDnsProbe?.expectedTarget === `${effectiveProjectName}.pages.dev`
         ? structuredClone(rec.lastDnsProbe) : null,
       dnsRecordsGuide,
@@ -430,6 +432,7 @@ export class PublishStore {
       liveHeadSha,
       workspaceClean,
       demoInitialized: demoState.initialized,
+      specSyncRequired: Boolean(demoState.specSyncRequired),
       demoStage: demoState.currentStage,
       acceptance: demoState.acceptance,
       preferredSpecVersion: freezeSnap.approvedVersion ?? demoState.specVersion,

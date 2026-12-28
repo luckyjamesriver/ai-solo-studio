@@ -1,4 +1,6 @@
+import { onChildDrained } from '../../proc/run.js';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -292,6 +294,8 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       const timer = setTimeout(() => {
         try {
           child.kill('SIGKILL');
+          child.stdout?.destroy();
+          child.stderr?.destroy();
         } catch {}
         done({ available: false, reason: '独立沙箱自检超时' });
       }, 4000);
@@ -300,7 +304,7 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         stderr += c;
       });
       child.on('error', (err) => done({ available: false, reason: err.message }));
-      child.on('close', (code) => {
+      onChildDrained(child, (code) => {
         if (code === 0) done({ available: true });
         else done({ available: false, reason: stderr.trim() || `沙箱自检退出码 ${String(code)}` });
       });
@@ -308,6 +312,8 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
   }
 
   async runCommand(req: SandboxExecRequest): Promise<SandboxExecResult> {
+    const cancelled = { status: 'unavailable', reason: '已取消命令。' } as const;
+    if (req.signal?.aborted) return cancelled;
     const started = Date.now();
     const bin = await this.ensureBinaryReady();
     if (!bin.ok) return { status: 'unavailable', reason: bin.reason };
@@ -357,12 +363,14 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       ...this.extraEnv,
     };
 
+    if (req.signal?.aborted) return cancelled;
     return new Promise<SandboxExecResult>((resolve) => {
       let child: ChildProcess;
       try {
         child = spawn(this.command, ['-p', profile, ...req.argv], {
           cwd,
           env: childEnv,
+          detached: true,
           shell: false,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
@@ -375,7 +383,7 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       let timedOut = false;
       let stdout = '';
       let stderr = '';
-      let killEscalation: NodeJS.Timeout | undefined;
+      let stopping = false;
 
       const appendCap = (cur: string, chunk: string) => {
         const next = cur + chunk;
@@ -386,20 +394,54 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (killEscalation) clearTimeout(killEscalation);
+        req.signal?.removeEventListener('abort', abort);
         resolve(res);
       };
+      const result = (code: number | null): SandboxExecResult => ({
+        status: 'ran', exitCode: code, stdout, stderr, timedOut, durationMs: Date.now() - started,
+      });
 
+      // 独立进程组的组长退出后，后代仍可能运行并持有输出管道。
+      const pgid = child.pid;
+      const groupGone = () => {
+        if (!pgid || pgid <= 1) return false;
+        try { process.kill(-pgid, 0); }
+        catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
+        return false;
+      };
+      const signalGroup = (signal: NodeJS.Signals) => {
+        if (pgid && pgid > 1) {
+          try { process.kill(-pgid, signal); return; }
+          catch { /* 组信号不可用时仍尝试停止直属子进程 */ }
+        }
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill(signal); } catch { /* 下方统一核实 */ }
+        }
+      };
+      const terminate = async () => {
+        if (settled || stopping) return;
+        stopping = true;
+        clearTimeout(timer);
+        signalGroup('SIGTERM');
+        await delay(100);
+        if (!groupGone()) {
+          signalGroup('SIGKILL');
+          for (let i = 0; i < 25 && !groupGone(); i++) await delay(20);
+        }
+        afterKill();
+        const { code, forced } = await drained;
+        // 强制排空时可能仍有后代持有管道。macOS 用户态无法仅靠进程组核实 setsid 且关闭全部继承 fd 的后代。
+        if (!groupGone() || forced) {
+          finish({ status: 'unavailable', terminationUnconfirmed: true,
+            reason: '已发出停止信号，但沙箱内仍有后代进程未确认退出。' });
+          return;
+        }
+        finish(req.signal?.aborted ? cancelled : result(code));
+      };
+      const abort = () => { void terminate(); };
       const timer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {}
-        killEscalation = setTimeout(() => {
-          try {
-            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-          } catch {}
-        }, 800);
+        void terminate();
       }, Math.max(50, req.timeoutMs));
 
       child.stdout?.setEncoding('utf8').on('data', (c: string) => {
@@ -408,17 +450,18 @@ export class SeatbeltSandboxRunner implements SandboxCommandRunner {
       child.stderr?.setEncoding('utf8').on('data', (c: string) => {
         stderr = appendCap(stderr, c);
       });
-      child.on('error', (err) => finish({ status: 'unavailable', reason: err.message }));
-      child.on('close', (code) => {
-        finish({
-          status: 'ran',
-          exitCode: code,
-          stdout,
-          stderr,
-          timedOut,
-          durationMs: Date.now() - started,
-        });
+      child.on('error', (err) => {
+        if (!stopping) finish({ status: 'unavailable', reason: err.message });
       });
+      let afterKill: () => void;
+      const drained = new Promise<{ code: number | null; forced: boolean }>(done => {
+        afterKill = onChildDrained(child, (code, _signal, forced) => {
+          done({ code, forced });
+          if (!stopping) finish(result(code));
+        }, () => clearTimeout(timer));
+      });
+      req.signal?.addEventListener('abort', abort, { once: true });
+      if (req.signal?.aborted) abort();
     });
   }
 }

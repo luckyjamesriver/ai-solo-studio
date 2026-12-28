@@ -1,3 +1,5 @@
+import { scanSiteHtml, editHtml, type HtmlEdit } from './site-html.js';
+import { mergeSiteApp } from './site-app.js';
 import { constants as fsConstants } from 'node:fs';
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
@@ -142,18 +144,39 @@ function extractSiteTitleFromIndexHtml(html: string): string {
  */
 export function sanitizeHtmlForProductionBundle(
   html: string,
-  opts: { contactFormEnabled?: boolean; contactFormEndpoint?: string | null } = {},
+  opts: { contactFormEnabled?: boolean; contactFormEndpoint?: string | null; requireForm?: boolean } = {},
 ): string {
-  let out = html
-    .replace(/\s+data-demo-stage=["'][^"']*["']/gi, '')
-    .replace(
-      /<aside\b[^>]*class=["'][^"']*\bhonesty-banner\b[^"']*["'][^>]*>[\s\S]*?<\/aside>\s*/gi,
-      '',
-    )
-    .replace(
-      /(<title>)([\s\S]*?)\s*[—-]\s*【(?:视觉效果稿|交互演示稿|真实预览稿)】\s*(<\/title>)/iu,
-      '$1$2$3',
-    )
+  const { elements, form, banner, checkForm } = scanSiteHtml(html);
+  if (opts.contactFormEnabled !== undefined && (opts.requireForm !== false || form)) {
+    checkForm(opts.contactFormEnabled);
+  }
+  const edits: HtmlEdit[] = [];
+  function removeAttribute(span: [number, number] | undefined) {
+    if (!span) return;
+    const [start, end] = span;
+    // 右侧紧跟下一属性时保留左侧空格，防止标签名和属性名粘连。
+    const trim = start > 0 && /\s/.test(html[start - 1]!) && (end >= html.length || /[\s/>]/.test(html[end]!));
+    edits.push([trim ? start - 1 : start, end, '']);
+  }
+  if (banner) edits.push([banner.start, banner.end, '']);
+  for (const node of elements) {
+    if (node.tag === 'html') {
+      removeAttribute(node.spans.get('data-demo-stage'));
+    }
+    if (node.tag === 'title') {
+      const title = html.slice(node.openEnd, node.close);
+      edits.push([node.openEnd, node.close, title.replace(/\s*[—-]\s*【(?:视觉效果稿|交互演示稿|真实预览稿)】\s*$/u, '')]);
+    }
+  }
+  if (form && opts.contactFormEnabled && opts.contactFormEndpoint) {
+    const endpoint = escapeHtml(opts.contactFormEndpoint);
+    for (const attr of ['action', 'method', 'data-delivery-endpoint', 'data-form-mode']) {
+      removeAttribute(form.spans.get(attr));
+    }
+    const pos = form.openEnd - 1;
+    edits.push([pos, pos, ` action="${endpoint}" method="POST" data-form-mode="production_delivery" data-delivery-endpoint="${endpoint}"`]);
+  }
+  let out = editHtml(html, edits)
     .replace(
       /当前处于【真实预览稿】阶段：留言表单明确配置的数据接收去向为「([^」]+)」。本地预览阶段不会静默向公网发信，正式上线后请在外网实测确认真实邮箱收到通知邮件。/gu,
       '留言信息将通过已配置的接收渠道（$1）送达站点负责人。',
@@ -163,21 +186,7 @@ export function sanitizeHtmlForProductionBundle(
       '本站为信息展示站点，请通过公示渠道直接联系。',
     );
 
-  if (opts.contactFormEnabled && opts.contactFormEndpoint) {
-    const safeEndpoint = escapeHtml(opts.contactFormEndpoint);
-    out = out.replace(
-      /<form\b([^>]*\bid=["']studio-contact-form["'][^>]*)>/i,
-      (_match, attrs: string) => {
-        const cleanedAttrs = attrs
-          .replace(/\s+action=["'][^"']*["']/gi, '')
-          .replace(/\s+method=["'][^"']*["']/gi, '')
-          .replace(/\s+data-delivery-endpoint=["'][^"']*["']/gi, '')
-          .replace(/\s+data-form-mode=["'][^"']*["']/gi, '');
-        return `<form${cleanedAttrs} action="${safeEndpoint}" method="POST" data-form-mode="production_delivery" data-delivery-endpoint="${safeEndpoint}">`;
-      },
-    );
-    out = out.replace(/验证留言提交（明确去向预览）/gu, '发送留言');
-  }
+  if (form && opts.contactFormEnabled) out = out.replace(/验证留言提交（明确去向预览）/gu, '发送留言');
   return out;
 }
 
@@ -196,7 +205,7 @@ export function synthesizeProductionAppJs(
   },
 ): string {
   if (!opts.contactFormEnabled) {
-    return sourceJs;
+    return mergeSiteApp(sourceJs, { endpoint: null, label: '' });
   }
   const validEndpoint = opts.contactFormEndpoint
     ? extractValidContactFormEndpoint(opts.contactFormEndpoint)
@@ -207,107 +216,7 @@ export function synthesizeProductionAppJs(
     );
   }
   const deliveryLabel = (opts.contactFormDelivery ?? validEndpoint).trim();
-  return `// 生产态静态展示站交互脚本（由受控发布流水线合成真实留言表单投递逻辑）
-(function () {
-  const DELIVERY_ENDPOINT = ${JSON.stringify(validEndpoint)};
-  const DELIVERY_LABEL = ${JSON.stringify(deliveryLabel)};
-
-  const menuBtn = document.getElementById('mobile-menu-toggle');
-  const navList = document.getElementById('primary-nav-list');
-  if (menuBtn && navList) {
-    menuBtn.addEventListener('click', function () {
-      const expanded = menuBtn.getAttribute('aria-expanded') === 'true';
-      menuBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
-      navList.classList.toggle('is-open', !expanded);
-    });
-  }
-
-  const form = document.getElementById('studio-contact-form');
-  const feedback = document.getElementById('form-feedback');
-  const submitBtn = document.getElementById('contact-submit-btn');
-
-  if (!form || !feedback) return;
-
-  let submitting = false;
-
-  form.addEventListener('submit', function (event) {
-    event.preventDefault();
-    if (submitting) return;
-
-    const nameInput = document.getElementById('visitor-name');
-    const contactInput = document.getElementById('visitor-contact');
-    const messageInput = document.getElementById('visitor-message');
-
-    const visitorName = nameInput && 'value' in nameInput ? String(nameInput.value).trim() : '';
-    const visitorContact = contactInput && 'value' in contactInput ? String(contactInput.value).trim() : '';
-    const visitorMessage = messageInput && 'value' in messageInput ? String(messageInput.value).trim() : '';
-
-    if (!visitorName || !visitorContact || !visitorMessage) {
-      feedback.textContent = '请先完整填写称呼、回访联系方式与咨询内容。';
-      return;
-    }
-
-    const endpoint =
-      (form.getAttribute && (form.getAttribute('data-delivery-endpoint') || form.getAttribute('action'))) ||
-      DELIVERY_ENDPOINT;
-
-    if (!endpoint || !/^https:\\/\\//i.test(endpoint)) {
-      feedback.textContent = '留言投递地址未正确配置，你填写的内容已保留，请联系站点负责人。';
-      return;
-    }
-
-    if (typeof fetch !== 'function') {
-      feedback.textContent = '当前浏览环境不支持异步发送留言，你填写的内容已保留。';
-      return;
-    }
-
-    submitting = true;
-    if (submitBtn && 'disabled' in submitBtn) submitBtn.disabled = true;
-    feedback.textContent = '正在发送留言，请稍候…';
-
-    Promise.resolve()
-      .then(function () {
-        return fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({
-            name: visitorName,
-            contact: visitorContact,
-            message: visitorMessage,
-            visitorName: visitorName,
-            visitorContact: visitorContact,
-            visitorMessage: visitorMessage,
-            source: DELIVERY_LABEL,
-          }),
-        });
-      })
-      .then(function (response) {
-        if (response && response.ok) {
-          feedback.textContent = '留言已发送成功，我们会尽快通过你留下的联系方式回访。';
-          if (typeof form.reset === 'function') {
-            form.reset();
-          }
-          return;
-        }
-        const statusCode = response && typeof response.status === 'number' ? response.status : 0;
-        feedback.textContent =
-          '留言发送失败（服务端返回状态 ' +
-          statusCode +
-          '），你填写的内容已保留，请稍后重试。';
-      })
-      .catch(function () {
-        feedback.textContent = '网络异常，留言未能发送，你填写的内容已保留，请检查网络后重试。';
-      })
-      .then(function () {
-        submitting = false;
-        if (submitBtn && 'disabled' in submitBtn) submitBtn.disabled = false;
-      });
-  });
-})();
-`;
+  return mergeSiteApp(sourceJs, { endpoint: validEndpoint, label: deliveryLabel });
 }
 
 /**
@@ -484,14 +393,21 @@ export async function assembleProductionSiteBundle(
     }
 
     if (meta.ext === '.html' || meta.ext === '.htm') {
-      const cleaned = sanitizeHtmlForProductionBundle(buf.toString('utf8'), {
-        ...(opts.contactFormEnabled !== undefined ? { contactFormEnabled: opts.contactFormEnabled } : {}),
-        ...(validatedFormEndpoint ? { contactFormEndpoint: validatedFormEndpoint } : {}),
-      });
+      let cleaned: string;
+      try {
+        cleaned = sanitizeHtmlForProductionBundle(buf.toString('utf8'), {
+          requireForm: safeRel === 'index.html',
+          ...(opts.contactFormEnabled !== undefined ? { contactFormEnabled: opts.contactFormEnabled } : {}),
+          ...(validatedFormEndpoint ? { contactFormEndpoint: validatedFormEndpoint } : {}),
+        });
+      } catch (error) {
+        throw new StaticBundleSecurityError(String(error));
+      }
       buf = Buffer.from(cleaned, 'utf8');
-    } else if (safeRel === 'app.js' && opts.contactFormEnabled) {
+    } else if (safeRel === 'app.js' && opts.contactFormEnabled !== undefined) {
+      if (!buf.equals(Buffer.from(buf.toString('utf8')))) throw new StaticBundleSecurityError('app.js 不是有效的 UTF-8。');
       const prodJs = synthesizeProductionAppJs(buf.toString('utf8'), {
-        contactFormEnabled: true,
+        contactFormEnabled: opts.contactFormEnabled,
         contactFormEndpoint: validatedFormEndpoint,
         ...(opts.contactFormDelivery ? { contactFormDelivery: opts.contactFormDelivery } : {}),
       });

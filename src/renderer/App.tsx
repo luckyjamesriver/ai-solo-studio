@@ -1,3 +1,4 @@
+import { startPolling } from './polling.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EnvOnboarding } from './EnvOnboarding.js';
 import { NoviceDemoPage } from './NoviceDemoPage.js';
@@ -146,15 +147,16 @@ export function App() {
       .catch(() => undefined);
   }, []);
 
-  const refreshWorkbench = useCallback(() => {
-    studio()
-      .getWorkbench()
-      .then((wb) => {
-        if (mountedRef.current) setWorkbench(wb);
-      })
-      .catch((e: Error) => {
-        if (mountedRef.current) setError(e.message);
-      });
+  const workbenchSeq = useRef(0);
+  const refreshWorkbench = useCallback(async (alive?: () => boolean) => {
+    const seq = ++workbenchSeq.current;
+    const current = () => mountedRef.current && seq === workbenchSeq.current && (!alive || alive());
+    try {
+      const wb = await studio().getWorkbench();
+      if (current()) setWorkbench(wb);
+    } catch (e) {
+      if (current()) setError(e instanceof Error ? e.message : String(e));
+    }
   }, []);
 
   const refreshEnv = useCallback((initial = false) => {
@@ -185,13 +187,13 @@ export function App() {
       });
   }, []);
 
-  const refreshProjectTasks = useCallback((projectId: string) => {
+  const refreshProjectTasks = useCallback((projectId: string, alive?: () => boolean) => {
     const seq = (refreshSeqRef.current[projectId] ?? 0) + 1;
     refreshSeqRef.current[projectId] = seq;
-    studio()
+    return studio()
       .listTasks(projectId)
       .then((r) => {
-        if (!mountedRef.current || refreshSeqRef.current[projectId] !== seq) return;
+        if (!mountedRef.current || (alive && !alive()) || refreshSeqRef.current[projectId] !== seq) return;
         setTasksByProject((prev) => ({ ...prev, [projectId]: r }));
         setScreen((cur) => {
           if (cur.kind === 'task' && cur.projectId === projectId && !r.tasks.some((t) => t.id === cur.taskId)) {
@@ -201,7 +203,7 @@ export function App() {
         });
       })
       .catch((e: Error) => {
-        if (!mountedRef.current || refreshSeqRef.current[projectId] !== seq) return;
+        if (!mountedRef.current || (alive && !alive()) || refreshSeqRef.current[projectId] !== seq) return;
         setError(e.message);
       });
   }, []);
@@ -284,11 +286,12 @@ export function App() {
 
   useEffect(() => {
     if (!shouldPoll) return;
-    const timer = setInterval(() => {
-      refreshWorkbench();
-      if (activeProjectId) refreshProjectTasks(activeProjectId);
-    }, 600);
-    return () => clearInterval(timer);
+    return startPolling(600, async alive => {
+      await Promise.all([
+        refreshWorkbench(alive),
+        activeProjectId && refreshProjectTasks(activeProjectId, alive),
+      ]);
+    });
   }, [shouldPoll, activeProjectId, refreshProjectTasks, refreshWorkbench]);
 
   const handleOpenResult = (
@@ -502,6 +505,7 @@ export function App() {
   };
 
   const upsertTask = (projectId: string, t: TaskView) => {
+    refreshSeqRef.current[projectId] = (refreshSeqRef.current[projectId] ?? 0) + 1;
     setTasksByProject((prev) => {
       const cur = prev[projectId] ?? { tasks: [], preferredMode: 'standard' as const };
       const tasks = cur.tasks.some((x) => x.id === t.id)
@@ -513,10 +517,7 @@ export function App() {
 
   const createTask = async (projectId: string, req: string) => {
     setError(null);
-    const seq = (refreshSeqRef.current[projectId] ?? 0) + 1;
-    refreshSeqRef.current[projectId] = seq;
     const t = await studio().createTask(projectId, req);
-    refreshSeqRef.current[projectId] = seq + 1;
     upsertTask(projectId, t);
     setScreen({ kind: 'task', projectId, taskId: t.id });
     refreshWorkbench();
@@ -796,8 +797,6 @@ export function App() {
               refreshWorkbench();
             }}
             onTaskReplaced={(nextTask) => {
-              const seq = (refreshSeqRef.current[screen.projectId] ?? 0) + 1;
-              refreshSeqRef.current[screen.projectId] = seq;
               upsertTask(screen.projectId, nextTask);
               setScreen({ kind: 'task', projectId: screen.projectId, taskId: nextTask.id });
               refreshProjectTasks(screen.projectId);

@@ -20,6 +20,11 @@ export interface DemoAnnotationSectionProps {
   onCommentChange: (v: string) => void;
   onSubmitAnnotation: () => void;
   onCancelPin: () => void;
+  recoverableIds: readonly string[];
+  linkedIds: readonly string[];
+  unknownIds: readonly string[];
+  onRetry: (id: string) => void;
+  onDismiss: (id: string) => void;
   onOpenTask: (projectId: string, taskId: string) => void;
 }
 
@@ -41,7 +46,7 @@ export function DemoAnnotationSection({
   onCommentChange,
   onSubmitAnnotation,
   onCancelPin,
-  onOpenTask,
+  recoverableIds, linkedIds, unknownIds, onRetry, onDismiss, onOpenTask,
 }: DemoAnnotationSectionProps) {
   return (
     <>
@@ -77,7 +82,7 @@ export function DemoAnnotationSection({
                 data-testid="demo-annotation-selector"
                 value={selectorInput}
                 disabled={busy}
-                placeholder="例如：header、h1、#gallery、#contact-form"
+                placeholder="例如：header、h1、#page-sec-1、#studio-contact-form"
                 onChange={(e) => onSelectorChange(e.target.value)}
               />
             </label>
@@ -196,7 +201,7 @@ export function DemoAnnotationSection({
                       ({Math.round(ann.boundingBox.x)}, {Math.round(ann.boundingBox.y)})
                     </span>
                   </div>
-                  {ann.linkedTaskId && (
+                  {ann.linkedTaskId && linkedIds.includes(ann.id) && (
                     <button
                       type="button"
                       className="link"
@@ -208,6 +213,14 @@ export function DemoAnnotationSection({
                   )}
                 </div>
                 <p>{ann.comment}</p>
+                {unknownIds.includes(ann.id) && <p role="status">暂时无法核实关联任务，请刷新后重试。</p>}
+                {recoverableIds.includes(ann.id) && (
+                  <div className="row">
+                    <span>修改未生效</span>
+                    <button type="button" disabled={busy} onClick={() => onRetry(ann.id)}>重新生成修改任务</button>
+                    <button type="button" disabled={busy} onClick={() => onDismiss(ann.id)}>忽略此条批注</button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

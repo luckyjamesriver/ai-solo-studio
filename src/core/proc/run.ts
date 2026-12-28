@@ -76,6 +76,37 @@ function decodeUtf8WithinBudget(chunks: Buffer[]): string {
   return merged.subarray(0, end).toString('utf8');
 }
 
+/** 主进程退出后允许管道排空。继承写端的后代不能无限延长等待。 */
+export function onChildDrained(
+  child: ChildProcess,
+  done: (code: number | null, signal: NodeJS.Signals | null, forcedDrain: boolean) => void,
+  onExit?: () => void,
+) {
+  let timer: NodeJS.Timeout | undefined;
+  let finished = false;
+  const finish = (code: number | null, signal: NodeJS.Signals | null, forcedDrain: boolean) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    done(code, signal, forcedDrain);
+  };
+  const drain = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (finished || timer) return;
+    timer = setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
+      finish(code, signal, true);
+    }, 250);
+  };
+  child.once('exit', (code, signal) => {
+    onExit?.();
+    drain(code, signal);
+  });
+  child.once('close', (code, signal) => finish(code, signal, false));
+  return () => drain(null, 'SIGKILL');
+}
+
 /** 启动子进程。始终使用参数数组，不经过 shell，避免命令注入。 */
 export function runProcess(command: string, args: readonly string[], opts: RunOptions): RunningProc {
   const started = Date.now();
@@ -94,13 +125,16 @@ export function runProcess(command: string, args: readonly string[], opts: RunOp
   const timers: NodeJS.Timeout[] = [];
   const alive = () => !!child && child.exitCode === null && child.signalCode === null;
 
+  let afterKill: () => void;
   const escalate = () => {
     if (!alive()) return;
     child!.kill('SIGINT');
     timers.push(
       setTimeout(() => {
         if (alive()) child!.kill('SIGTERM');
-        timers.push(setTimeout(() => alive() && child!.kill('SIGKILL'), grace));
+        timers.push(setTimeout(() => {
+          if (alive() && child!.kill('SIGKILL')) afterKill();
+        }, grace));
       }, grace),
     );
   };
@@ -189,11 +223,11 @@ export function runProcess(command: string, args: readonly string[], opts: RunOp
         if (decoded) opts.onStderr(decoded);
       }
     });
-    child.on('close', (code, signal) => {
+    afterKill = onChildDrained(child, (code, signal) => {
       if (reason) return finish({ kind: reason });
       if (signal) return finish({ kind: 'signaled', signal });
       finish({ kind: 'exited', code: code ?? -1 });
-    });
+    }, () => timers.forEach(clearTimeout));
     child.stdin?.on('error', () => {});
     child.stdin?.end(opts.stdin ?? '');
     if (opts.timeoutMs) {

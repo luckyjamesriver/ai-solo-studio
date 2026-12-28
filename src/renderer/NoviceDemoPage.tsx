@@ -51,8 +51,8 @@ export interface SelectorPreset {
 export const PIN_SELECTOR_PRESETS: readonly SelectorPreset[] = [
   { value: 'header', label: '顶部导航栏（header）' },
   { value: 'h1', label: '主标题（h1）' },
-  { value: '#gallery', label: '作品画廊区（#gallery）' },
-  { value: '#contact-form', label: '留言表单区（#contact-form）' },
+  { value: '#page-sec-1', label: '首个内容区（#page-sec-1）' },
+  { value: '#studio-contact-form', label: '留言表单区（#studio-contact-form）' },
   { value: '#hero-top', label: '首屏主视觉（#hero-top）' },
   { value: '#contact-section', label: '联系区块（#contact-section）' },
   { value: 'footer', label: '页脚与署名区（footer）' },
@@ -146,6 +146,22 @@ export function resolveNextAdvanceStage(currentStage: DemoStage | null): {
     return { targetStage: 'demo_3_candidate', buttonLabel: '推进至 Demo 3（全功能候选稿）' };
   }
   return null;
+}
+
+// Electron 转发主进程异常时只保留消息，确认卡仅识别骨架冲突的固定提示。
+export function DemoConflictCard({ error, busy, confirm }: {
+  error: string | null; busy: boolean; confirm: (signature: string) => void;
+}) {
+  const files = error?.match(/主项目中已存在同名站点文件（([^）]+)）/)?.[1];
+  const signature = error?.match(/确认指纹：([a-f0-9]{64})/)?.[1];
+  if (!files || !signature) return null;
+  return (
+    <section className="box stack-tight" data-testid="demo-conflict-confirm">
+      <strong>同名文件将被覆盖，请先备份</strong>
+      <p>{files}</p>
+      <button type="button" disabled={busy} onClick={() => confirm(signature)}>我已确认备份，允许覆盖同名骨架文件</button>
+    </section>
+  );
 }
 
 export interface NoviceDemoPageProps {
@@ -326,7 +342,7 @@ export function NoviceDemoPage({
     void loadState(effectiveProjectId);
   }, [effectiveProjectId, initialState, loadState]);
 
-  const handleBootstrapStage = async (targetStage: DemoStage) => {
+  const handleBootstrapStage = async (targetStage: DemoStage, confirmedConflictSignature?: string) => {
     if (!effectiveProjectId || busyRef.current) return;
     setNotice(null);
     setPublishNotice(null);
@@ -337,7 +353,7 @@ export function NoviceDemoPage({
       mountedRef,
       setBusy,
       setError,
-      run: () => studio().demoBootstrap(effectiveProjectId, { stage: targetStage }),
+      run: () => studio().demoBootstrap(effectiveProjectId, { stage: targetStage, ...(confirmedConflictSignature ? { confirmOverwriteExisting: true, confirmedConflictSignature } : {}) }),
       onSuccess: (next) => {
         setState(next);
         setPinMode(false);
@@ -419,7 +435,7 @@ export function NoviceDemoPage({
     const selector = selectorInput.trim();
     const comment = commentInput.trim();
     if (!selector) {
-      setError('请选择或填写页面区域选择器（例如 header、h1、#gallery、#contact-form）。');
+      setError('请选择或填写页面区域选择器（例如 header、h1、#page-sec-1、#studio-contact-form）。');
       return;
     }
     if (!comment) {
@@ -445,6 +461,7 @@ export function NoviceDemoPage({
       run: () => studio().demoSubmitAnnotation(effectiveProjectId, payload),
       onSuccess: (res) => {
         setState(res.state);
+        if (!res.task) return;
         setCreatedTaskBanner({ annotation: res.annotation, task: res.task });
         setCommentInput('');
         setElementTextInput('');
@@ -452,6 +469,22 @@ export function NoviceDemoPage({
         setPinPoint(null);
         setPinMode(false);
         setNotice(`批注已提交并生成标准施工任务（${res.task.id}）。`);
+        onTasksChanged?.(effectiveProjectId);
+      },
+      onSettled: () => setActiveAction('idle'),
+    });
+  };
+
+  const handleAnnotationAction = async (payload: DemoAnnotationInput) => {
+    if (!effectiveProjectId || busyRef.current) return;
+    setActiveAction('annotate');
+    await runGuardedDemoAction({
+      busyRef, seqRef, mountedRef, setBusy, setError,
+      run: () => studio().demoSubmitAnnotation(effectiveProjectId, payload),
+      onSuccess: ({ state: next, annotation, task }) => {
+        setState(next);
+        setCreatedTaskBanner(task ? { annotation, task } : null);
+        setNotice(task ? '已重新生成修改任务。' : '已忽略此条批注，未应用修改。');
         onTasksChanged?.(effectiveProjectId);
       },
       onSettled: () => setActiveAction('idle'),
@@ -681,6 +714,12 @@ export function NoviceDemoPage({
                 </p>
               </div>
               <div className="row">
+                {state.specSyncRequired && state.currentStage && (
+                  <button type="button" disabled={busy} data-testid="demo-sync-spec"
+                    onClick={() => void handleBootstrapStage(state.currentStage!)}>
+                    按最新冻结规格同步更新 Demo
+                  </button>
+                )}
                 {!state.initialized ? (
                   <button
                     type="button"
@@ -706,6 +745,9 @@ export function NoviceDemoPage({
                 )}
               </div>
             </div>
+
+            {!state.initialized && <DemoConflictCard error={error} busy={busy}
+              confirm={signature => void handleBootstrapStage('demo_1_visual', signature)} />}
 
             {/* 三级阶段进度条：直接渲染后端下发 allStagesMeta，绝不前端改写承诺 */}
             <div className="demo-stage-stepper" data-testid="demo-stage-stepper">
@@ -918,7 +960,13 @@ export function NoviceDemoPage({
                 projectId={effectiveProjectId}
                 pinMode={pinMode}
                 pinPoint={pinPoint}
-                selectorPresets={PIN_SELECTOR_PRESETS}
+                selectorPresets={state.currentStage === 'demo_3_candidate' && !state.contactFormEnabled
+                  ? PIN_SELECTOR_PRESETS.filter(p => p.value !== '#studio-contact-form') : PIN_SELECTOR_PRESETS}
+                recoverableIds={state.recoverableAnnotationIds ?? []}
+                linkedIds={state.linkedAnnotationIds ?? []}
+                unknownIds={state.unknownTaskAnnotationIds ?? []}
+                onRetry={id => void handleAnnotationAction({ replaceAnnotationId: id })}
+                onDismiss={id => void handleAnnotationAction({ dismissAnnotationId: id })}
                 selectorInput={selectorInput}
                 elementTextInput={elementTextInput}
                 commentInput={commentInput}

@@ -77,6 +77,7 @@ export type CheckResult =
     };
 
 export interface SandboxExecRequest {
+  signal?: AbortSignal;
   cwd: string;
   argv: string[];
   /** 传给沙箱内进程的环境（已最小化；运行器只会把这些变量合并进沙箱环境） */
@@ -90,7 +91,7 @@ export interface SandboxExecRequest {
 
 export type SandboxExecResult =
   | { status: 'ran'; exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; durationMs: number }
-  | { status: 'unavailable'; reason: string };
+  | { status: 'unavailable'; reason: string; terminationUnconfirmed?: boolean };
 
 /** 在与施工相同的权限配置档下运行一条命令。实现必须保证：不可用时返回 unavailable，而不是在宿主上运行。 */
 export interface SandboxCommandRunner {

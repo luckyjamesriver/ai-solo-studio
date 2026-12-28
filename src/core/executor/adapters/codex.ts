@@ -242,7 +242,7 @@ export class CodexExecutor implements Executor {
    * 不能用 `codex mcp list`：它还会列出插件自带的服务器，而对“用户配置里并不存在”的名字写 enabled=false 会让 app-server 无法启动（已实测）。
    * 配置内容（可能含环境变量等敏感项）只在内存里取键，不记录、不转发。
    */
-  private async discoverMcpServers(cwd: string): Promise<string[]> {
+  private async discoverMcpServers(cwd: string, signal?: AbortSignal): Promise<string[]> {
     if (this.options.discoverMcpServers) return this.options.discoverMcpServers(cwd);
     const env = { ...hostEnv(), ...this.options.env };
     return new Promise<string[]>((resolve, reject) => {
@@ -261,10 +261,15 @@ export class CodexExecutor implements Executor {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         child.kill('SIGKILL');
+        child.stdout?.destroy();
+        child.stdin?.destroy();
         fn();
       };
       const timer = setTimeout(() => end(() => reject(new Error('读取 Codex 配置超时'))), 30_000);
+      const abort = () => end(() => reject(new Error('已取消命令。')));
+      signal?.addEventListener('abort', abort, { once: true });
       const rpc = (method: string, params: object) =>
         new Promise<RpcMessage>((res) => {
           const id = nextId++;
@@ -306,6 +311,8 @@ export class CodexExecutor implements Executor {
   readonly sandboxRunner: SandboxCommandRunner = { kind: 'codex-app-server', runCommand: (req) => this.execInSandbox(req) };
 
   private async execInSandbox(req: SandboxExecRequest): Promise<SandboxExecResult> {
+    const cancelled = { status: 'unavailable', reason: '已取消命令。' } as const;
+    if (req.signal?.aborted) return cancelled;
     let cwd = req.cwd;
     try {
       cwd = fs.realpathSync(req.cwd);
@@ -321,7 +328,9 @@ export class CodexExecutor implements Executor {
     }
     let names: string[];
     try {
-      names = await this.discoverMcpServers(cwd);
+      if (req.signal?.aborted) return cancelled;
+      names = await this.discoverMcpServers(cwd, req.signal);
+      if (req.signal?.aborted) return cancelled;
     } catch (e) {
       return { status: 'unavailable', reason: `无法确认用户配置的 MCP 服务器：${(e as Error).message}` };
     }
@@ -350,11 +359,16 @@ export class CodexExecutor implements Executor {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        req.signal?.removeEventListener('abort', abort);
         child.kill('SIGKILL');
+        child.stdout?.destroy();
+        child.stdin?.destroy();
         resolve(r);
       };
       // 整体兜底：命令超时之外再留出启动与核验的时间
       const timer = setTimeout(() => end({ status: 'ran', exitCode: null, stdout: '', stderr: '', timedOut: true, durationMs: Date.now() - started }), req.timeoutMs + 30_000);
+      const abort = () => end(cancelled);
+      req.signal?.addEventListener('abort', abort, { once: true });
       const rpc = (method: string, params: object) =>
         new Promise<RpcMessage>((res) => {
           const id = nextId++;

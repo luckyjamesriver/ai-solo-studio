@@ -23,7 +23,7 @@ import {
   type TaskRound,
   type TimelineEntry,
 } from './model.js';
-import type { Decision, DeniedOperation, Executor, ExecutorRun, PermissionRequest } from '../executor/types.js';
+import type { Decision, DeniedOperation, Executor, ExecutorEvent, ExecutorRun, PermissionRequest } from '../executor/types.js';
 import { assess, canAutoApprove, type AutoApproveRule, type RiskAssessment } from '../policy/risk.js';
 import {
   collectApprovedScopeBaseline,
@@ -170,6 +170,17 @@ export interface RunnerOptions {
 export class TaskRunner extends EventEmitter {
   readonly store: TaskStore;
   private runs = new Map<string, ExecutorRun>();
+  private interruptedRuns = new Map<string, string>();
+
+  isLiveRunning(t: Task): boolean {
+    return t.state === 'running' && (!t.runId || this.interruptedRuns.get(t.id) !== t.runId);
+  }
+
+  /** 持续写盘失败时只投影到读视图，保留磁盘记录供下次启动核对。 */
+  decorateTask(t: Task): Task {
+    if (t.state !== 'running' || this.isLiveRunning(t) || t.manualReview) return t;
+    return { ...t, manualReview: { reason: '执行中断，未能保存结束状态，请重新打开项目核对。', at: t.updatedAt } };
+  }
   private taskSandboxes = new Map<string, SandboxCommandRunner | undefined>();
   /** start() 已进入、尚未结束的任务；停止请求只要落在这个窗口内就必须生效。 */
   private starting = new Set<string>();
@@ -261,7 +272,7 @@ export class TaskRunner extends EventEmitter {
     return t;
   }
 
-  async create(request: string, initialExecutor?: { id: string; displayName: string }): Promise<Task> {
+  async create(request: string, initialExecutor?: { id: string; displayName: string }, reservedId?: string): Promise<Task> {
     if (!(await G.isRepo(this.opts.repo))) throw new Error('项目还不是 Git 仓库，请先在向导中初始化。');
     const now = new Date().toISOString();
     let executorId = initialExecutor?.id ?? this.opts.executor.id;
@@ -276,7 +287,7 @@ export class TaskRunner extends EventEmitter {
       }
     }
     const task: Task = {
-      id: TaskStore.newId(),
+      id: reservedId ?? TaskStore.newId(),
       request,
       state: 'draft',
       executorId,
@@ -393,6 +404,7 @@ export class TaskRunner extends EventEmitter {
       if (e instanceof StaleRunError) return this.load(id); // 本次运行已被取代，不改任何东西
       throw e;
     } finally {
+      this.taskSandboxes.delete(id);
       this.starting.delete(id);
       this.stopRequested.delete(id);
     }
@@ -507,16 +519,53 @@ export class TaskRunner extends EventEmitter {
       await this.fire(t, 'exec_exit_fail').catch(() => undefined);
       throw startErr;
     }
-    this.runs.set(t.id, run);
-    let superseded = false;
+    this.interruptedRuns.delete(id);
+    let stopping: Promise<void> | undefined;
+    const stopOnce = () => stopping ??= Promise.resolve().then(() => run.stop());
+    const handle = { events: run.events, respond: run.respond.bind(run), stop: stopOnce };
+    this.runs.set(id, handle);
+    let iterator: AsyncIterator<ExecutorEvent> | undefined;
+    let persistFailure: Promise<never> | undefined;
+    // 同一任务仅有一个在途写入。写盘期间暂停消费，避免修改正在持久化的对象和修订号。
+    let pending: NodeJS.Timeout | undefined;
+    let writing: Promise<void> | undefined;
+    const flush = async () => {
+      if (pending) {
+        clearTimeout(pending);
+        pending = undefined;
+        writing = this.persist(t);
+      }
+      if (writing) {
+        await writing;
+        writing = undefined;
+        persistFailure = undefined;
+      }
+    };
+    const schedule = () => {
+      if (pending) return;
+      // 每个批次独立唤醒，避免在长任务上永久累积 race 回调。
+      persistFailure = new Promise<never>((_, reject) => {
+        pending = setTimeout(() => {
+          pending = undefined;
+          writing = this.persist(t);
+          void writing.catch(reject);
+        }, 100);
+      });
+    };
     try {
-      // 执行体启动期间（或启动的同一时刻）到来的停止请求：登记后立刻补发给执行体
-      if (this.stopRequested.has(id)) await run.stop();
+      if (this.stopRequested.has(id)) await stopOnce();
       const rule = this.opts.autoApprove ?? { autoLow: false };
-
-      for await (const ev of run.events) {
+      iterator = run.events[Symbol.asyncIterator]();
+      for (;;) {
+        const step = persistFailure ? await Promise.race([iterator.next(), persistFailure]) : await iterator.next();
+        if (step.done) break;
+        const ev = step.value;
+        const bufferable = ev.type === 'message' || ev.type === 'tool';
+        const firstPid = !t.execProc && run.pid;
+        if (ev.type === 'log' && !firstPid) continue;
+        if (writing || firstPid || !bufferable) await flush();
         // 执行体进程一旦启动就记下它的进程号与可执行文件名，供启动核对判断它是否仍在运行
-        if (!t.execProc && run.pid) t.execProc = await recordProcess(run.pid, this.opts.processProbe);
+        if (firstPid) t.execProc = await recordProcess(firstPid, this.opts.processProbe);
         if (ev.type === 'message') this.log(t, 'message', ev.text, ev.source);
         else if (ev.type === 'isolation') {
           if (ev.info.permissions) t.effectivePermissions = ev.info.permissions; // 以启动后核验得到的实际生效权限为准
@@ -535,44 +584,58 @@ export class TaskRunner extends EventEmitter {
           const risk = assess(ev.request, t.worktree.path);
           if (canAutoApprove(risk, rule)) {
             this.log(t, 'permission', `自动允许（低风险）：${ev.request.description}`);
+            await this.persist(t);
             await run.respond(ev.request.id, 'allow');
           } else {
             this.log(t, 'permission', `等待你决定：${ev.request.description}`);
+            await this.persist(t);
             this.emit('permission', { taskId: t.id, request: ev.request, risk } satisfies PendingPermission);
           }
+          continue;
         } else if (ev.type === 'exit') {
           t.exit = ev.outcome;
           t.denied = ev.denied?.length ? ev.denied : liveDenied;
           t.deniedAcks = t.denied.map(() => false);
         }
+        if (bufferable && !firstPid) schedule();
+        else await this.persist(t);
+      }
+      await flush();
+      const o = t.exit ?? { kind: 'spawn_error', message: '执行体未报告结束状态' };
+      t.exit = o;
+      const ev: TaskEvent =
+        o.kind === 'exited' ? (o.code === 0 ? 'exec_exit_ok' : 'exec_exit_fail') : o.kind === 'stopped' ? 'stop' : o.kind === 'timed_out' ? 'timeout' : 'exec_exit_fail';
+      await this.fire(t, ev);
+    } catch (err) {
+      clearTimeout(pending);
+      let deadline: NodeJS.Timeout | undefined;
+      const stopped = await Promise.race([
+        stopOnce().then(() => true, () => false),
+        new Promise<false>(resolve => { deadline = setTimeout(() => resolve(false), 1500); }),
+      ]);
+      clearTimeout(deadline);
+      void Promise.resolve().then(() => iterator?.return?.()).catch(() => undefined);
+      await writing?.catch(() => undefined);
+      if (!(err instanceof StaleRunError)) {
         try {
-          await this.persist(t);
-        } catch (e) {
-          if (e instanceof StaleRunError) {
-            // 这次运行已被取代（任务已经重新开工）：不能再写入，停掉它
-            superseded = true;
-            await run.stop().catch(() => undefined);
-            return t;
+          const disk = await this.load(id);
+          if (disk.runId === t.runId && disk.state === 'running') {
+            // 同修订号保留最后一批事件，遇并发更新时以最新记录为准。
+            const failed = disk.revision === t.revision && this.isLiveRunning(t) ? t : disk;
+            const message = `执行中断：${err instanceof Error ? err.message : String(err)}`;
+            failed.exit = { kind: 'spawn_error', message };
+            if (!stopped) failed.manualReview = { reason: '执行中断，未能确认执行体已停止。', at: new Date().toISOString() };
+            this.log(failed, 'message', message, 'host');
+            await this.fire(failed, 'exec_exit_fail');
           }
-          // 任何其他写盘失败（磁盘满 ENOSPC、锁丢失等）：交由外层 catch 统一停掉执行体并抛出
-          throw e;
+        } catch {
+          this.interruptedRuns.set(id, t.runId);
         }
       }
-    } catch (err) {
-      await run.stop().catch(() => undefined);
       throw err;
     } finally {
-      if (this.runs.get(t.id) === run) {
-        this.runs.delete(t.id);
-      }
+      if (this.runs.get(id) === handle) this.runs.delete(id);
     }
-    if (superseded) return t;
-
-    const o = t.exit ?? { kind: 'spawn_error', message: '执行体未报告结束状态' };
-    t.exit = o;
-    const ev: TaskEvent =
-      o.kind === 'exited' ? (o.code === 0 ? 'exec_exit_ok' : 'exec_exit_fail') : o.kind === 'stopped' ? 'stop' : o.kind === 'timed_out' ? 'timeout' : 'exec_exit_fail';
-    await this.fire(t, ev);
     return this.review(t);
   }
 
@@ -1516,6 +1579,7 @@ export class TaskRunner extends EventEmitter {
     return true;
   }
   private leave(id: string): void {
+    this.taskSandboxes.delete(id);
     this.busy.delete(id);
   }
   private busyFail(): OpFail {
@@ -1546,7 +1610,9 @@ export class TaskRunner extends EventEmitter {
 
   private async findProjectLock(excludeTaskId: string): Promise<Task | null> {
     for (const listed of await this.store.list()) {
-      if (listed.id !== excludeTaskId && listed.manualReview) return listed;
+      if (listed.id === excludeTaskId) continue;
+      const task = this.decorateTask(listed);
+      if (task.manualReview) return task;
     }
     return null;
   }
@@ -2561,7 +2627,7 @@ export class TaskRunner extends EventEmitter {
   async inspectTask(t: Task): Promise<ReconcileFinding> {
     const repo = this.opts.repo;
     const op = t.op;
-    if (t.state === 'running' && !this.runs.has(t.id) && !this.starting.has(t.id)) return { kind: 'run_interrupted' };
+    if (t.state === 'running' && (!this.isLiveRunning(t) || (!this.runs.has(t.id) && !this.starting.has(t.id)))) return { kind: 'run_interrupted' };
     if (!op || op.phase === 'finished' || op.phase === 'interrupted') {
       // 清理待办但副本与分支其实已经没有了（例如被人工清理）：只需把记录改为清理完成
       if (['saved_cleanup_pending', 'discard_cleanup_pending'].includes(t.state) && t.worktree && (await G.worktreeGone(repo, t.worktree))) return { kind: 'cleanup_gone' };

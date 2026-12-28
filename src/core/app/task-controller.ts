@@ -242,8 +242,11 @@ export class TaskController {
     this.demo ??= new DemoStore({
       projectRoot: this.o.repo,
       getRecordStore: () => this.openRecordStore(),
-      createTask: (request) => this.createTask(request),
-      listTasks: () => this.listTasksRaw(),
+      createTask: (request, taskId) => this.create(request, taskId),
+      getTask: async id => {
+        await this.ready();
+        return this.r().store.get(id);
+      },
       getSandboxRunner: () => this.r().resolveProjectSandboxRunner(),
       checkProjectBlockingReason: async () => {
         if ((await this.hasActiveTaskOperations()) || this.publish?.hasActiveOperations()) {
@@ -281,7 +284,9 @@ export class TaskController {
   }
 
   /** N3A：提交视觉点选批注并复用 TaskController.createTask 创建隔离 worktree 修改任务。 */
-  async demoSubmitAnnotation(input: unknown): Promise<SubmitDemoAnnotationResult> {
+  async demoSubmitAnnotation(input: { dismissAnnotationId: string }): Promise<SubmitDemoAnnotationResult<null>>;
+  async demoSubmitAnnotation(input: unknown): Promise<SubmitDemoAnnotationResult>;
+  async demoSubmitAnnotation(input: unknown): Promise<SubmitDemoAnnotationResult<TaskView | null>> {
     return this.demoStore().submitAnnotation(input);
   }
 
@@ -394,7 +399,8 @@ export class TaskController {
 
   async listTasksRaw(): Promise<Task[]> {
     await this.ready();
-    return this.r().store.list();
+    const runner = this.r();
+    return (await runner.store.list()).map(t => runner.decorateTask(t));
   }
 
   /** 是否有普通任务正在施工、讨论或保存/撤销/放弃中（不含 Demo/Publish 自身门控调用）。 */
@@ -402,7 +408,7 @@ export class TaskController {
     if (this.active.size > 0 || this.ops.size > 0) return true;
     await this.ready();
     const tasks = await this.r().store.list();
-    return tasks.some((t) => t.state === 'running' || this.r().isBusy(t.id) || this.d().isRunning(t.id));
+    return tasks.some((t) => this.r().isLiveRunning(t) || this.r().isBusy(t.id) || this.d().isRunning(t.id));
   }
 
   /** 是否仍有任务在施工、讨论、Demo/发布流水线或保存/撤销/放弃等独占操作中（用于阻止关闭项目）。 */
@@ -412,9 +418,12 @@ export class TaskController {
     return this.hasActiveTaskOperations();
   }
 
-  private async view(t: Task): Promise<TaskView> {
-    const scripts = Object.keys(await detectScripts(this.o.repo)) as ('build' | 'test')[];
-    const running = this.active.has(t.id) || t.state === 'running';
+  private async view(t: Task, batch?: {
+    scripts: ('build' | 'test')[];
+    executors?: VerifiedExecutorOption[];
+  }): Promise<TaskView> {
+    const scripts = batch?.scripts ?? Object.keys(await detectScripts(this.o.repo)) as ('build' | 'test')[];
+    const running = this.active.has(t.id) || this.r().isLiveRunning(t);
     const stoppedOrFailed =
       ['stopped', 'timed_out', 'exec_failed'].includes(t.state) ||
       (t.state === 'reviewing' && !!t.exit && (t.exit.kind !== 'exited' || t.exit.code !== 0));
@@ -426,7 +435,7 @@ export class TaskController {
       : undefined;
     const availableExecutors =
       EDITABLE.includes(t.state) && this.o.getVerifiedExecutors
-        ? await this.o.getVerifiedExecutors().catch(() => undefined)
+        ? batch ? batch.executors : await this.o.getVerifiedExecutors().catch(() => undefined)
         : undefined;
     const v = buildTaskView(t, {
       scripts,
@@ -446,7 +455,7 @@ export class TaskController {
     await this.ready(); // 启动核对先于任何读写（否则可能把刚开工的任务当作“中断的运行”）
     const t = await this.r().store.get(id);
     if (!t) throw new Error('找不到这个任务。');
-    return t;
+    return this.r().decorateTask(t);
   }
 
   async preferredMode(): Promise<ModePreference> {
@@ -454,9 +463,14 @@ export class TaskController {
   }
 
   async list(): Promise<{ tasks: TaskView[]; preferredMode: ModePreference }> {
-    await this.ready(); // 启动核对在第一次使用前完成，列表里才会看到“已核对”
-    const tasks = await this.r().store.list();
-    return { tasks: await Promise.all(tasks.map((t) => this.view(t))), preferredMode: await this.preferredMode() };
+    const tasks = await this.listTasksRaw();
+    const [scripts, executors, preferredMode] = await Promise.all([
+      tasks.length ? detectScripts(this.o.repo) : {},
+      tasks.some(t => EDITABLE.includes(t.state)) ? this.o.getVerifiedExecutors?.().catch(() => undefined) : undefined,
+      this.preferredMode(),
+    ]);
+    const batch = { scripts: Object.keys(scripts) as ('build' | 'test')[], executors };
+    return { tasks: await Promise.all(tasks.map(t => this.view(t, batch))), preferredMode };
   }
 
   private async resolveDefaultInitialExecutor(
@@ -499,12 +513,12 @@ export class TaskController {
     return undefined;
   }
 
-  async create(request: unknown): Promise<TaskView> {
+  async create(request: unknown, reservedId?: string): Promise<TaskView> {
     if (typeof request !== 'string' || !request.trim()) throw new Error('请先写下你想让 AI 做什么。');
     if (request.length > 4000) throw new Error('需求太长了，请精简到 4000 字以内。');
     await this.ready();
     const initialExecutor = await this.resolveDefaultInitialExecutor();
-    const t = await this.r().create(request.trim(), initialExecutor);
+    const t = await this.r().create(request.trim(), initialExecutor, reservedId);
     const threadId = await this.d().ensureBoundThread(t);
     const bound = await this.r().bindThread(t.id, threadId);
     return this.view(bound);
@@ -600,9 +614,9 @@ export class TaskController {
     const t = await this.load(id);
     if (!EDITABLE.includes(t.state)) throw new Error('任务已经开工，不能再修改计划。');
     const picked = await this.o.pickDirectory();
-    if (!picked) return { view: await this.view((await this.r().store.get(t.id)) ?? t), cancelled: true, rejected: null };
+    if (!picked) return { view: await this.get(t.id), cancelled: true, rejected: null };
     const v = await validateExtraDir(picked, { repo: this.o.repo });
-    if (!v.ok) return { view: await this.view((await this.r().store.get(t.id)) ?? t), cancelled: false, rejected: v.reason };
+    if (!v.ok) return { view: await this.get(t.id), cancelled: false, rejected: v.reason };
     const updated = await this.applyPlan(t.id, (latest) => {
       const caps = latest.plan?.capabilities;
       const plan: PlanInput = {
@@ -642,11 +656,13 @@ export class TaskController {
    */
   async start(id: unknown, ack: unknown): Promise<TaskView> {
     let t = await this.load(id);
+    if (t.manualReview) throw new Error(MESSAGES.abnormal);
     if (!t.plan) throw new Error('请先保存计划。');
     if (t.executorId === 'unset') throw new Error('当前执行者未设置（原 API 配置可能已删除），请先重新选择已测通的执行者。');
     const fullTrust = t.plan.capabilities.constructionMode === 'full_trust';
     if (fullTrust && ack !== true) throw new Error('完全信任模式需要你勾选“我已了解风险”后才能开工。');
     if (this.active.has(t.id)) throw new Error('这个任务已经在施工中。');
+    if (t.state !== 'planned' && t.state !== 'approved') throw new Error('任务必须先经你批准才能开工。');
     this.startErrors.delete(t.id);
     if (t.state === 'planned') t = await this.r().approve(t.id);
     if (fullTrust) t = await this.r().confirmFullTrust(t.id);
@@ -662,7 +678,7 @@ export class TaskController {
   async stop(id: unknown): Promise<TaskView> {
     const t = await this.load(id);
     await this.r().stop(t.id);
-    return this.view((await this.r().store.get(t.id)) ?? t);
+    return this.get(t.id);
   }
 
   private async resolveExternalExportInput(t: Task): Promise<{
@@ -944,7 +960,7 @@ export class TaskController {
     return out;
   }
 
-  private async acceptanceView(t: Task): Promise<UserAcceptanceView> {
+  private async acceptanceView(t: Task): Promise<UserAcceptanceView & { abnormalReason?: string }> {
     const runner = this.r();
     const busy = this.active.has(t.id) || this.ops.has(t.id) || runner.isBusy(t.id);
     const ctx: ViewContext = { busy, repoPath: this.o.repo };
@@ -1013,11 +1029,15 @@ export class TaskController {
         if (t.state === 'reviewing') ctx.saveCheck = { ok: false, reason: 'failed', detail: '' };
       }
     }
-    return toUserView(t, ctx);
+    const view = toUserView(t, ctx);
+    if (t.manualReview && t.state === 'running' && !runner.isLiveRunning(t)) {
+      const abnormalReason = t.manualReview.reason;
+      return { ...view, abnormalReason, verdict: abnormalReason };
+    }
+    return view;
   }
 
-  async getAcceptanceView(id: unknown): Promise<UserAcceptanceView> {
-    await this.ready();
+  async getAcceptanceView(id: unknown) {
     return this.acceptanceView(await this.load(id));
   }
 
@@ -1253,7 +1273,7 @@ export class TaskController {
     const runner = this.r();
     const [commits, tasks] = await Promise.all([
       G.savePointsWithParents(this.o.repo, 100),
-      runner.store.list(),
+      this.listTasksRaw(),
     ]);
     const projectLock = tasks.find((t) => !!t.manualReview) ?? null;
     return buildSaveHistoryView({

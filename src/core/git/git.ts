@@ -12,7 +12,9 @@ export class GitError extends Error {
     public readonly stderr: string,
     public readonly truncated = false,
   ) {
-    super(message);
+    // 只摘录固定诊断词，避免把路径、远端凭据或多行命令输出带入界面。
+    const reasons = stderr.match(/config\.lock|index\.lock|unable to create|cannot lock ref|could not lock config file|already exists|file exists|permission denied|no space left on device|not a git repository|invalid reference|already checked out|is already used by worktree|no such file or directory|read-only file system|operation not permitted/gi);
+    super(reasons ? `${message}（${[...new Set(reasons)].slice(0, 4).join(' / ')}）` : message);
   }
 }
 

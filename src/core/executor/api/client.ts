@@ -560,33 +560,30 @@ export async function callProviderModel(req: ModelTurnRequest): Promise<ModelTur
       req.signal?.removeEventListener('abort', onParentAbort);
     }
 
+    // 已收到完整响应。先按实际返回用量结算，再判定用户是否取消（含记账期间）。
+    const fallback = typeof req.estimatedCostCny === 'number' && Number.isFinite(req.estimatedCostCny)
+      && req.estimatedCostCny >= 0 ? req.estimatedCostCny : 0.01;
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const data = JSON.parse(rawText || '{}');
+      if (data && typeof data === 'object') parsed = data;
+    } catch {
+      // 无法解码也要计入请求次数。
+    }
+    if (req.budgetGuard) {
+      const estimatedCostCny = estimateUsageCostCny(parsed ?? {}, res.ok ? fallback : 0);
+      try {
+        await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny });
+      } catch {
+        // BudgetGuard 已将落盘失败的用量计入待补记额度。保留本次真实响应，
+        // 由下一次预算检查连同待补记额度一起拦截，避免诱发重复付费请求。
+      }
+    }
     if (req.signal?.aborted) {
       return { ok: false, category: 'network_error', message: '请求已手动取消。' };
     }
-
-    const defaultCost =
-      typeof req.estimatedCostCny === 'number' && Number.isFinite(req.estimatedCostCny) && req.estimatedCostCny >= 0
-        ? req.estimatedCostCny
-        : 0.01;
-    if (!res.ok) {
-      if (req.budgetGuard) {
-        await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: 0 }).catch(() => undefined);
-      }
-      return { ok: false, ...classifyHttpFailure(res.status, rawText, req.secret), status: res.status };
-    }
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
-    } catch {
-      if (req.budgetGuard) {
-        await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: defaultCost }).catch(() => undefined);
-      }
-      return { ok: false, category: 'service_unavailable', message: '服务返回了无法解析的 JSON 响应。' };
-    }
-    if (req.budgetGuard) {
-      const est = estimateUsageCostCny(parsed, defaultCost);
-      await req.budgetGuard.recordUsage({ requests: 1, estimatedCostCny: est }).catch(() => undefined);
-    }
+    if (!res.ok) return { ok: false, ...classifyHttpFailure(res.status, rawText, req.secret), status: res.status };
+    if (!parsed) return { ok: false, category: 'service_unavailable', message: '服务返回了无法解析的 JSON 响应。' };
     if (req.protocol === 'anthropic') return decodeAnthropicResponse(parsed, req.secret);
     if (req.protocol === 'gemini') return decodeGeminiResponse(parsed, req.secret);
     return decodeOpenAiResponse(parsed, req.secret);
@@ -600,6 +597,7 @@ const PING_TOOL: AgentToolSpec = {
   description: 'Read-only health probe confirming the model accepts tool schemas.',
   inputSchema: {
     type: 'object',
+    required: ['note'],
     properties: { note: { type: 'string' } },
   },
 };
@@ -638,9 +636,9 @@ export async function testProviderConnection(opts: {
     endpoint: opts.endpoint,
     model: opts.model,
     secret: opts.secret,
-    messages: [{ role: 'user', content: 'Reply with OK without calling tools.' }],
+    messages: [{ role: 'user', content: 'Call ping_workspace exactly once with {"note":"ok"}. Do not reply with text.' }],
     tools: [PING_TOOL],
-    maxTokens: 48,
+    maxTokens: 128,
     ...(opts.budgetGuard ? { budgetGuard: opts.budgetGuard } : {}),
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     timeoutMs,
@@ -666,6 +664,14 @@ export async function testProviderConnection(opts: {
     };
   }
 
+  const [ping] = step2.toolCalls;
+  if (step2.toolCalls.length !== 1 || ping?.name !== PING_TOOL.name ||
+      typeof ping.arguments.note !== 'string' || !ping.arguments.note.trim()) {
+    return {
+      ok: true, toolCallingSupported: false,
+      warning: '连接通过，但模型未按要求调用测试工具。可用于讨论，暂不能执行修改任务。',
+    };
+  }
   return {
     ok: true,
     toolCallingSupported: true,

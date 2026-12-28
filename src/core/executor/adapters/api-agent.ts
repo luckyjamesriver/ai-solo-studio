@@ -1,3 +1,4 @@
+import { Channel } from '../channel.js';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -167,37 +168,6 @@ async function readHandleBounded(
   };
 }
 
-class AsyncEventQueue<T> implements AsyncIterable<T> {
-  private readonly items: T[] = [];
-  private readonly waiters: Array<(v: IteratorResult<T>) => void> = [];
-  private closed = false;
-
-  push(item: T): void {
-    if (this.closed) return;
-    const w = this.waiters.shift();
-    if (w) w({ value: item, done: false });
-    else this.items.push(item);
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    while (this.waiters.length) {
-      this.waiters.shift()!({ value: undefined as unknown as T, done: true });
-    }
-  }
-
-  [Symbol.asyncIterator](): AsyncIterator<T> {
-    return {
-      next: (): Promise<IteratorResult<T>> => {
-        if (this.items.length > 0) return Promise.resolve({ value: this.items.shift()!, done: false });
-        if (this.closed) return Promise.resolve({ value: undefined as unknown as T, done: true });
-        return new Promise((resolve) => this.waiters.push(resolve));
-      },
-    };
-  }
-}
-
 class FatalToolWriteError extends Error {
   readonly causeErr: unknown;
 
@@ -250,10 +220,14 @@ async function executeRunCommandTool(
     argv,
     env: sandboxEnv(),
     timeoutMs: ctx.commandTimeoutMs,
+    signal: ctx.signal,
     capabilities: ctx.caps,
     ...(ctx.startOpts.taskId ? { taskId: ctx.startOpts.taskId } : {}),
     ...(ctx.startOpts.fullTrustRecords ? { fullTrustRecords: ctx.startOpts.fullTrustRecords } : {}),
   });
+  if (ctx.signal.aborted && !(execRes.status === 'unavailable' && execRes.terminationUnconfirmed)) {
+    return { text: '已取消命令。', isError: true };
+  }
   if (execRes.status === 'unavailable') {
     return {
       text: ctx.recordDenied({
@@ -703,7 +677,7 @@ export class ApiAgentExecutor implements Executor {
   }
 
   start(startOpts: StartOptions): ExecutorRun {
-    const queue = new AsyncEventQueue<ExecutorEvent>();
+    const queue = new Channel<ExecutorEvent>();
     const ac = new AbortController();
     let stopRequested = false;
     let activeTimedOut = false;

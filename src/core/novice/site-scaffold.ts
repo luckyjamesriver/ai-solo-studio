@@ -1,10 +1,12 @@
+import { scanSiteHtml, editHtml, type HtmlEdit } from './site-html.js';
+import { mergeSiteApp } from './site-app.js';
 import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
 import { withProjectWriteLock } from '../git/project-lock.js';
-import { writeWorktreeTextFile } from '../persistence/worktree-fs.js';
+import { writeWorktreeBinaryFile, writeWorktreeTextFile } from '../persistence/worktree-fs.js';
 import {
   FrozenSpecDocumentSchema,
   getDemoStageHonesty,
@@ -61,9 +63,9 @@ export class DemoScaffoldDirtyWorkspaceError extends Error {
 }
 
 export class DemoScaffoldFileConflictError extends Error {
-  constructor(readonly conflictPaths: readonly string[]) {
+  constructor(readonly conflictPaths: readonly string[], readonly signature: string) {
     super(
-      `主项目中已存在同名站点文件（${conflictPaths.slice(0, 5).join('、')}），为避免覆盖你的已有项目内容，已停止自动初始化；请确认备份后再明确允许覆盖。`,
+      `主项目中已存在同名站点文件（${conflictPaths.join('、')}），为避免覆盖你的已有项目内容，已停止自动初始化；请确认备份后再明确允许覆盖。确认指纹：${signature}`,
     );
     this.name = 'DemoScaffoldFileConflictError';
   }
@@ -87,11 +89,10 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-async function readSafeFileInsideRoot(
+async function readSafeBytes(
   realProjectRoot: string,
   relPath: string,
-  expectedSha256?: string | null,
-): Promise<string | null> {
+): Promise<Buffer | null> {
   const parts = relPath.split('/').filter(Boolean);
   if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) {
     throw new DemoSpecNotFrozenError(`非法的规格文件路径：${relPath}`);
@@ -134,21 +135,29 @@ async function readSafeFileInsideRoot(
       fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
     );
     const st = await fh.stat();
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_SPEC_FILE_BYTES) {
+    if (!st.isFile() || st.nlink !== 1 || st.size > MAX_SPEC_FILE_BYTES) {
       throw new DemoSpecNotFrozenError(`冻结规格文件大小异常（${relPath}）。`);
     }
     const realTarget = await fsp.realpath(targetAbs);
     if (realTarget !== targetAbs || !isInsideRoot(realTarget, realProjectRoot)) {
       throw new DemoSpecNotFrozenError(`拒绝读取规格文件：文件真实路径越出项目边界（${relPath}）。`);
     }
-    const buf = await fh.readFile();
-    if (expectedSha256 && sha256Hex(buf) !== expectedSha256) {
-      throw new DemoSpecNotFrozenError(`冻结规格文件（${relPath}）的内容摘要与冻结记录指纹不一致，请重新核对。`);
-    }
-    return buf.toString('utf8');
+    return await fh.readFile();
   } finally {
     await fh?.close().catch(() => undefined);
   }
+}
+
+async function readSafeFileInsideRoot(root: string, relPath: string, expectedSha256?: string | null) {
+  const buf = await readSafeBytes(root, relPath);
+  if (buf === null) return null;
+  if (relPath.startsWith('docs/requirements/') && !buf.length) throw new DemoSpecNotFrozenError('冻结规格文件为空。');
+  if (expectedSha256 && sha256Hex(buf) !== expectedSha256) {
+    throw new DemoSpecNotFrozenError(`冻结规格文件（${relPath}）的内容摘要与冻结记录指纹不一致，请重新核对。`);
+  }
+  const text = buf.toString('utf8');
+  if (!buf.equals(Buffer.from(text))) throw new Error(`${relPath} 不是有效的 UTF-8，已停止更新。`);
+  return text;
 }
 
 export interface ExpectedFrozenSpecDigest {
@@ -851,112 +860,42 @@ body {
 `;
 }
 
-function renderAppJs(spec: ParsedFrozenSpec, stage: DemoStage): string {
-  const honesty = getDemoStageHonesty(stage);
-  const delivery = spec.chapters.ch4_coreUserJourney.contactFormDelivery.trim() || '未启用在线表单';
-  const contactEnabled = spec.chapters.ch4_coreUserJourney.contactFormEnabled;
+const managedScripts = { build: 'node scripts/build-site.mjs', test: 'node scripts/test-site.mjs' };
 
-  return `// 纯本地展示站交互脚本（零外网依赖，按三级 Demo 诚实状态切换行为）
-(function () {
-  const STAGE = ${JSON.stringify(stage)};
-  const HONESTY_LABEL = ${JSON.stringify(honesty.honestyLabel)};
-  const CONTACT_ENABLED = ${JSON.stringify(contactEnabled)};
-  const CONTACT_DELIVERY = ${JSON.stringify(delivery)};
-  const memorySandboxSubmissions = [];
-
-  const menuBtn = document.getElementById('mobile-menu-toggle');
-  const navList = document.getElementById('primary-nav-list');
-  if (menuBtn && navList) {
-    menuBtn.addEventListener('click', function () {
-      const expanded = menuBtn.getAttribute('aria-expanded') === 'true';
-      menuBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
-      navList.classList.toggle('is-open', !expanded);
-    });
+function renderPackageJson(siteName: string, existing: string | null): string {
+  const custom = existing === null ? {} : JSON.parse(existing);
+  if (!custom || typeof custom !== 'object' || Array.isArray(custom) ||
+      ('scripts' in custom && (!custom.scripts || typeof custom.scripts !== 'object' || Array.isArray(custom.scripts)))) {
+    throw new Error('package.json 或 scripts 格式无效，已保留原文件。');
   }
-
-  const form = document.getElementById('studio-contact-form');
-  const feedback = document.getElementById('form-feedback');
-  const sandboxList = document.getElementById('sandbox-submissions');
-
-  if (!form || !feedback) return;
-
-  form.addEventListener('submit', function (event) {
-    event.preventDefault();
-    if (STAGE === 'demo_1_visual') {
-      feedback.textContent = HONESTY_LABEL;
-      return;
-    }
-
-    const nameInput = document.getElementById('visitor-name');
-    const contactInput = document.getElementById('visitor-contact');
-    const messageInput = document.getElementById('visitor-message');
-
-    const visitorName = nameInput && 'value' in nameInput ? String(nameInput.value).trim() : '';
-    const visitorContact = contactInput && 'value' in contactInput ? String(contactInput.value).trim() : '';
-    const visitorMessage = messageInput && 'value' in messageInput ? String(messageInput.value).trim() : '';
-
-    if (!visitorName || !visitorContact || !visitorMessage) {
-      feedback.textContent = '请先完整填写称呼、回访联系方式与咨询内容。';
-      return;
-    }
-
-    if (STAGE === 'demo_2_interactive') {
-      memorySandboxSubmissions.push({
-        visitorName: visitorName,
-        visitorContact: visitorContact,
-        visitorMessage: visitorMessage,
-        submittedAt: new Date().toLocaleTimeString('zh-CN'),
-      });
-      feedback.textContent =
-        '【交互演示稿】已在当前页面内存沙箱记录本次模拟提交（刷新页面即清空，未写入外部存储）。';
-      if (sandboxList) {
-        sandboxList.innerHTML = '';
-        memorySandboxSubmissions.forEach(function (entry, idx) {
-          const li = document.createElement('li');
-          li.textContent =
-            '#' + (idx + 1) + ' ' + entry.visitorName + '（' + entry.visitorContact + '）：' + entry.visitorMessage;
-          sandboxList.appendChild(li);
-        });
-      }
-      form.reset();
-      return;
-    }
-
-    if (!CONTACT_ENABLED) {
-      feedback.textContent =
-        '【真实预览稿】当前站点按冻结方案不启用在线留言收集，访客可通过页面公示的联系渠道沟通。';
-      return;
-    }
-
-    feedback.textContent =
-      '【真实预览稿】表单校验通过，正式上线后将按已确认去向（' +
-      CONTACT_DELIVERY +
-      '）投递；上线后请从外网实测并确认收到真实通知邮件。';
-    form.reset();
-  });
-})();
-`;
-}
-
-function renderPackageJson(siteName: string): string {
   const pkg = {
     name: 'novice-showcase-site',
     version: '0.1.0',
     private: true,
     type: 'module',
     description: `${siteName} — AI Solo Studio 新手建站展示站项目`,
-    scripts: {
-      build: 'node scripts/build-site.mjs',
-      test: 'node scripts/test-site.mjs',
-    },
+    ...custom,
+    scripts: { ...custom.scripts, ...managedScripts },
   };
   return `${JSON.stringify(pkg, null, 2)}\n`;
+}
+
+export async function managedPackageDigest(root: string) {
+  const realRoot = await fsp.realpath(root);
+  const raw = await readSafeFileInsideRoot(realRoot, 'package.json');
+  if (!raw) return null;
+  const scripts = JSON.parse(raw)?.scripts;
+  if (scripts?.build !== managedScripts.build || scripts.test !== managedScripts.test ||
+      ['prebuild', 'postbuild', 'pretest', 'posttest'].some(hook => Object.hasOwn(scripts, hook))) return null;
+  // 与 checks/scripts 的 DIGEST_KEYS 顺序一致，只签发固定命令，不二次读取可变文件。
+  return sha256Hex(JSON.stringify(managedScripts));
 }
 
 export async function verifyAuthenticScaffoldScripts(
   projectRoot: string,
   stage: DemoStage,
   templateId: string | null,
+  contactEnabled: boolean,
 ): Promise<boolean> {
   const template = findNoviceTemplate(templateId);
   if (!template) return false;
@@ -972,9 +911,9 @@ export async function verifyAuthenticScaffoldScripts(
   const diskTest = await readSafeFileInsideRoot(realRoot, 'scripts/test-site.mjs').catch(
     () => null,
   );
-  if (diskBuild === null || diskTest === null) return false;
+  if (diskBuild === null || diskTest === null || !(await managedPackageDigest(realRoot).catch(() => null))) return false;
   const expectedBuildSha = sha256Hex(renderBuildSiteScript());
-  const expectedTestSha = sha256Hex(renderTestSiteScript(stage, template));
+  const expectedTestSha = sha256Hex(renderTestSiteScript(stage, template, contactEnabled));
   return (
     sha256Hex(diskBuild) === expectedBuildSha &&
     sha256Hex(diskTest) === expectedTestSha
@@ -1024,7 +963,7 @@ console.log('静态展示站构建核验通过：共检查 ' + requiredFiles.len
 `;
 }
 
-function renderTestSiteScript(stage: DemoStage, template: NoviceTemplate): string {
+function renderTestSiteScript(stage: DemoStage, template: NoviceTemplate, contactEnabled: boolean): string {
   const honesty = getDemoStageHonesty(stage);
   return `import fs from 'node:fs';
 import path from 'node:path';
@@ -1040,45 +979,51 @@ function assertCondition(ok, message) {
   }
 }
 
-assertCondition(/<html\\b[^>]*?(?<![A-Za-z0-9_:-])lang=["'][^"']+["']/i.test(html), '缺少 <html lang> 语言声明');
-assertCondition(html.includes(${JSON.stringify(`data-demo-stage="${stage}"`)}), '页面 Demo 阶段标识不匹配');
+const { elements, byId, form, checkForm } = (${scanSiteHtml.toString()})(html);
+const rootTag = elements.find(e => e.tag === 'html');
+assertCondition(rootTag?.attrs.get('lang'), '缺少 <html lang> 语言声明');
+assertCondition(rootTag.attrs.get('data-demo-stage') === ${JSON.stringify(stage)}, '页面 Demo 阶段标识不匹配');
 assertCondition(html.includes(${JSON.stringify(honesty.badge)}), '页面缺少当前阶段硬编码诚实徽章');
 assertCondition(licenseText.includes(${JSON.stringify(template.author)}), 'LICENSE 缺少原作者署名');
 assertCondition(html.includes(${JSON.stringify(template.author)}), '页脚缺少开源模板原作者版权署名');
 
-for (const imgTag of html.matchAll(/<img\\b([^>]*)>/gi)) {
-  const attrs = imgTag[1] || '';
-  assertCondition(/(?<![A-Za-z0-9_:-])alt\\s*=/i.test(attrs), '存在缺少 alt 文字说明的图片');
+const ids = new Set(elements.map(e => e.attrs.get('id')));
+for (const { tag, attrs } of elements) {
+  if (tag === 'img') assertCondition(attrs.has('alt'), '存在缺少 alt 文字说明的图片');
+  const href = attrs.get('href');
+  if (href?.startsWith('#') && href.length > 1) {
+    assertCondition(ids.has(href.slice(1)), '页面存在指向不存在区块的死链接：' + href);
+  }
 }
-
-// 站内锚点死链接核验：所有 href="#<id>" 导航或按钮必须指向页面中真实存在的 id
-const declaredIds = new Set();
-for (const idMatch of html.matchAll(/\\bid\\s*=\\s*["']([^"']+)["']/gi)) {
-  declaredIds.add(idMatch[1]);
-}
-for (const hrefMatch of html.matchAll(/\\bhref\\s*=\\s*["']#([^"'\\s]+)["']/gi)) {
-  const targetId = hrefMatch[1];
-  assertCondition(declaredIds.has(targetId), '页面存在指向不存在区块的死链接：#' + targetId);
+checkForm(${stage !== 'demo_3_candidate' || contactEnabled});
+if (form) {
+  const usable = e => e && e.start >= form.openEnd && e.end <= form.close &&
+    (!e.attrs.has('form') || e.attrs.get('form') === 'studio-contact-form') &&
+    (${stage === 'demo_1_visual'} || !e.disabled);
+  for (const [tag, id] of [['input', 'visitor-name'], ['input', 'visitor-contact'], ['textarea', 'visitor-message']]) {
+    const el = byId(id, tag);
+    assertCondition(usable(el) && el.attrs.has('required'), '缺少可用的必填留言控件：' + id);
+  }
+  assertCondition(elements.some(el => {
+    const type = el.attrs.get('type')?.toLowerCase();
+    return usable(el) && ((el.tag === 'button' && (!type || type === 'submit')) ||
+      (el.tag === 'input' && type === 'submit'));
+  }), '缺少可用的留言提交按钮');
+  assertCondition(byId('form-feedback'), '缺少留言反馈节点');
 }
 
 console.log('展示站自动化结构与合规自检全部通过（阶段：' + ${JSON.stringify(stage)} + '）。');
 `;
 }
 
-function mergeGitignoreContent(existing: string | null): string {
-  const required = ['.studio/', 'node_modules/', 'dist/'];
-  const lines = existing
-    ? existing.split(/\r?\n/).map((l) => l.trimEnd())
-    : [];
-  const present = new Set(lines.map((l) => l.trim()));
-  for (const req of required) {
-    const bare = req.replace(/\/$/, '');
-    if (!present.has(req) && !present.has(bare)) {
-      lines.push(req);
-    }
-  }
-  const joined = lines.filter((l, idx, arr) => !(idx === arr.length - 1 && l === '')).join('\n');
-  return `${joined}\n`;
+function mergeGitignoreContent(existing: Buffer | null): Buffer {
+  const bytes = existing ?? Buffer.alloc(0);
+  const lines = new Set(bytes.toString('latin1').split(/\r?\n/));
+  const missing = ['.studio/', 'node_modules/', 'dist/'].filter(rule =>
+    !lines.has(rule) && !lines.has(rule.slice(0, -1)));
+  if (!missing.length) return bytes;
+  const newline = bytes.length && bytes.at(-1) !== 10 ? '\n' : '';
+  return Buffer.concat([bytes, Buffer.from(newline + missing.join('\n') + '\n')]);
 }
 
 function isAllowedPreScaffoldDirtyPath(relPath: string): boolean {
@@ -1087,46 +1032,95 @@ function isAllowedPreScaffoldDirtyPath(relPath: string): boolean {
   return /^docs\/requirements\/spec\.v\d+\.\d+\.(?:json|md)$/.test(norm);
 }
 
-/**
- * 在保留用户已有视觉批注定制（标题、文案、卡片与自定义样式）的前提下，仅原位升级 index.html 的三级 Demo 阶段元数据、诚实横幅与表单阶段区块。
- */
-function upgradeExistingHtmlStage(
-  existingHtml: string,
-  freshStageHtml: string,
-  stage: DemoStage,
-): string {
-  const honesty = getDemoStageHonesty(stage);
-  const freshBannerMatch = freshStageHtml.match(
-    /<aside class="honesty-banner"[\s\S]*?<\/aside>/,
-  );
-  const freshContactMatch = freshStageHtml.match(
-    /<section id="contact-section"[\s\S]*?<\/section>/,
-  );
-  if (!freshBannerMatch || !freshContactMatch) {
-    return freshStageHtml;
-  }
+function syncConflict(slot: string): never {
+  throw new Error(`规格同步冲突：${slot} 同时被修改或无法唯一定位。请先核对并合并定制内容，原文件已保留。`);
+}
 
-  let next = existingHtml.replace(
-    /(<html\b[^>]*\bdata-demo-stage=["'])[a-z0-9_]+(["'])/i,
-    `$1${stage}$2`,
-  );
-  next = next.replace(
-    /(<title>[\s\S]*?—\s*)【[^】]+】(<\/title>)/,
-    `$1${escapeHtml(honesty.badge)}$2`,
-  );
-  if (/<aside\b[^>]*\bclass=["'][^"']*\bhonesty-banner\b[^"']*["'][\s\S]*?<\/aside>/i.test(next)) {
-    next = next.replace(
-      /<aside\b[^>]*\bclass=["'][^"']*\bhonesty-banner\b[^"']*["'][\s\S]*?<\/aside>/i,
-      () => freshBannerMatch[0],
-    );
+// 从三份页面抽取同名槽位。用户新插入的普通段落不参与定位，也不会被重写。
+function pageSlots(html: string, replaceContact: boolean) {
+  const { elements, banner, contact, form, checkForm } = scanSiteHtml(html);
+  if (!banner || !contact) syncConflict('阶段横幅或联系区');
+  const slots = new Map<string, HtmlEdit[]>();
+  function add(key: string, start: number, end: number) {
+    if (start < 0 || end < start) syncConflict(key);
+    const list = slots.get(key) ?? [];
+    list.push([start, end, html.slice(start, end)]);
+    slots.set(key, list);
   }
-  if (/<section\b[^>]*\bid=["']contact-section["'][\s\S]*?<\/section>/i.test(next)) {
-    next = next.replace(
-      /<section\b[^>]*\bid=["']contact-section["'][\s\S]*?<\/section>/i,
-      () => freshContactMatch[0],
-    );
+  add('阶段横幅', banner.start, banner.end);
+  if (replaceContact) add('联系区', contact.start, contact.end);
+  const classes = new Set(['brand-name', 'hero-eyebrow', 'hero-title', 'hero-subtitle', 'primary-btn',
+    'nav-link', 'section-title', 'section-summary', 'card-title', 'card-text', 'footer-copy', 'template-attribution',
+    'brand-logo', 'card-illustration', 'feature-card', 'content-section']);
+  for (const el of elements) {
+    if (el.start >= contact.start && el.start < contact.end) {
+      if (!replaceContact && (el.attrs.get('data-testid') === 'form-stage-notice' ||
+          el.attrs.get('class')?.split(/\s+/).includes('privacy-note'))) {
+        add(el.attrs.get('data-testid') ?? 'privacy-note', el.openEnd, el.close);
+      }
+      continue;
+    }
+    const key = el.tag === 'title' || el.tag === 'html' ? el.tag :
+      el.attrs.get('class')?.split(/\s+/).find(c => classes.has(c));
+    if (!key) continue;
+    if (key === 'title') {
+      const split = html.lastIndexOf(' — 【', el.close);
+      if (split < el.openEnd) syncConflict('页面标题');
+      add('标题站名', el.openEnd, split);
+      add('标题阶段', split, el.close);
+      continue;
+    }
+    if (!['html', 'img', 'section', 'article'].includes(el.tag)) add(key, el.openEnd, el.close);
+    for (const name of ['data-demo-stage', 'href', 'src', 'alt', 'data-section-card', 'aria-labelledby', 'id']) {
+      const span = el.spans.get(name);
+      if (span) add(key + ':' + name, ...span);
+    }
   }
-  return next;
+  return { slots, form, checkForm };
+}
+
+function mergeSlots(source: string, current: Map<string, HtmlEdit[]>, old: Map<string, HtmlEdit[]>, fresh: Map<string, HtmlEdit[]>) {
+  const edits: HtmlEdit[] = [];
+  for (const key of new Set([...old.keys(), ...fresh.keys()])) {
+    const before = old.get(key) ?? [];
+    const after = fresh.get(key) ?? [];
+    const local = current.get(key) ?? [];
+    if (before.length !== after.length) syncConflict(key);
+    after.forEach(([, , desired], i) => {
+      const base = before[i]![2];
+      if (base === desired) return;
+      if (local.length !== before.length) syncConflict(key);
+      const [start, end, actual] = local[i]!;
+      if (actual === desired) return;
+      if (actual !== base) syncConflict(key);
+      edits.push([start, end, desired]);
+    });
+  }
+  return editHtml(source, edits);
+}
+
+function upgradeExistingHtmlStage(current: string, previous: string, fresh: string, replaceContact: boolean) {
+  const old = pageSlots(previous, replaceContact);
+  const local = pageSlots(current, replaceContact);
+  const next = pageSlots(fresh, replaceContact);
+  local.checkForm(!!old.form);
+  const result = mergeSlots(current, local.slots, old.slots, next.slots);
+  scanSiteHtml(result).checkForm(!!next.form);
+  return result;
+}
+
+function paletteSlots(css: string) {
+  const slots = new Map<string, HtmlEdit[]>();
+  for (const root of css.matchAll(/:root\s*\{([^{}]*)\}/g)) {
+    for (const m of root[1]!.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) {
+      const end = root.index + root[0].indexOf('{') + m.index + m[0].length;
+      const start = end - m[2]!.length;
+      const values = slots.get(m[1]!) ?? [];
+      values.push([start, end, css.slice(start, end)]);
+      slots.set(m[1]!, values);
+    }
+  }
+  return slots;
 }
 
 export interface ScaffoldSiteOptions {
@@ -1136,10 +1130,12 @@ export interface ScaffoldSiteOptions {
   expectedSpecDigest?: ExpectedFrozenSpecDigest;
   /** 若当前项目已完成首次初始化且冻结规格版本未变，则保留已保存的页面/样式定制，仅升级阶段受控区块 */
   preserveCustomizations?: boolean;
+  previousSpec?: { version: string; stage: DemoStage; digest?: string | null };
   /** 当前项目是否已由 Studio Demo 初始化管理（非首次初始化） */
   allowExistingManagedFiles?: boolean;
   /** 首次初始化且主项目存在同名已提交文件时，是否已获用户明确确认允许覆盖（绝不绕过未保存脏文件阻断） */
   confirmOverwriteExisting?: boolean;
+  confirmedConflictSignature?: string;
 }
 
 export interface ScaffoldSiteResult {
@@ -1190,17 +1186,16 @@ export async function scaffoldNoviceSite(
 
     // 首次初始化时若主项目已存在同名文件（即使已提交），默认拒绝静默覆盖，保护用户原有项目
     const managedAlready = Boolean(opts.allowExistingManagedFiles || opts.preserveCustomizations);
-    if (!managedAlready && !opts.confirmOverwriteExisting) {
-      const existingConflicts: string[] = [];
+    const beforeSha = await G.headSha(realRoot);
+    if (!managedAlready) {
+      const conflicts: [string, string][] = [];
       for (const rel of CONFLICT_SENSITIVE_SCAFFOLD_PATHS) {
-        const exists = await fsp.lstat(path.join(realRoot, rel)).then(
-          () => true,
-          (err: NodeJS.ErrnoException) => err.code !== 'ENOENT',
-        );
-        if (exists) existingConflicts.push(rel);
+        const bytes = await readSafeBytes(realRoot, rel);
+        if (bytes !== null) conflicts.push([rel, sha256Hex(bytes)]);
       }
-      if (existingConflicts.length > 0) {
-        throw new DemoScaffoldFileConflictError(existingConflicts);
+      const signature = sha256Hex(JSON.stringify([realRoot, beforeSha, opts.stage, conflicts]));
+      if (conflicts.length && (!opts.confirmOverwriteExisting || signature !== opts.confirmedConflictSignature)) {
+        throw new DemoScaffoldFileConflictError(conflicts.map(([rel]) => rel), signature);
       }
     }
 
@@ -1214,39 +1209,52 @@ export async function scaffoldNoviceSite(
       identicalDirtyFiles.push({ relPath: rel, content });
     }
 
-    const existingGitignore = await readSafeFileInsideRoot(realRoot, '.gitignore').catch(
-      () => null,
-    );
+    const existingGitignore = await readSafeBytes(realRoot, '.gitignore');
+    const existingApp = opts.preserveCustomizations ? await readSafeFileInsideRoot(realRoot, 'app.js') : null;
+    const existingPackage = opts.preserveCustomizations ? await readSafeFileInsideRoot(realRoot, 'package.json') : null;
+    const contact = loaded.spec.chapters.ch4_coreUserJourney;
     const existingHtml = opts.preserveCustomizations
-      ? await readSafeFileInsideRoot(realRoot, 'index.html').catch(() => null)
+      ? await readSafeFileInsideRoot(realRoot, 'index.html')
       : null;
     const existingCss = opts.preserveCustomizations
-      ? await readSafeFileInsideRoot(realRoot, 'styles.css').catch(() => null)
+      ? await readSafeFileInsideRoot(realRoot, 'styles.css')
       : null;
 
     const siteName = loaded.spec.chapters.ch0_overview.siteName.trim();
     const freshHtml = renderIndexHtml(loaded.spec, loaded.template, opts.stage);
-    const nextHtml =
-      existingHtml !== null
-        ? upgradeExistingHtmlStage(existingHtml, freshHtml, opts.stage)
-        : freshHtml;
-    const nextCss =
-      existingCss !== null ? existingCss : renderStylesCss(loaded.template);
+    // 仅对可逐字节还原的旧默认页面重新渲染。其余页面继续保留手工定制。
+    const previous = opts.previousSpec;
+    const old = previous && await loadVerifiedFrozenSpec(realRoot, previous.version, {
+      expectedSpecJsonSha256: previous.digest,
+    });
+    const defaultHtml = previous && old && renderIndexHtml(old.spec, old.template, previous.stage);
+    const nextHtml = existingHtml === null || existingHtml === defaultHtml ? freshHtml
+      : upgradeExistingHtmlStage(existingHtml, defaultHtml ?? freshHtml, freshHtml,
+          previous?.stage !== opts.stage ||
+          old?.spec.chapters.ch4_coreUserJourney.contactFormEnabled !== contact.contactFormEnabled);
+    const freshCss = renderStylesCss(loaded.template);
+    const defaultCss = old && renderStylesCss(old.template);
+    const nextCss = existingCss === null || existingCss === defaultCss ? freshCss
+      : defaultCss && defaultCss !== freshCss
+        ? mergeSlots(existingCss, paletteSlots(existingCss), paletteSlots(defaultCss), paletteSlots(freshCss))
+        : existingCss;
     const buildScript = renderBuildSiteScript();
-    const testScript = renderTestSiteScript(opts.stage, loaded.template);
+    const testScript = renderTestSiteScript(opts.stage, loaded.template, contact.contactFormEnabled);
 
-    const filesToWrite: readonly [string, string][] = [
+    const filesToWrite: readonly [string, string | Buffer][] = [
       ['.gitignore', mergeGitignoreContent(existingGitignore)],
       ['LICENSE', renderLicenseFile(loaded.template)],
-      ['package.json', renderPackageJson(siteName)],
+      ['package.json', renderPackageJson(siteName, existingPackage)],
       ['index.html', nextHtml],
       ['styles.css', nextCss],
-      ['app.js', renderAppJs(loaded.spec, opts.stage)],
+      ['app.js', mergeSiteApp(existingApp ?? '', {
+        stage: opts.stage, contactEnabled: contact.contactFormEnabled,
+        delivery: opts.stage === 'demo_3_candidate' ? contact.contactFormDelivery.trim() : '仅本地演示',
+      })],
       ['scripts/build-site.mjs', buildScript],
       ['scripts/test-site.mjs', testScript],
     ];
 
-    const beforeSha = await G.headSha(realRoot);
     const branch = await G.currentBranch(realRoot);
     const trialPath = G.trialWorktreePath(realRoot, 'novice-scaffold');
     let commitRes: G.CommitPathsResult;
@@ -1260,7 +1268,7 @@ export async function scaffoldNoviceSite(
       }
       for (const [rel, content] of filesToWrite) {
         const targetAbs = path.join(realTrial, rel);
-        await writeWorktreeTextFile(targetAbs, content, { allowedRoots: [realTrial] });
+        await writeWorktreeBinaryFile(targetAbs, typeof content === 'string' ? Buffer.from(content) : content, { allowedRoots: [realTrial] });
       }
 
       const uniqueStagePaths = [...new Set([...MANAGED_SCAFFOLD_REL_PATHS, ...specDirtyPaths])];
@@ -1271,7 +1279,14 @@ export async function scaffoldNoviceSite(
         `studio(novice-demo): 生成 ${honesty.title}（${siteName}）`,
       );
     } finally {
-      await G.removeTrialWorktree(realRoot, trialPath).catch(() => undefined);
+      // removeTrialWorktree 每次都会执行 worktree prune，包括移除失败时。
+      const cleanup = () => G.removeTrialWorktree(realRoot, trialPath)
+        .catch((err: unknown) => ({ ok: false, error: String(err) }));
+      const first = await cleanup();
+      if (!first.ok) {
+        const retry = await cleanup();
+        if (!retry.ok) throw new Error(`临时站点副本清理失败（${trialPath}）：${first.error}；重试：${retry.error}`);
+      }
     }
 
     let finalAfterSha = beforeSha;
