@@ -743,7 +743,7 @@ export function translateFailureToPlainLanguage(signal: RawFailureSignal): Plain
         code: 'scripts_changed_reauth',
         title: '网站自检脚本已被改动，需重新确认安全授权',
         plainReason:
-          '项目的自动化自检脚本与受控脚手架基线不一致，系统已自动阻断执行并锁定发布。',
+          '自动化自检脚本未获授权或存在自定义构建/测试钩子，系统已阻断执行并锁定发布。',
         plainSuggestion:
           '请恢复受控站点自检脚本或改用产生结构化测试证据的标准测试框架后再重新执行验收。',
       };
@@ -1512,6 +1512,7 @@ const RawDemoBootstrapInputSchema = z.union([
     .object({
       stage: DemoStageSchema.optional(),
       confirmOverwriteExisting: z.boolean().optional(),
+      confirmedConflictSignature: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     })
     .strict(),
 ]);
@@ -1519,6 +1520,7 @@ const RawDemoBootstrapInputSchema = z.union([
 export interface DemoBootstrapInput {
   stage?: DemoStage;
   confirmOverwriteExisting?: boolean;
+  confirmedConflictSignature?: string;
 }
 
 export function validateDemoBootstrapInput(raw: unknown): DemoBootstrapInput {
@@ -1531,6 +1533,7 @@ export function validateDemoBootstrapInput(raw: unknown): DemoBootstrapInput {
     return { stage: parsed.data };
   }
   return {
+    confirmedConflictSignature: parsed.data?.confirmedConflictSignature,
     ...(parsed.data?.stage ? { stage: parsed.data.stage } : {}),
     ...(parsed.data?.confirmOverwriteExisting !== undefined
       ? { confirmOverwriteExisting: parsed.data.confirmOverwriteExisting }

@@ -1,3 +1,4 @@
+import { sanitizeHtmlForProductionBundle, verifyAuthenticScaffoldScripts, extractValidContactFormEndpoint } from '../src/core/novice/index.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -163,7 +164,8 @@ describe('B 批注与修订', () => {
     expect(card).toContain('我已确认备份，允许覆盖同名骨架文件');
     const app = path.join(repo, 'app.js');
     expect(await fs.readFile(app, 'utf8')).toBe('original');
-    await ctl.demoBootstrap({ stage, confirmOverwriteExisting: true });
+    if (!(conflict instanceof DemoScaffoldFileConflictError)) throw new Error('缺少确认指纹');
+    await ctl.demoBootstrap({ stage, confirmOverwriteExisting: true, confirmedConflictSignature: conflict.signature });
     await fs.appendFile(app, '// gallery');
     await G.commitPaths(repo, ['app.js'], 'gallery');
     await ctl.saveRequirementDraft({ reopenForRevision: true, step1: { siteName: '新版站点' } });
@@ -354,4 +356,165 @@ it('§4.2 慢请求不重叠，卸载使迟到结果失效且不再调度', asyn
   } finally {
     vi.useRealTimers();
   }
+});
+
+describe('R2 站点与发布', () => {
+  const stage = 'demo_3_candidate';
+  async function edited(transform: (html: string) => string) {
+    const { ctl, repo } = await project();
+    await ctl.demoBootstrap({ stage });
+    const file = path.join(repo, 'index.html');
+    await fs.writeFile(file, transform(await fs.readFile(file, 'utf8')));
+    await G.commitPaths(repo, ['index.html'], 'custom HTML');
+    return { repo, ctl, file };
+  }
+
+  it('P1-2 修改正文后仍同步所有未手改的站名和定位', async () => {
+    const { ctl, file } = await edited(h => h.replace('</h1>', '</h1><p>原创段落</p>'));
+    await ctl.saveRequirementDraft({ reopenForRevision: true, step1: { siteName: '新站名', oneLinePositioning: '新定位' } });
+    await ctl.freezeRequirementSpec();
+    const synced = await ctl.demoBootstrap({ stage });
+    const html = await fs.readFile(file, 'utf8');
+    expect(html).toContain('<h1 class="hero-title">新站名</h1><p>原创段落</p>');
+    expect(html).toContain('新定位');
+    expect(html).not.toContain('林间');
+    expect(synced.specSyncRequired).toBe(false);
+  });
+
+  it('P1-2 双方都改过标题时保留原件及旧版本并提示冲突', async () => {
+    const { ctl, file } = await edited(h => h.replace('林间</h1>', '用户标题</h1>'));
+    await ctl.saveRequirementDraft({ reopenForRevision: true, step1: { siteName: '新站名' } });
+    await ctl.freezeRequirementSpec();
+    await expect(ctl.demoBootstrap({ stage })).rejects.toThrow(/冲突/);
+    expect(await fs.readFile(file, 'utf8')).toContain('用户标题');
+    expect(await ctl.demoGetState()).toMatchObject({ specVersion: 'v1.0', specSyncRequired: true });
+  });
+
+  it('P1-3 关闭表单只能替换真联系区，不能碰 data-id 的嵌套定制内容', async () => {
+    const custom = '<section data-id="contact-section"><section>原创</section></section>';
+    const { ctl, file } = await edited(h => h.replace('<section id="contact-section"', custom + '<section id="contact-section"'));
+    await ctl.saveRequirementDraft({ reopenForRevision: true, step2: { contactFormEnabled: false } });
+    await ctl.freezeRequirementSpec();
+    await ctl.demoBootstrap({ stage });
+    const html = await fs.readFile(file, 'utf8');
+    expect(html).toContain(custom);
+    expect(html).not.toContain('id="studio-contact-form"');
+    expect((await ctl.demoRunAcceptance()).acceptance.machineTrack.status).toBe('passed');
+  });
+
+  it('P1-3 生产网关仅绑定唯一真实表单，重复、缺失、关闭后残留均阻断', () => {
+    const other = '<form data-id="studio-contact-form" id="other"></form>';
+    const form = '<form id="studio-contact-form"></form>';
+    const opts = { contactFormEnabled: true, contactFormEndpoint: endpoint };
+    expect.soft(sanitizeHtmlForProductionBundle(other + form, opts)).toContain(other);
+    for (const html of [other, form + form, '<section id="contact-section"></section>'.repeat(2) + form]) {
+      expect.soft(() => sanitizeHtmlForProductionBundle(html, opts)).toThrow();
+    }
+    expect.soft(() => sanitizeHtmlForProductionBundle(form, { contactFormEnabled: false })).toThrow();
+  });
+
+  it('P1-4 原样保留二进制忽略规则，允许空的 app.js 和样式文件', async () => {
+    const { repo, ctl } = await project();
+    await ctl.demoBootstrap();
+    const bytes = Buffer.concat([Buffer.from('private-notes/\r\n# '), Buffer.from([255])]);
+    const file = path.join(repo, '.gitignore');
+    await fs.writeFile(file, bytes);
+    await G.commitPaths(repo, ['.gitignore'], 'ignore private notes');
+    await ctl.demoBootstrap('demo_2_interactive');
+    const result = await fs.readFile(file);
+    expect.soft(result.subarray(0, bytes.length)).toEqual(bytes);
+    expect.soft(result.toString()).toContain('dist/');
+    for (const name of ['styles.css', 'app.js']) await fs.writeFile(path.join(repo, name), '');
+    await G.commitPaths(repo, ['styles.css', 'app.js'], 'empty');
+    await ctl.demoBootstrap({ stage });
+    expect(await fs.readFile(path.join(repo, 'styles.css'), 'utf8')).toBe('');
+    expect(await fs.readFile(file)).toEqual(result);
+  });
+
+  it('P1-5 保留 pretest 但不能自动签发授权或运行钩子', async () => {
+    const { repo, ctl } = await project();
+    await ctl.demoBootstrap();
+    const file = path.join(repo, 'package.json');
+    const pkg = JSON.parse(await fs.readFile(file, 'utf8'));
+    pkg.scripts.pretest = 'node -e "console.log(123456)"';
+    await fs.writeFile(file, JSON.stringify(pkg));
+    await G.commitPaths(repo, ['package.json'], 'extra hook');
+    const v = await ctl.demoBootstrap({ stage });
+    expect(JSON.parse(await fs.readFile(file, 'utf8')).scripts.pretest).toBe(pkg.scripts.pretest);
+    expect.soft(await verifyAuthenticScaffoldScripts(repo, stage, v.templateId, true)).toBe(false);
+    const sandbox = testSandboxRunner();
+    const call = vi.spyOn(sandbox, 'runCommand');
+    vi.spyOn(ctl['demoStore']() as any, 'getSandboxRunner').mockResolvedValue(sandbox);
+    const m = (await ctl.demoRunAcceptance()).acceptance.machineTrack;
+    expect.soft(call).not.toHaveBeenCalled();
+    expect.soft(m.status).not.toBe('passed');
+    expect(JSON.stringify(m)).toMatch(/钩子/);
+  });
+
+  it('P1-6 CRLF 旧模板只迁移一次，手改旧监听拒绝追加', async () => {
+    const { repo, ctl } = await project();
+    await ctl.demoBootstrap({ stage });
+    const legacy = (await fs.readFile(path.join(repo, 'app.js'), 'utf8'))
+      .replace(/^\/\* __STUDIO_MANAGED_APP_(START|END)__ \*\/\n/gm, '').replaceAll('\n', '\r\n');
+    const opts = { contactFormEnabled: true, contactFormEndpoint: endpoint };
+    const suffix = "// $& $' $\x60\r\n";
+    const prod = synthesizeProductionAppJs(legacy + suffix, opts);
+    expect.soft(prod.endsWith(suffix)).toBe(true);
+    expect.soft(prod.match(/addEventListener\('submit'/g)).toHaveLength(1);
+    expect.soft(synthesizeProductionAppJs(legacy, { contactFormEnabled: false })).not.toContain("addEventListener('submit'");
+    expect(() => synthesizeProductionAppJs(legacy.replace('const STAGE', '/* edit */ const STAGE'), opts)).toThrow(/冲突/);
+  });
+
+  it('P1-7 锚点、必填控件、提交按钮、有效禁用和反馈节点必须真实有效', async () => {
+    const { ctl, repo } = await project();
+    const file = path.join(repo, 'index.html');
+    const check = async (html: string) => {
+      await fs.writeFile(file, html);
+      return spawnSync(process.execPath, ['scripts/test-site.mjs'], { cwd: repo }).status;
+    };
+    for (const phase of ['demo_2_interactive', stage]) {
+      await ctl.demoBootstrap(phase);
+      const h = await fs.readFile(file, 'utf8');
+      const fake = h.replace('id="hero-top"', 'aria-id="hero-top"') + '<a href="#hero-top"></a>';
+      for (const bad of [
+        ...['textarea', 'title', 'script', 'template', 'style'].map(tag => fake + '<' + tag + '><div id="hero-top"></div></' + tag + '>'),
+        h.replace('id="form-feedback"', 'data-id="form-feedback"'),
+        h.replace('id="contact-submit-btn"', 'disabled id="contact-submit-btn"'),
+        h.replace('type="submit"', 'type="button"'),
+        h.replace(/(<form\b[^>]*>)/, '$1<fieldset disabled>').replace('</form>', '</fieldset></form>'),
+      ]) expect.soft(await check(bad)).toBe(1);
+      const legend = h.replace(/(<form\b[^>]*>)/, '$1<fieldset disabled><legend>').replace('</form>', '</legend></fieldset></form>');
+      expect(await check(legend)).toBe(0);
+      await fs.writeFile(file, h);
+    }
+  });
+
+  it('P1-8 DNS 根点和示例保留域不因追加路径而放行', () => {
+    for (const host of ['localhost.', 'sub.localhost..', 'example.com', 'sub.example.net.', 'example.org', 'a.example', 'a.invalid', 'a.test']) {
+      expect.soft(extractValidContactFormEndpoint('https://' + host + '/f/x')).toBeNull();
+    }
+    expect(extractValidContactFormEndpoint(endpoint)).toBe(endpoint);
+  });
+
+  it('P2-5 首次确认前新增同名文件或内容变化，旧确认必须失效', async () => {
+    const { ctl, repo } = await project({ 'app.js': 'custom' });
+    const first = await ctl.demoBootstrap({ stage }).catch(e => e);
+    expect(first).toBeInstanceOf(DemoScaffoldFileConflictError);
+    await fs.writeFile(path.join(repo, 'styles.css'), '/* custom */');
+    await G.commitPaths(repo, ['styles.css'], 'new conflict');
+    await expect(ctl.demoBootstrap({ stage, confirmOverwriteExisting: true, ...(first.signature ? { confirmedConflictSignature: first.signature } : {}) }))
+      .rejects.toThrow(DemoScaffoldFileConflictError);
+    expect(await fs.readFile(path.join(repo, 'styles.css'), 'utf8')).toBe('/* custom */');
+  });
+
+  it('P2-6 发布状态与预检单独报告待同步规格，不误报阶段', async () => {
+    const { ctl } = await project();
+    await ctl.demoBootstrap({ stage });
+    await ctl.saveRequirementDraft({ reopenForRevision: true, step1: { siteName: '待同步' } });
+    await ctl.freezeRequirementSpec();
+    expect.soft(await ctl.publishGetState()).toMatchObject({ demoInitialized: true, specSyncRequired: true, publishUnlocked: false });
+    const { preflight } = await ctl.publishRunPreflight();
+    expect(preflight.blockingReasons.join(' ')).toContain('同步');
+    expect(preflight.items.some(i => i.code === 'demo_stage_not_candidate')).toBe(false);
+  });
 });

@@ -190,12 +190,25 @@ ${menu})();
     return source.slice(0, start.index) + block + source.slice(end.index + END.length);
   }
 
-  const legacy = source.match(/  const STAGE = "(demo_\w+)";\n[^\n]*\n  const CONTACT_ENABLED = (true|false);\n  const CONTACT_DELIVERY = ("(?:[^"\\]|\\.)*");/);
+  const legacyListener = /studio-contact-form|mobile-menu-toggle|const\s+STAGE\s*=\s*["']demo_/;
+  const normalized = source.replace(/\r\n/g, '\n');
+  const legacy = normalized.match(/  const STAGE = "(demo_\w+)";\n[^\n]*\n  const CONTACT_ENABLED = (true|false);\n  const CONTACT_DELIVERY = ("(?:[^"\\]|\\.)*");/);
   const stage = DemoStageSchema.safeParse(legacy?.[1]);
   if (legacy && stage.success) {
     const original = demoScript(stage.data, legacy[2] === 'true', JSON.parse(legacy[3]!)).trimEnd();
-    if (source.includes(original)) return source.replace(original, () => block);
+    const start = normalized.indexOf(original);
+    if (start >= 0) {
+      const originalOffset = (pos: number) => {
+        let extra = 0;
+        for (let i = 0; i < pos + extra; i++) if (source[i] === '\r' && source[i + 1] === '\n') extra++;
+        return pos + extra;
+      };
+      const prefix = source.slice(0, originalOffset(start));
+      const suffix = source.slice(originalOffset(start + original.length));
+      if (!legacyListener.test(prefix + suffix)) return prefix + block + suffix;
+    }
   }
+  if (legacyListener.test(source)) throw new Error('app.js 旧版交互脚本存在冲突，请先核对定制代码。');
   if ('endpoint' in mode && !mode.endpoint) return source;
   return (source ? source + '\n;\n' : '') + block + '\n';
 }

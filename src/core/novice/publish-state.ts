@@ -414,6 +414,7 @@ export interface RunPublishPreflightInput {
   liveHeadSha: string | null;
   workspaceClean: boolean;
   demoInitialized: boolean;
+  specSyncRequired?: boolean;
   demoStage: DemoStage | null;
   acceptance: DualTrackAcceptance;
   preferredSpecVersion?: string | null;
@@ -468,6 +469,13 @@ export async function runPublishPreflight(
     postLaunchAction: null,
   });
 
+  if (input.specSyncRequired) {
+    addItem({
+      category: 'gate', code: 'spec_sync_required', label: '已应用最新冻结规格', status: 'failed',
+      plainSummary: '冻结需求规格已更新，请先返回站点 Demo 工作台按最新规格同步并重新完成双轨验收。',
+      plainSuggestion: null, postLaunchAction: null,
+    });
+  }
   const isDemo3 = input.demoInitialized && input.demoStage === 'demo_3_candidate';
   addItem({
     category: 'gate',
@@ -483,7 +491,7 @@ export async function runPublishPreflight(
     postLaunchAction: null,
   });
 
-  const publishUnlocked = input.acceptance.publishUnlocked === true;
+  const publishUnlocked = !input.specSyncRequired && input.acceptance.publishUnlocked === true;
   addItem({
     category: 'gate',
     code: publishUnlocked ? 'dual_track_unlocked' : 'dual_track_locked',

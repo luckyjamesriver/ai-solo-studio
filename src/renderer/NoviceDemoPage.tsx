@@ -150,15 +150,16 @@ export function resolveNextAdvanceStage(currentStage: DemoStage | null): {
 
 // Electron 转发主进程异常时只保留消息，确认卡仅识别骨架冲突的固定提示。
 export function DemoConflictCard({ error, busy, confirm }: {
-  error: string | null; busy: boolean; confirm: () => void;
+  error: string | null; busy: boolean; confirm: (signature: string) => void;
 }) {
   const files = error?.match(/主项目中已存在同名站点文件（([^）]+)）/)?.[1];
-  if (!files) return null;
+  const signature = error?.match(/确认指纹：([a-f0-9]{64})/)?.[1];
+  if (!files || !signature) return null;
   return (
     <section className="box stack-tight" data-testid="demo-conflict-confirm">
       <strong>同名文件将被覆盖，请先备份</strong>
       <p>{files}</p>
-      <button type="button" disabled={busy} onClick={confirm}>我已确认备份，允许覆盖同名骨架文件</button>
+      <button type="button" disabled={busy} onClick={() => confirm(signature)}>我已确认备份，允许覆盖同名骨架文件</button>
     </section>
   );
 }
@@ -341,7 +342,7 @@ export function NoviceDemoPage({
     void loadState(effectiveProjectId);
   }, [effectiveProjectId, initialState, loadState]);
 
-  const handleBootstrapStage = async (targetStage: DemoStage, confirmed = false) => {
+  const handleBootstrapStage = async (targetStage: DemoStage, confirmedConflictSignature?: string) => {
     if (!effectiveProjectId || busyRef.current) return;
     setNotice(null);
     setPublishNotice(null);
@@ -352,7 +353,7 @@ export function NoviceDemoPage({
       mountedRef,
       setBusy,
       setError,
-      run: () => studio().demoBootstrap(effectiveProjectId, { stage: targetStage, ...(confirmed ? { confirmOverwriteExisting: true } : {}) }),
+      run: () => studio().demoBootstrap(effectiveProjectId, { stage: targetStage, ...(confirmedConflictSignature ? { confirmOverwriteExisting: true, confirmedConflictSignature } : {}) }),
       onSuccess: (next) => {
         setState(next);
         setPinMode(false);
@@ -746,7 +747,7 @@ export function NoviceDemoPage({
             </div>
 
             {!state.initialized && <DemoConflictCard error={error} busy={busy}
-              confirm={() => void handleBootstrapStage('demo_1_visual', true)} />}
+              confirm={signature => void handleBootstrapStage('demo_1_visual', signature)} />}
 
             {/* 三级阶段进度条：直接渲染后端下发 allStagesMeta，绝不前端改写承诺 */}
             <div className="demo-stage-stepper" data-testid="demo-stage-stepper">

@@ -1,3 +1,4 @@
+import { scanSiteHtml, editHtml, type HtmlEdit } from './site-html.js';
 import { mergeSiteApp } from './site-app.js';
 import { constants as fsConstants } from 'node:fs';
 import crypto from 'node:crypto';
@@ -143,18 +144,34 @@ function extractSiteTitleFromIndexHtml(html: string): string {
  */
 export function sanitizeHtmlForProductionBundle(
   html: string,
-  opts: { contactFormEnabled?: boolean; contactFormEndpoint?: string | null } = {},
+  opts: { contactFormEnabled?: boolean; contactFormEndpoint?: string | null; requireForm?: boolean } = {},
 ): string {
-  let out = html
-    .replace(/\s+data-demo-stage=["'][^"']*["']/gi, '')
-    .replace(
-      /<aside\b[^>]*class=["'][^"']*\bhonesty-banner\b[^"']*["'][^>]*>[\s\S]*?<\/aside>\s*/gi,
-      '',
-    )
-    .replace(
-      /(<title>)([\s\S]*?)\s*[—-]\s*【(?:视觉效果稿|交互演示稿|真实预览稿)】\s*(<\/title>)/iu,
-      '$1$2$3',
-    )
+  const { elements, form, banner, checkForm } = scanSiteHtml(html);
+  if (opts.contactFormEnabled !== undefined && (opts.requireForm !== false || form)) {
+    checkForm(opts.contactFormEnabled);
+  }
+  const edits: HtmlEdit[] = [];
+  if (banner) edits.push([banner.start, banner.end, '']);
+  for (const node of elements) {
+    if (node.tag === 'html') {
+      const stage = node.spans.get('data-demo-stage');
+      if (stage) edits.push([...stage, '']);
+    }
+    if (node.tag === 'title') {
+      const title = html.slice(node.openEnd, node.close);
+      edits.push([node.openEnd, node.close, title.replace(/\s*[—-]\s*【(?:视觉效果稿|交互演示稿|真实预览稿)】\s*$/u, '')]);
+    }
+  }
+  if (form && opts.contactFormEnabled && opts.contactFormEndpoint) {
+    const endpoint = escapeHtml(opts.contactFormEndpoint);
+    for (const attr of ['action', 'method', 'data-delivery-endpoint', 'data-form-mode']) {
+      const span = form.spans.get(attr);
+      if (span) edits.push([...span, '']);
+    }
+    const pos = form.openEnd - 1;
+    edits.push([pos, pos, ` action="${endpoint}" method="POST" data-form-mode="production_delivery" data-delivery-endpoint="${endpoint}"`]);
+  }
+  let out = editHtml(html, edits)
     .replace(
       /当前处于【真实预览稿】阶段：留言表单明确配置的数据接收去向为「([^」]+)」。本地预览阶段不会静默向公网发信，正式上线后请在外网实测确认真实邮箱收到通知邮件。/gu,
       '留言信息将通过已配置的接收渠道（$1）送达站点负责人。',
@@ -164,21 +181,7 @@ export function sanitizeHtmlForProductionBundle(
       '本站为信息展示站点，请通过公示渠道直接联系。',
     );
 
-  if (opts.contactFormEnabled && opts.contactFormEndpoint) {
-    const safeEndpoint = escapeHtml(opts.contactFormEndpoint);
-    out = out.replace(
-      /<form\b([^>]*\bid=["']studio-contact-form["'][^>]*)>/i,
-      (_match, attrs: string) => {
-        const cleanedAttrs = attrs
-          .replace(/\s+action=["'][^"']*["']/gi, '')
-          .replace(/\s+method=["'][^"']*["']/gi, '')
-          .replace(/\s+data-delivery-endpoint=["'][^"']*["']/gi, '')
-          .replace(/\s+data-form-mode=["'][^"']*["']/gi, '');
-        return `<form${cleanedAttrs} action="${safeEndpoint}" method="POST" data-form-mode="production_delivery" data-delivery-endpoint="${safeEndpoint}">`;
-      },
-    );
-    out = out.replace(/验证留言提交（明确去向预览）/gu, '发送留言');
-  }
+  if (form && opts.contactFormEnabled) out = out.replace(/验证留言提交（明确去向预览）/gu, '发送留言');
   return out;
 }
 
@@ -385,10 +388,16 @@ export async function assembleProductionSiteBundle(
     }
 
     if (meta.ext === '.html' || meta.ext === '.htm') {
-      const cleaned = sanitizeHtmlForProductionBundle(buf.toString('utf8'), {
-        ...(opts.contactFormEnabled !== undefined ? { contactFormEnabled: opts.contactFormEnabled } : {}),
-        ...(validatedFormEndpoint ? { contactFormEndpoint: validatedFormEndpoint } : {}),
-      });
+      let cleaned: string;
+      try {
+        cleaned = sanitizeHtmlForProductionBundle(buf.toString('utf8'), {
+          requireForm: safeRel === 'index.html',
+          ...(opts.contactFormEnabled !== undefined ? { contactFormEnabled: opts.contactFormEnabled } : {}),
+          ...(validatedFormEndpoint ? { contactFormEndpoint: validatedFormEndpoint } : {}),
+        });
+      } catch (error) {
+        throw new StaticBundleSecurityError(String(error));
+      }
       buf = Buffer.from(cleaned, 'utf8');
     } else if (safeRel === 'app.js' && opts.contactFormEnabled !== undefined) {
       if (!buf.equals(Buffer.from(buf.toString('utf8')))) throw new StaticBundleSecurityError('app.js 不是有效的 UTF-8。');

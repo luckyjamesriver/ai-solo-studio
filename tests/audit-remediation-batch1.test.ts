@@ -129,9 +129,9 @@ describe('审计第一批 #01：初始化 Demo 禁止覆盖用户未保存与已
     });
     const headBefore = await G.headSha(repo);
 
-    await expect(ctl.demoBootstrap({ stage: 'demo_1_visual' })).rejects.toThrow(
-      DemoScaffoldFileConflictError,
-    );
+    const conflict = await ctl.demoBootstrap({ stage: 'demo_1_visual' }).catch((e: unknown) => e);
+    expect(conflict).toBeInstanceOf(DemoScaffoldFileConflictError);
+    if (!(conflict instanceof DemoScaffoldFileConflictError)) throw new Error('缺少确认指纹');
     expect(await fs.readFile(path.join(repo, 'index.html'), 'utf8')).toBe('<h1>EXISTING SITE</h1>\n');
     expect(await fs.readFile(path.join(repo, 'app.js'), 'utf8')).toBe('console.log("existing");\n');
     expect(await G.headSha(repo)).toBe(headBefore);
@@ -140,6 +140,7 @@ describe('审计第一批 #01：初始化 Demo 禁止覆盖用户未保存与已
     const state = await ctl.demoBootstrap({
       stage: 'demo_1_visual',
       confirmOverwriteExisting: true,
+      confirmedConflictSignature: conflict.signature,
     });
     expect(state.initialized).toBe(true);
     expect(state.currentCommitSha).not.toBe(headBefore);

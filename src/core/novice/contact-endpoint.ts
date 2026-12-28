@@ -5,11 +5,12 @@ const FORM_ENDPOINT_CANDIDATE_RE = /https:\/\/[^\s<>"'()（）[\]【】,，。;�
 const LOCAL_OR_PRIVATE_HOST_RE =
   /^(?:localhost|.*\.localhost|.*\.local|.*\.internal|.*\.home\.arpa|.*\.lan)$/i;
 const PLACEHOLDER_ENDPOINT_RE =
-  /(?:your[-_]?form[-_]?id|placeholder|xxx{2,}|replace[-_]?me|example\.com\/?$|待填写|待配置)/i;
+  /(?:your[-_]?form[-_]?id|placeholder|xxx{2,}|replace[-_]?me|待填写|待配置)/i;
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!clean || LOCAL_OR_PRIVATE_HOST_RE.test(clean)) return true;
+  if (/(?:^|\.)(?:example\.(?:com|org|net)|example|invalid|test)$/.test(clean)) return true;
   const ipVer = net.isIP(clean);
   if (ipVer === 4) {
     const parts = clean.split('.').map(Number);

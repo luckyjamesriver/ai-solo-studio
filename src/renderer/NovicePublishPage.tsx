@@ -178,7 +178,7 @@ export function NovicePublishPage({
   }, [effectiveProjectId, applyLoadedState]);
 
   const gateUnlocked = Boolean(
-    state && state.publishUnlocked && state.demoStage === 'demo_3_candidate',
+    state && !state.specSyncRequired && state.publishUnlocked && state.demoStage === 'demo_3_candidate',
   );
   const preflightReady = state?.lastPreflight?.status === 'ready';
   const canExportZip = gateUnlocked && preflightReady && !busy;
@@ -563,7 +563,9 @@ export function NovicePublishPage({
                 <div className="grow">
                   <strong>发布门禁当前处于锁定状态</strong>
                   <p className="muted">
-                    {state.demoStage !== 'demo_3_candidate'
+                    {state.specSyncRequired
+                      ? '冻结需求规格已更新，请先返回站点 Demo 工作台按最新规格同步并重新完成双轨验收。'
+                      : state.demoStage !== 'demo_3_candidate'
                       ? '当前站点尚未进入「Demo 3：全功能发布候选稿」阶段，不能执行正式上线或静态发布包导出。'
                       : '当前项目的双轨阶段验收（机器自动检查 + 4 项业务体验确认）尚未全部解锁，系统已强制锁定部署与导出按钮。'}
                   </p>

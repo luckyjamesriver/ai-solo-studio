@@ -57,6 +57,7 @@ import {
   DemoSpecNotFrozenError,
   hasVerifiedFrozenSpec,
   scaffoldNoviceSite,
+  hasManagedPackage,
   verifyAuthenticScaffoldScripts,
 } from './site-scaffold.js';
 
@@ -590,16 +591,17 @@ export class DemoStore {
             expectedTemplateId: freezeSnap.expectedTemplateId ?? null,
           },
           preserveCustomizations: current.initialized,
-          previousSpec: specChanged && current.specVersion && current.currentStage
+          previousSpec: current.specVersion && current.currentStage
             ? { version: current.specVersion, stage: current.currentStage, digest: current.appliedJsonSha256 }
             : undefined,
           allowExistingManagedFiles: current.initialized,
+          confirmedConflictSignature: parsedInput.confirmedConflictSignature,
           ...(parsedInput.confirmOverwriteExisting !== undefined
             ? { confirmOverwriteExisting: parsedInput.confirmOverwriteExisting }
             : {}),
         });
 
-        const approvedDigest = await scriptsDigest(this.projectRoot);
+        const approvedDigest = await hasManagedPackage(this.projectRoot) ? await scriptsDigest(this.projectRoot) : null;
         const iso = now.toISOString();
         const nextSnapshots = current.snapshots.map((s) => ({ ...s }));
         if (
@@ -934,7 +936,7 @@ export class DemoStore {
 
           // 严格传入 bootstrap 固化的 authorizedScriptsDigest，绝不在运行前一刻现场自签，防止未经授权的篡改脚本绕过门禁
           const checksOutcome = await runProjectChecks(this.projectRoot, sandboxRunner, {
-            ...(cur.authorizedScriptsDigest
+            ...(cur.authorizedScriptsDigest && await hasManagedPackage(this.projectRoot).catch(() => false)
               ? { authorizedDigest: cur.authorizedScriptsDigest }
               : {}),
             identity: {
