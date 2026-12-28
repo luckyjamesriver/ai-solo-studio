@@ -149,18 +149,18 @@ function inventoryDigest(files: TestInventoryFile[]): string {
 }
 
 function summarize(files: TestInventoryFile[], supportFiles: { path: string; sha256: string }[] = []): TestInventory {
-  const sum = (k: 'testBlockCount' | 'assertionCount' | 'skipMarkerCount' | 'onlyMarkerCount' | 'todoMarkerCount', pick: (f: TestInventoryFile) => number) =>
+  const sum = (pick: (f: TestInventoryFile) => number) =>
     files.reduce((acc, f) => acc + pick(f), 0);
   const supportDigest = sha256Text([...supportFiles].sort((a, b) => (a.path < b.path ? -1 : 1)).map((f) => `${f.path}:${f.sha256}`).join('\n'));
   return {
     files,
     supportFiles,
     testFileCount: files.length,
-    testBlockCount: sum('testBlockCount', (f) => f.testBlocks),
-    assertionCount: sum('assertionCount', (f) => f.assertions),
-    skipMarkerCount: sum('skipMarkerCount', (f) => f.skipMarkers),
-    onlyMarkerCount: sum('onlyMarkerCount', (f) => f.onlyMarkers),
-    todoMarkerCount: sum('todoMarkerCount', (f) => f.todoMarkers),
+    testBlockCount: sum((f) => f.testBlocks),
+    assertionCount: sum((f) => f.assertions),
+    skipMarkerCount: sum((f) => f.skipMarkers),
+    onlyMarkerCount: sum((f) => f.onlyMarkers),
+    todoMarkerCount: sum((f) => f.todoMarkers),
     digest: inventoryDigest(files),
     supportDigest,
   };

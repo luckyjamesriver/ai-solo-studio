@@ -53,7 +53,7 @@ export async function assertSafeControlledDir(dir: string, subPath: string): Pro
 }
 
 /** 生成宿主专用的报告路径，并确保运行前不存在任何旧文件。 */
-export async function prepareVitestRun(dir: string, script: string): Promise<VitestRunPlan> {
+export async function prepareVitestRun(dir: string, _script: string): Promise<VitestRunPlan> {
   const ownedEvidenceRoot = await createOwnedDir(dir, path.join('.studio', 'evidence'));
   const evidenceRootPath = ownedEvidenceRoot.chain[ownedEvidenceRoot.chain.length - 1]!.path;
 

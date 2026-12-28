@@ -1,5 +1,5 @@
 import type { Thinker } from '../types.js';
-import type { BasisStatus, ChecksResult, Decision, Finding, RequirementItem, ScopeDiff, Severity, StepName, ThreadRecord } from './types.js';
+import type { BasisStatus, ChecksResult, Decision, Finding, RequirementItem, Severity, StepName, ThreadRecord } from './types.js';
 import type { AttemptFailureChoice, FlowOptions, FlowOutcome, FlowUI } from './engine.js';
 import { FlowEngine } from './engine.js';
 import { ThreadStore } from './store.js';

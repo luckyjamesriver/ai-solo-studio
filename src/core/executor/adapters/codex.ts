@@ -11,7 +11,7 @@ import { assess } from '../../policy/risk.js';
 import { parseCommand } from './codex-command.js';
 import { readOnlyLaunch } from './codex-readonly.js';
 import type { SandboxCommandRunner, SandboxExecRequest, SandboxExecResult } from '../../checks/scripts.js';
-import { buildFullTrustMode, buildStandardMode, effectivePermissionsOf, sensitiveFallbackList, verifyEffectivePermissions, type EffectivePermissions, type FullTrustRecords, type ModeExpectation } from '../modes.js';
+import { buildFullTrustMode, buildStandardMode, effectivePermissionsOf, sensitiveFallbackList, verifyEffectivePermissions, type FullTrustRecords, type ModeExpectation } from '../modes.js';
 
 type PermissionLaunch = Pick<ReturnType<typeof buildStandardMode>, 'args' | 'threadStart' | 'turnOverrides' | 'describe'> & { expected: ModeExpectation };
 

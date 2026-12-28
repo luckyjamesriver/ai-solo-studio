@@ -542,7 +542,6 @@ function mapCardItems(
   card: AcceptanceCard | undefined,
   exit: ExitOutcome | undefined,
   denied: DeniedOperation[],
-  acks: boolean[],
 ): ViewItem[] {
   const items: ViewItem[] = [];
   for (const it of card?.items ?? []) {
@@ -659,7 +658,7 @@ function buildRoundSnapshot(
 ): RoundSnapshotView {
   const roundDenied = r.denied ?? [];
   const roundAcks = r.deniedAcks ?? [];
-  const items = mapCardItems(r.card, r.exit, roundDenied, roundAcks);
+  const items = mapCardItems(r.card, r.exit, roundDenied);
   applyAdjudications(items, adjudicateRoundChecks(r.checks, { taskId: t.id, round: r.round, ...(r.acceptedTree ? { acceptedTree: r.acceptedTree } : {}) }));
   const anyUnchecked = items.some((i) => i.status === 'not_checked' && i.key !== 'preview');
   const deniedAllAcked = roundDenied.every((_, i) => roundAcks[i] === true);
@@ -718,7 +717,7 @@ export function toUserView(t: Task, ctx: ViewContext = { busy: false }): UserAcc
   const card = t.card;
   const denied = t.denied ?? [];
   const acks = t.deniedAcks ?? [];
-  const items = mapCardItems(card, t.exit, denied, acks);
+  const items = mapCardItems(card, t.exit, denied);
 
   // R1-03：build/test 状态一律由统一裁决入口决定（不沿用可能过期的验收卡结论）。
   const adjudications = adjudicateTaskEvidence(t);
