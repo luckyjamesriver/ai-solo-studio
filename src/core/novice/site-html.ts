@@ -16,10 +16,14 @@ export interface SiteElement {
 export function scanSiteHtml(html: string) {
   const elements: SiteElement[] = [];
   const stack: SiteElement[] = [];
-  const token = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w:-]*)(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
-  let match: RegExpExecArray | null;
+  const token = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w:-]*)(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>/i;
+  let cursor = 0;
   let templateDepth = 0;
-  while ((match = token.exec(html))) {
+  while (cursor < html.length) {
+    const match = html.slice(cursor).match(token);
+    if (!match) break;
+    const start = cursor + match.index!;
+    cursor = start + match[0].length;
     if (!match[2]) continue;
     const tag = match[2].toLowerCase();
     if (match[1]) {
@@ -31,34 +35,32 @@ export function scanSiteHtml(html: string) {
       while (i >= 0 && stack[i]!.tag !== tag) i--;
       if (i >= 0) {
         const node = stack[i]!;
-        node.close = match.index;
-        node.end = token.lastIndex;
+        node.close = start;
+        node.end = cursor;
         stack.length = i;
       }
       continue;
     }
     if (tag === 'template') { templateDepth++; continue; }
-    const openEnd = token.lastIndex;
+    const openEnd = cursor;
     let close = -1;
     if (/^(script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(tag)) {
-      const closing = new RegExp('</' + tag + '\\s*>', 'ig');
-      closing.lastIndex = token.lastIndex;
-      const end = closing.exec(html);
+      const end = html.slice(cursor).match(new RegExp('</' + tag + '\\s*>', 'i'));
       if (!end) throw new Error('HTML 缺少结束标签：' + tag);
-      close = end.index;
-      token.lastIndex = closing.lastIndex;
+      close = cursor + end.index!;
+      cursor = close + end[0].length;
     }
     if (templateDepth) continue;
     const parent = stack.at(-1);
     const node: SiteElement = {
-      tag, attrs: new Map(), spans: new Map(), start: match.index, openEnd,
-      close, end: close < 0 ? -1 : token.lastIndex, parent, disabled: false, disabledByParent: !!parent?.disabled,
+      tag, attrs: new Map(), spans: new Map(), start, openEnd,
+      close, end: close < 0 ? -1 : cursor, parent, disabled: false, disabledByParent: !!parent?.disabled,
     };
     if (tag === 'legend' && parent?.tag === 'fieldset' && !parent.firstLegend) {
       parent.firstLegend = node;
       node.disabledByParent = parent.disabledByParent;
     }
-    const offset = match.index + 1 + tag.length;
+    const offset = start + 1 + tag.length;
     for (const a of match[3]!.matchAll(/\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
       const key = a[1]!.toLowerCase();
       if (node.attrs.has(key)) throw new Error('HTML 属性重复：' + key);
