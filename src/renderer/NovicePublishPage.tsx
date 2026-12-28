@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { runGuardedAsyncAction } from './novice/guarded-action.js';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   studio,
   type CloudflareConfigView,
@@ -37,39 +38,13 @@ export interface GuardedPublishActionContext<T> {
   onSettled?: () => void;
 }
 
-/**
- * 同步防连点锁（busyRef）+ 单调序列防跨项目异步竞态（seqRef）+ 卸载保护（mountedRef）。
- * 仅在 finally 中精确匹配 `seqRef.current === seq` 时才释放锁与复位 UI 状态，
- * 确保切项目后旧异步请求结算不会误清当前项目的运行态。
- */
 export async function runGuardedPublishAction<T>(
   ctx: GuardedPublishActionContext<T>,
 ): Promise<T | null> {
-  if (ctx.busyRef.current) return null;
-  ctx.busyRef.current = true;
-  const seq = ++ctx.seqRef.current;
-  ctx.setActiveAction(ctx.action);
-  ctx.setError(null);
-  ctx.setNotice?.(null);
-  try {
-    const res = await ctx.run();
-    if (!ctx.mountedRef.current || ctx.seqRef.current !== seq) return null;
-    ctx.onSuccess(res);
-    return res;
-  } catch (err) {
-    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
-      ctx.setError(err instanceof Error ? err.message : String(err));
-    }
-    return null;
-  } finally {
-    if (ctx.seqRef.current === seq) {
-      ctx.busyRef.current = false;
-      if (ctx.mountedRef.current) {
-        ctx.setActiveAction('idle');
-        ctx.onSettled?.();
-      }
-    }
-  }
+  return runGuardedAsyncAction({
+    ...ctx,
+    setBusy: (busy) => ctx.setActiveAction(busy ? ctx.action : 'idle'),
+  });
 }
 
 function formatByteSize(bytes: number): string {
@@ -91,9 +66,9 @@ export interface NovicePublishPageProps {
 }
 
 /**
- * 新手受控发布工作台（AISS-N4B）：
- * 严格正交于本地代码保存与双轨验收，统一串联 Pre-flight 检查、地区合规分流指引、
- * Cloudflare Pages 加密凭证与二次确认部署、纯静态 ZIP 导出保底、真实三态 DNS 探测与四维回退。
+ * 新手发布网站（AISS-N4B）：
+ * 独立于本地代码保存与双轨验收，统一串联 发布前体检 检查、地区合规分流指引、
+ * Cloudflare Pages 加密凭证与二次确认部署、导出 ZIP保底、真实三态 DNS 探测与四维回退。
  */
 export function NovicePublishPage({
   projectId,
@@ -204,7 +179,7 @@ export function NovicePublishPage({
     disclosureAccepted;
   const canDeployCloudflare = cfDeployEligible && !busy;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -218,7 +193,7 @@ export function NovicePublishPage({
     }
   }, [cfDeployEligible, showCfConfirm]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     seqRef.current += 1;
     busyRef.current = false;
     setActiveAction('idle');
@@ -262,8 +237,8 @@ export function NovicePublishPage({
         setState(res.state);
         setNotice(
           res.preflight.status === 'ready'
-            ? 'Pre-flight 8 项检查全部通过，现在可以安全执行受控发布或静态 ZIP 导出。'
-            : `Pre-flight 检出 ${res.preflight.blockingReasons.length} 项阻断问题，请按下方建议处理后重试。`,
+            ? '8 项检查全部通过。可以选择在线发布或导出网站压缩包。'
+            : `发布前体检发现 ${res.preflight.blockingReasons.length} 项待解决的问题，请按下方建议处理后重试。`,
         );
       },
     });
@@ -354,7 +329,7 @@ export function NovicePublishPage({
         setLastDeployResult(res);
         setCfConfirmation(null);
         setCfConfirmChecked(false);
-        setNotice(`已受控部署至 Cloudflare Pages 并打标 ${res.release.releaseTag}。`);
+        setNotice(`网站已发布到 Cloudflare Pages，版本号为 ${res.release.releaseTag}。`);
       },
     });
   };
@@ -374,10 +349,10 @@ export function NovicePublishPage({
         setState(res.state);
         setLastZipResult(res);
         if (res.cancelled) {
-          setNotice('你取消了静态 ZIP 导出，未写入文件，也未创建发布 Tag。');
+          setNotice('你取消了 ZIP 导出，未写入文件，也未创建发布版本号。');
         } else if (res.archive && res.release) {
           setNotice(
-            `已安全导出纯静态站点压缩包 ${res.archive.archiveName} 并打标 ${res.release.releaseTag}。`,
+            `已安全导出网站压缩包 ${res.archive.archiveName}，版本号为 ${res.release.releaseTag}。`,
           );
         }
       },
@@ -429,7 +404,7 @@ export function NovicePublishPage({
         }),
       onSuccess: (res) => {
         setState(res.state);
-        setNotice(`DNS 真实探测完成：${res.probe.stateBadge}`);
+        setNotice(`域名检查完成：${res.probe.stateBadge}`);
       },
     });
   };
@@ -463,12 +438,12 @@ export function NovicePublishPage({
   // 空态：未打开项目（严格零手填路径输入框）
   if (!effectiveProjectId) {
     return (
-      <main className="main" data-testid="publish-no-project" aria-label="受控发布工作台">
-        <h1>受控发布与域名上线（N4）</h1>
+      <main className="main" data-testid="publish-no-project" aria-label="发布网站">
+        <h1>发布网站与设置域名</h1>
         <section className="box stack">
-          <strong>请先选择一个已完成双轨验收的建站项目</strong>
+          <strong>请先选择一个已通过自动检查和人工确认的建站项目</strong>
           <p className="muted">
-            为保障电脑安全，工作台不提供手动输入本地路径的输入框；请通过系统文件夹选择框打开你的项目。
+            请用系统窗口选择网站所在的文件夹。
           </p>
           <div className="row">
             <button
@@ -491,12 +466,12 @@ export function NovicePublishPage({
   );
 
   return (
-    <main className="main" data-testid="novice-publish-page" aria-label="受控发布工作台">
+    <main className="main" data-testid="novice-publish-page" aria-label="发布网站">
       <div className="row sb">
         <div>
-          <h1>受控发布与域名上线（N4）</h1>
+          <h1>发布网站与设置域名</h1>
           <p className="muted">
-            生产发布与本地保存严格正交：所有外网部署均需先通过双轨验收、Pre-flight 检查、外发说明与显式二次确认。
+            保存在电脑上不会让网站上线。先完成验收和发布前体检，再阅读外发说明，最后确认上传。
           </p>
         </div>
         <div className="row">
@@ -550,7 +525,7 @@ export function NovicePublishPage({
 
       {loading && !state && (
         <section className="box" data-testid="publish-loading">
-          <p className="muted">正在加载项目发布状态与门禁信息…</p>
+          <p className="muted">正在查看发布条件…</p>
         </section>
       )}
 
@@ -561,13 +536,13 @@ export function NovicePublishPage({
             <section className="box wbox stack" data-testid="publish-gate-locked">
               <div className="row sb">
                 <div className="grow">
-                  <strong>发布门禁当前处于锁定状态</strong>
+                  <strong>暂时不能上线或导出</strong>
                   <p className="muted">
                     {state.specSyncRequired
-                      ? '冻结需求规格已更新，请先返回站点 Demo 工作台按最新规格同步并重新完成双轨验收。'
+                      ? '需求已更新。请返回 Demo 工作台更新网站，再重新验收。'
                       : state.demoStage !== 'demo_3_candidate'
-                      ? '当前站点尚未进入「Demo 3：全功能发布候选稿」阶段，不能执行正式上线或静态发布包导出。'
-                      : '当前项目的双轨阶段验收（机器自动检查 + 4 项业务体验确认）尚未全部解锁，系统已强制锁定部署与导出按钮。'}
+                      ? '请先在 Demo 工作台完成第 3 版网站。'
+                      : '请先通过自动检查，并亲自确认 4 项使用体验。'}
                   </p>
                 </div>
                 <button
@@ -575,7 +550,7 @@ export function NovicePublishPage({
                   data-testid="publish-locked-back-to-demo"
                   onClick={() => onBackToDemo(effectiveProjectId)}
                 >
-                  返回站点 Demo 工作台完成双轨验收
+                  返回站点 Demo 工作台完成验收
                 </button>
               </div>
             </section>
@@ -583,12 +558,12 @@ export function NovicePublishPage({
             <section className="box novice-banner-ready" data-testid="publish-gate-unlocked">
               <div className="row sb">
                 <div>
-                  <strong>双轨验收已解锁（Demo 3 候选稿就绪）</strong>
+                  <strong>第 3 版网站已通过验收</strong>
                   <p className="muted">
-                    请先运行下方 Pre-flight 发布前检查，确认 8 项检查全绿后再选择 Cloudflare Pages 边缘部署或纯静态 ZIP 导出。
+                    请先做发布前体检。8 项都通过后，可选择在线发布或下载网站压缩包。
                   </p>
                 </div>
-                <span className="tag ok">双轨门禁已通过</span>
+                <span className="tag ok">验收通过</span>
               </div>
             </section>
           )}
@@ -598,9 +573,9 @@ export function NovicePublishPage({
             <section className="box wbox" data-testid="publish-disclosure-required">
               <div className="row sb">
                 <div className="grow">
-                  <strong>尚未确认外发说明，外网部署与在线探测已暂停</strong>
+                  <strong>在线操作前，请确认外发说明</strong>
                   <p className="muted">
-                    向 Cloudflare Pages 上传站点静态产物、校验远端凭证或发起公网 DNS/HTTPS 探测前，请先阅读并确认外发说明。本地纯静态 ZIP 导出不受影响。
+                    上传网站、在线验证账号和检查域名都会连接外网。你仍可在本机导出 ZIP 压缩包。
                   </p>
                 </div>
                 <button
@@ -614,7 +589,7 @@ export function NovicePublishPage({
             </section>
           )}
 
-          {/* 1. Pre-flight 与地区合规分流 */}
+          {/* 1. 发布前体检 与地区合规分流 */}
           <PublishPreflightCard
             preflight={state.lastPreflight}
             complianceGuide={state.complianceGuide}
@@ -623,12 +598,12 @@ export function NovicePublishPage({
             onRunPreflight={handleRunPreflight}
           />
 
-          {/* 2. 双通道受控发布卡：Cloudflare Pages + 纯静态 ZIP 导出保底 */}
+          {/* 2. 发布方式卡：Cloudflare Pages + 导出 ZIP保底 */}
           <section className="box stack" data-testid="publish-channels-card">
             <div>
-              <h2>双通道受控发布：Cloudflare Pages 边缘托管 与 纯静态 ZIP 保底导出</h2>
+              <h2>选择发布方式</h2>
               <p className="muted">
-                Cloudflare Pages 凭证仅经系统安全钥匙串加密保存在本机应用数据目录，绝不写入项目文件夹或 Git 历史；也可随时导出零外链纯静态 ZIP 包自行托管。
+                Cloudflare 的访问令牌只在本机加密保存，不会写入项目文件或版本历史。
               </p>
             </div>
 
@@ -636,7 +611,7 @@ export function NovicePublishPage({
               {/* 左侧：Cloudflare Pages 凭证配置与受控部署 */}
               <article className="publish-channel-panel stack" data-testid="publish-cf-config-section">
                 <div className="row sb">
-                  <h3>方案 A：Cloudflare Pages 边缘托管（默认）</h3>
+                  <h3>方案 A：用 Cloudflare Pages 在线发布</h3>
                   <span
                     className={state.cloudflareConfig.available ? 'tag ok' : 'tag'}
                     data-testid="publish-cf-config-status"
@@ -770,18 +745,18 @@ export function NovicePublishPage({
                   </button>
                   {!canDeployCloudflare && (
                     <p className="muted">
-                      请先通过 Demo 3 双轨验收和发布前检查，确认外发说明，并保存可用的 Cloudflare 凭证。
+                      请先通过 Demo 3 验收和发布前检查，确认外发说明，并保存可用的 Cloudflare 凭证。
                     </p>
                   )}
 
                   {showCfConfirm && cfDeployEligible && (
                     <div className="box wbox stack" data-testid="publish-cf-confirm-panel">
-                      <strong>二次确认：即将向公网 Cloudflare Pages 上传站点静态产物</strong>
+                      <strong>二次确认：即将向公网 Cloudflare Pages 上传网站文件</strong>
                       <p className="muted">
                         账户 ID <code data-testid="publish-cf-confirm-account">{cfConfirmation.expectedAccountId}</code>
                         {' · '}目标项目 <code data-testid="publish-cf-confirm-target">{cfConfirmation.expectedProjectName}</code>
                         {' · '}待发布版本 <code data-testid="publish-cf-confirm-version">{cfConfirmation.expectedCommitSha.slice(0, 7)}</code>
-                        。发布完成后会自动在当前干净版本创建递增 <code>release-v*</code> Git 保存点。
+                        。发布后会自动记下版本号，方便以后恢复。
                       </p>
                       <label className="row" htmlFor="publish-cf-confirm-checkbox" style={{ marginTop: 0 }}>
                         <input
@@ -792,7 +767,7 @@ export function NovicePublishPage({
                           disabled={busy}
                           onChange={(e) => setCfConfirmChecked(e.target.checked)}
                         />
-                        <span>我已核对 Pre-flight 检查结果与合规说明，确认立即发布上线</span>
+                        <span>我已核对发布前体检结果与合规说明，确认立即发布上线</span>
                       </label>
                       <div className="row">
                         <button
@@ -823,7 +798,7 @@ export function NovicePublishPage({
                       <strong>Cloudflare Pages 部署成功</strong>
                       <div className="publish-dns-facts">
                         <div>
-                          发布 Tag：<code>{lastDeployResult.release.releaseTag}</code>
+                          发布版本号：<code>{lastDeployResult.release.releaseTag}</code>
                         </div>
                         <div>
                           提交版本：<code>{lastDeployResult.release.commitSha.slice(0, 7)}</code>
@@ -844,14 +819,14 @@ export function NovicePublishPage({
                 </div>
               </article>
 
-              {/* 右侧：纯静态 ZIP 导出保底方案 */}
+              {/* 右侧：导出 ZIP保底方案 */}
               <article className="publish-channel-panel stack" data-testid="publish-zip-section">
                 <div className="row sb">
-                  <h3>方案 B：纯静态网站 ZIP 包导出（离线保底）</h3>
+                  <h3>方案 B：导出网站压缩包（ZIP）</h3>
                   <span className="tag ok">免外部账号</span>
                 </div>
                 <p className="muted">
-                  从当前干净版本确定性打包全部静态网页资源（自动收敛本地预览横幅并补齐离线 404.html），由系统保存对话框选择项目外保存位置，可直接上传至任意对象存储或已备案境内主机。
+                  压缩包会去掉预览横幅，并带上找不到页面时的提示页（404.html）。请保存到项目文件夹外，再自行上传到国内已备案服务器或其他网站空间。
                 </p>
                 <div>
                   <button
@@ -861,39 +836,39 @@ export function NovicePublishPage({
                     disabled={!canExportZip}
                     onClick={() => void handleExportStaticZip()}
                   >
-                    {activeAction === 'export_zip' ? '正在打包导出静态 ZIP…' : '导出纯静态网站 ZIP 包'}
+                    {activeAction === 'export_zip' ? '正在打包网站文件…' : '导出网站压缩包（ZIP）'}
                   </button>
                   {!canExportZip && (
                     <p className="muted">
-                      需先满足 Demo 3 双轨验收已解锁且 Pre-flight 8 项检查全部通过。
+                      请先完成 Demo 3 验收和全部 8 项发布前检查。
                     </p>
                   )}
                 </div>
 
                 {lastZipResult?.cancelled && (
                   <p className="muted" data-testid="publish-zip-cancelled">
-                    已取消导出：未向磁盘写入压缩包，也未新增 Git 发布 Tag。
+                    已取消导出：未向磁盘写入压缩包，也未新增 发布版本号。
                   </p>
                 )}
 
                 {lastZipResult && !lastZipResult.cancelled && lastZipResult.archive && lastZipResult.release && (
                   <div className="box novice-banner-ready stack" data-testid="publish-zip-result">
-                    <strong>静态发布包导出成功</strong>
+                    <strong>网站压缩包已导出</strong>
                     <div className="publish-dns-facts">
                       <div>
                         压缩包文件名：<code data-testid="publish-zip-archive-name">{lastZipResult.archive.archiveName}</code>
                       </div>
                       <div>
-                        发布 Tag：<code data-testid="publish-zip-release-tag">{lastZipResult.release.releaseTag}</code>
+                        发布版本号：<code data-testid="publish-zip-release-tag">{lastZipResult.release.releaseTag}</code>
                       </div>
                       <div>
-                        打包条目：{lastZipResult.archive.entryCount} 个文件（{formatByteSize(lastZipResult.archive.byteSize)}）
+                        压缩包内容：{lastZipResult.archive.entryCount} 个文件（{formatByteSize(lastZipResult.archive.byteSize)}）
                       </div>
                       <div>
-                        整包 SHA-256 前缀：<code>{lastZipResult.archive.sha256.slice(0, 16)}</code>
+                        文件校验码（前 16 位）：<code>{lastZipResult.archive.sha256.slice(0, 16)}</code>
                       </div>
                       <div>
-                        404 兜底页：{lastZipResult.archive.generated404Page ? '已自动生成零外链离线 404.html' : '已打包项目现有 404.html'}
+                        找不到页面时的提示页：{lastZipResult.archive.generated404Page ? '已自动生成提示页（404.html）' : '已打包项目现有 404.html'}
                       </div>
                     </div>
                   </div>
@@ -917,7 +892,7 @@ export function NovicePublishPage({
             onOpenDisclosure={onOpenDisclosure}
           />
 
-          {/* 4. 四维回退分类说明与历史发布回滚 */}
+          {/* 4. 撤回说明与历史发布回滚 */}
           <RevertTaxonomyCard
             revertTaxonomy={state.revertTaxonomy}
             releases={state.releases}

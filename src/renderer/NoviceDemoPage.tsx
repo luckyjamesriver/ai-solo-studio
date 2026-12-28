@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
+import { runGuardedAsyncAction } from './novice/guarded-action.js';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import {
   studio,
   type AnnotationBoundingBox,
@@ -99,37 +100,10 @@ export interface GuardedDemoActionContext<T> {
   onSettled?: () => void;
 }
 
-/**
- * 同步防连点锁（busyRef）+ 单调序列防过期覆盖（seqRef）+ 卸载保护（mountedRef）。
- * 当外部切换项目使 seqRef 前进时，被取代的旧异步请求结算后不会误清新项目的 busyRef 与 UI 态。
- */
 export async function runGuardedDemoAction<T>(
   ctx: GuardedDemoActionContext<T>,
 ): Promise<T | null> {
-  if (ctx.busyRef.current) return null;
-  ctx.busyRef.current = true;
-  const seq = ++ctx.seqRef.current;
-  ctx.setBusy(true);
-  ctx.setError(null);
-  try {
-    const res = await ctx.run();
-    if (!ctx.mountedRef.current || ctx.seqRef.current !== seq) return null;
-    ctx.onSuccess(res);
-    return res;
-  } catch (err) {
-    if (ctx.mountedRef.current && ctx.seqRef.current === seq) {
-      ctx.setError(err instanceof Error ? err.message : String(err));
-    }
-    return null;
-  } finally {
-    if (ctx.seqRef.current === seq) {
-      ctx.busyRef.current = false;
-      if (ctx.mountedRef.current) {
-        ctx.setBusy(false);
-        ctx.onSettled?.();
-      }
-    }
-  }
+  return runGuardedAsyncAction(ctx);
 }
 
 export function resolveNextAdvanceStage(currentStage: DemoStage | null): {
@@ -229,7 +203,7 @@ export function NoviceDemoPage({
   const seqRef = useRef(0);
   const busyRef = useRef(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -313,7 +287,8 @@ export function NoviceDemoPage({
     [],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    seqRef.current += 1;
     if (initialState) {
       busyRef.current = false;
       setBusy(false);
@@ -322,7 +297,6 @@ export function NoviceDemoPage({
       setLoading(false);
       return;
     }
-    seqRef.current += 1;
     busyRef.current = false;
     setBusy(false);
     setActiveAction('idle');

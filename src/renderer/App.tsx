@@ -4,7 +4,7 @@ import { EnvOnboarding } from './EnvOnboarding.js';
 import { NoviceDemoPage } from './NoviceDemoPage.js';
 import { NovicePublishPage } from './NovicePublishPage.js';
 import { NoviceSetupPage } from './NoviceSetupPage.js';
-import { NoviceWizardPage, type WizardStepNumber } from './NoviceWizardPage.js';
+import { NoviceWizardPage, type WizardLeaveGuard, type WizardStepNumber } from './NoviceWizardPage.js';
 import { ProjectBoard, type ProjectBoardTab } from './ProjectBoard.js';
 import { Disclosure, SettingsPage, type SettingsTab } from './SettingsPage.js';
 import { Sidebar, type SidebarActive } from './Sidebar.js';
@@ -69,6 +69,11 @@ export function App() {
   const [entryMode, setEntryMode] = useState<EntryMode>('novice');
   const [entryModeBusy, setEntryModeBusy] = useState(false);
 
+  const leaveGuardRef = useRef<WizardLeaveGuard>(null);
+  const requestLeave: WizardLeaveGuard = (leave) => {
+    if (leaveGuardRef.current) leaveGuardRef.current(leave);
+    else leave();
+  };
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef<Record<string, number>>({});
   const aiSettingsSeqRef = useRef(0);
@@ -595,23 +600,23 @@ export function App() {
         needsDecisionCount={workbench.counts.needsDecision}
         hasAbnormalDecision={workbench.needsDecision.some((x) => x.isAbnormal)}
         onToggleCollapse={() => setCollapsed((c) => !c)}
-        onSelectWorkbench={() => {
+        onSelectWorkbench={() => requestLeave(() => {
           navigate({ kind: 'workbench' });
           refreshWorkbench();
-        }}
-        onSelectNoviceSetup={() => {
+        })}
+        onSelectNoviceSetup={() => requestLeave(() => {
           navigate({ kind: 'novice_setup' });
-        }}
-        onSelectNoviceWizard={() => openNoviceWizard()}
-        onSelectNoviceDemo={() => openNoviceDemo()}
-        onSelectNovicePublish={() => openNovicePublish()}
-        onSelectProject={(id) => selectProject(id, 'tasks')}
-        onOpenProject={() => handleOpenResult(studio().chooseProject())}
-        onSelectSettings={() => {
+        })}
+        onSelectNoviceWizard={() => requestLeave(() => openNoviceWizard())}
+        onSelectNoviceDemo={() => requestLeave(() => openNoviceDemo())}
+        onSelectNovicePublish={() => requestLeave(() => openNovicePublish())}
+        onSelectProject={(id) => requestLeave(() => selectProject(id, 'tasks'))}
+        onOpenProject={() => requestLeave(() => handleOpenResult(studio().chooseProject()))}
+        onSelectSettings={() => requestLeave(() => {
           navigate({ kind: 'settings', tab: 'ai' });
           refreshEnv();
           refreshAiSettings();
-        }}
+        })}
       />
 
       <div className="main-scroll">
@@ -633,7 +638,7 @@ export function App() {
                 data-testid="entry-mode-novice"
                 aria-pressed={entryMode === 'novice'}
                 disabled={entryModeBusy}
-                onClick={() => void handleSwitchEntryMode('novice')}
+                onClick={() => requestLeave(() => void handleSwitchEntryMode('novice'))}
               >
                 新手模式
               </button>
@@ -643,7 +648,7 @@ export function App() {
                 data-testid="entry-mode-pro"
                 aria-pressed={entryMode === 'pro'}
                 disabled={entryModeBusy}
-                onClick={() => void handleSwitchEntryMode('pro')}
+                onClick={() => requestLeave(() => void handleSwitchEntryMode('pro'))}
               >
                 专业工作台
               </button>
@@ -688,6 +693,8 @@ export function App() {
 
         {screen.kind === 'novice_wizard' && (
           <NoviceWizardPage
+            leaveGuardRef={leaveGuardRef}
+            switchingMode={entryModeBusy}
             projectId={screen.projectId}
             projects={workbench.projects}
             {...(screen.initialStep !== undefined ? { initialStep: screen.initialStep } : {})}

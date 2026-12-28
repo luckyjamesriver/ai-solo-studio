@@ -24,7 +24,7 @@ type PendingRollback =
   | { kind: 'edge_deployment'; deploymentId: string; releaseTag: string };
 
 /**
- * 四维回退分类说明与历史发布一键回滚卡（AISS-N4B）。
+ * 撤回说明与历史发布一键回滚卡（AISS-N4B）。
  * 清晰区分代码 Tag 回退、边缘托管回滚、数据备份恢复与不可自动撤销的外部业务行为。
  */
 export function RevertTaxonomyCard({
@@ -104,13 +104,13 @@ export function RevertTaxonomyCard({
   return (
     <section className="box stack" data-testid="publish-revert-card">
       <div>
-        <h2>多维回退机制与发布历史</h2>
+        <h2>发布后哪些能撤回、哪些不能撤回</h2>
         <p className="muted">
-          明确区分四类回退边界，绝不混淆本地代码恢复、云端托管回滚与不可自动撤销的外部业务行为。
+          恢复电脑上的文件不会改变线上网站。恢复线上版本也不能撤回已发出的邮件。
         </p>
       </div>
 
-      {/* 1. 四维回退分类说明 */}
+      {/* 1. 撤回说明 */}
       <div className="publish-taxonomy-grid" data-testid="publish-revert-taxonomy">
         {revertTaxonomy.map((entry) => (
           <article
@@ -144,7 +144,7 @@ export function RevertTaxonomyCard({
           {lastRollbackResult.kind === 'code_tag' ? (
             <>
               <strong>
-                已完成代码版本无损回退至 <code>{lastRollbackResult.releaseTag}</code>
+                本地文件已恢复到 <code>{lastRollbackResult.releaseTag}</code>
               </strong>
               <p className="muted">
                 目标保存点：<code>{lastRollbackResult.targetCommitSha.slice(0, 7)}</code> · 新保存点：
@@ -153,7 +153,7 @@ export function RevertTaxonomyCard({
                 </code>
               </p>
               <p className="muted">
-                已自动重置机器验收状态并重新锁定发布；如需再次上线，请返回站点 Demo 工作台重新运行双轨验收。
+                已自动重置机器验收状态并重新锁定发布；如需再次上线，请返回站点 Demo 工作台重新完成验收。
               </p>
             </>
           ) : (
@@ -163,7 +163,7 @@ export function RevertTaxonomyCard({
                 <code>{lastRollbackResult.deploymentId}</code>）
               </strong>
               <p className="muted">
-                当前激活边缘域名：<code>{lastRollbackResult.deploymentDomain}</code>（本地代码工作区保持不变）。
+                当前网站域名：<code>{lastRollbackResult.deploymentDomain}</code>（本地代码工作区保持不变）。
               </p>
             </>
           )}
@@ -224,7 +224,7 @@ export function RevertTaxonomyCard({
         <strong>历史发布记录（最新优先）</strong>
         {orderedReleases.length === 0 ? (
           <p className="muted" data-testid="publish-releases-empty">
-            暂无正式发布记录。完成 Pre-flight 检查后，经由 Cloudflare Pages 部署或纯静态 ZIP 导出，系统会自动在此登记不可变发布记录与 <code>release-v*</code> 保存点。
+            还没有发布记录。在线发布或导出 ZIP 后，这里会自动记下版本号（<code>release-v*</code>）。
           </p>
         ) : (
           <div className="stack" data-testid="publish-releases-list">
@@ -242,7 +242,7 @@ export function RevertTaxonomyCard({
                     <div className="row">
                       <span className="tag ok">{rel.releaseTag}</span>
                       <span className="tag">
-                        {isCf ? 'Cloudflare Pages 部署' : '纯静态 ZIP 导出'}
+                        {isCf ? 'Cloudflare Pages 部署' : '导出 ZIP'}
                       </span>
                       {isLatestEdge && <span className="tag ok">当前线上版本</span>}
                     </div>
@@ -253,7 +253,7 @@ export function RevertTaxonomyCard({
                       提交 <code>{rel.commitSha.slice(0, 7)}</code>
                     </span>
                     <span className="muted">
-                      产物指纹 <code>{rel.bundleSha256.slice(0, 12)}</code>
+                      文件校验码（前 12 位） <code>{rel.bundleSha256.slice(0, 12)}</code>
                     </span>
                     <span className="muted">{rel.bundleFileCount} 个文件</span>
                     {rel.exportArchiveName && (
@@ -287,7 +287,7 @@ export function RevertTaxonomyCard({
                         })
                       }
                     >
-                      {checkedCommitSha ? '代码回退至此 Tag' : '回退前请运行发布前检查'}
+                      {checkedCommitSha ? '将本地文件恢复到此版本' : '回退前请运行发布前检查'}
                     </button>
                     {isCf && rel.cloudflareDeploymentId && (
                       <button
@@ -303,7 +303,7 @@ export function RevertTaxonomyCard({
                           })
                         }
                       >
-                        回滚线上部署至此版
+                        将线上网站恢复到此版本
                       </button>
                     )}
                   </div>
