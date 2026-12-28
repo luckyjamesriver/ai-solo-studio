@@ -407,7 +407,7 @@ export class TaskController {
     if (this.active.size > 0 || this.ops.size > 0) return true;
     await this.ready();
     const tasks = await this.r().store.list();
-    return tasks.some((t) => t.state === 'running' || this.r().isBusy(t.id) || this.d().isRunning(t.id));
+    return tasks.some((t) => this.r().isLiveRunning(t) || this.r().isBusy(t.id) || this.d().isRunning(t.id));
   }
 
   /** 是否仍有任务在施工、讨论、Demo/发布流水线或保存/撤销/放弃等独占操作中（用于阻止关闭项目）。 */
@@ -422,7 +422,10 @@ export class TaskController {
     executors?: VerifiedExecutorOption[];
   }): Promise<TaskView> {
     const scripts = batch?.scripts ?? Object.keys(await detectScripts(this.o.repo)) as ('build' | 'test')[];
-    const running = this.active.has(t.id) || t.state === 'running';
+    const running = this.active.has(t.id) || this.r().isLiveRunning(t);
+    if (!running && t.state === 'running') {
+      t = { ...t, manualReview: { reason: '执行中断，未能保存结束状态，请重新打开项目核对。', at: t.updatedAt } };
+    }
     const stoppedOrFailed =
       ['stopped', 'timed_out', 'exec_failed'].includes(t.state) ||
       (t.state === 'reviewing' && !!t.exit && (t.exit.kind !== 'exited' || t.exit.code !== 0));

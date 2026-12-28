@@ -585,3 +585,48 @@ describe('R2 批注恢复', () => {
     expect((await ctl.listTasksRaw()).map(t => t.id)).toEqual([(await ctl.demoGetState()).annotations[0]!.linkedTaskId]);
   });
 });
+
+describe('R2 运行中断', () => {
+  it.each(['once', 'persistent', 'stuck'])('P1-9 异步写盘失败唤醒未闭流执行体并清理运行态 %s', async mode => {
+    const { ctl } = await project();
+    await ctl.list();
+    const runner = ctl['r']();
+    const ch = new Channel<import('../src/core/executor/types.js').ExecutorEvent>();
+    const stop = vi.fn(async () => { if (mode === 'stuck') await new Promise<void>(() => {}); });
+    vi.spyOn(FakeExecutor.prototype, 'start').mockImplementation(() => {
+      ch.push({ type: 'message', text: '待落盘' });
+      return { events: ch, stop, respond: async () => {} };
+    });
+    const t = await runner.create('失败收尾');
+    await runner.setPlan(t.id, { goal: '检查', inScope: [], outOfScope: [], risks: [], irreversible: [], criteria: [] });
+    await runner.approve(t.id);
+    const save = runner.store.save.bind(runner.store);
+    let failed = false;
+    vi.spyOn(runner.store, 'save').mockImplementation(async (task, opts) => {
+      if ((!failed && task.timeline.some(e => e.text === '待落盘')) || (failed && mode === 'persistent')) {
+        failed = true;
+        throw new Error('W2_STORAGE_ERROR');
+      }
+      return save(task, opts);
+    });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('hung')), 3000); });
+      await expect(Promise.race([runner.start(t.id), deadline])).rejects.toThrow('W2_STORAGE_ERROR');
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(await ctl.hasRunningTasks()).toBe(false);
+      expect((await ctl.list()).tasks[0]?.running).toBe(false);
+      const disk = await runner.store.get(t.id);
+      if (mode === 'persistent') {
+        expect(await runner.inspectTask(disk!)).toEqual({ kind: 'run_interrupted' });
+      } else {
+        if (mode === 'stuck') expect(disk?.manualReview?.reason).toContain('停止');
+        expect(disk?.state).not.toBe('running');
+        expect(disk?.timeline.some(e => e.text === '待落盘')).toBe(true);
+      }
+    } finally {
+      clearTimeout(timer);
+      ch.close();
+    }
+  });
+});
