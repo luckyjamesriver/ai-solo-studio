@@ -497,6 +497,24 @@ export class SiteContentStore {
     return existing ? structuredClone(existing.value) : null;
   }
 
+  /**
+   * R6-04：严格只读获取工作区视图（当 site-content 记录尚未创建时仅在内存中构造 revision=0 的默认视图，对持久化层严格零写入）。
+   */
+  async peekWorkspace(now: Date = new Date()): Promise<SiteContentWorkspaceView> {
+    return this.gate.run(async () => {
+      const store = await this.getRecordStore();
+      const existing = await store.repo(SITE_CONTENT_COLLECTION).get(this.recordId);
+      if (existing) {
+        return this.toWorkspaceView(existing);
+      }
+      return this.toWorkspaceView({
+        id: this.recordId,
+        value: createInitialSiteContentRecord(now),
+        revision: 0,
+      });
+    });
+  }
+
   async getWorkspace(now: Date = new Date()): Promise<SiteContentWorkspaceView> {
     return this.gate.run(async () => {
       const { stored } = await this.loadOrCreateLocked(now);
@@ -1389,8 +1407,10 @@ export class SiteContentStore {
     now: Date = new Date(),
   ): Promise<SiteContentWorkspaceView> {
     return this.gate.runTracked(async () => {
-      const { store, stored } = await this.loadOrCreateLocked(now);
-      if (input.expectedRevision !== undefined && stored.revision !== input.expectedRevision) {
+      const store = await this.getRecordStore();
+      const existing = await store.repo(SITE_CONTENT_COLLECTION).get(this.recordId);
+      const currentRevision = existing ? existing.revision : 0;
+      if (input.expectedRevision !== undefined && currentRevision !== input.expectedRevision) {
         throw new Error(
           input.conflictHintMessage ??
             '站点页面内容或样式在预览后已发生新的修改；已保留你的最新修改，请重新生成试排预览后再操作。',
@@ -1399,12 +1419,12 @@ export class SiteContentStore {
               SITE_CONTENT_COLLECTION.name,
               this.recordId,
               input.expectedRevision,
-              stored.revision,
+              currentRevision,
             ),
           },
         );
       }
-      const cur = stored.value;
+      const cur = existing ? existing.value : createInitialSiteContentRecord(now);
       const iso = now.toISOString();
 
       const nextLayout = input.layoutVariant
@@ -1487,7 +1507,7 @@ export class SiteContentStore {
         historySnapshots: pushSnapshot(cur.historySnapshots, prevSnap),
         updatedAt: iso,
       };
-      const saved = await this.commitLocked(store, stored.revision, next, 'site_content_layout_actions');
+      const saved = await this.commitLocked(store, currentRevision, next, 'site_content_layout_actions');
       await this.notifyKeyFactChanged('更新了站点布局结构或行动按钮落点');
       return this.toWorkspaceView(saved);
     });

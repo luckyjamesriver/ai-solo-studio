@@ -48,6 +48,7 @@ import {
   InspirationGlobalMutationInputSchema,
   InspirationProjectMutationInputSchema,
   ProjectInspirationRecordSchema,
+  ToolAuditOverflowPageSchema,
   TrialUpgradePinnedResourceOptionsSchema,
   type AestheticDimension,
   type AestheticPreferenceRule,
@@ -64,6 +65,7 @@ import {
   type ProjectInspirationRecord,
   type SerendipityFragment,
   type ToolAuditFinding,
+  type ToolAuditOverflowPage,
 } from './inspiration-schema.js';
 
 const GLOBAL_INSPIRATION_RECORD_ID = 'global-inspiration-library-v3';
@@ -75,6 +77,15 @@ export const PROJECT_INSPIRATION_COLLECTION: CollectionDef<ProjectInspirationRec
   schemaVersion: 1,
   schema: ProjectInspirationRecordSchema,
 };
+
+export const PROJECT_INSPIRATION_AUDIT_OVERFLOW_COLLECTION: CollectionDef<ToolAuditOverflowPage> = {
+  name: 'site-inspiration-audit-overflow',
+  schemaVersion: 1,
+  schema: ToolAuditOverflowPageSchema,
+};
+
+const MAX_INLINE_AUDIT_FINDINGS = 2000;
+const MAX_OVERFLOW_AUDIT_PAGES = 250;
 
 const DEFAULT_PROJECT_INSPIRATION_ID = 'site-inspiration';
 const PROJECT_INSPIRATION_RUN_ID = 'novice-site-inspiration';
@@ -1775,7 +1786,7 @@ export class ProjectInspirationStore {
   ): Promise<ProjectInspirationView> {
     const [globalView, contentWs] = await Promise.all([
       this.globalStore.getView(category, now),
-      this.siteContentStore.getWorkspace(now),
+      this.siteContentStore.peekWorkspace(now),
     ]);
     // M03：按偏好语义键去重合并全局偏好、项目偏好与仅当次（this_time）内存偏好，杜绝 all_projects 重复加权
     const dedupMap = new Map<string, AestheticPreferenceRule>();
@@ -1970,7 +1981,7 @@ export class ProjectInspirationStore {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const [globalLib, contentWs] = await Promise.all([
         this.globalStore.readLibrary(now),
-        this.siteContentStore.getWorkspace(now),
+        this.siteContentStore.peekWorkspace(now),
       ]);
       const cand = opts.candidateId
         ? globalLib.candidates.find((c) => c.id === opts.candidateId) ?? null
@@ -2052,7 +2063,7 @@ export class ProjectInspirationStore {
         const { store, stored } = await this.loadOrCreateLocked(now);
         const [globalLib, contentWs] = await Promise.all([
           this.globalStore.readLibrary(now),
-          this.siteContentStore.getWorkspace(now),
+          this.siteContentStore.peekWorkspace(now),
         ]);
         const cur = stored.value;
         const cand = opts.candidateId
@@ -2311,7 +2322,7 @@ export class ProjectInspirationStore {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const [globalLib, contentWs] = await Promise.all([
         this.globalStore.readLibrary(now),
-        this.siteContentStore.getWorkspace(now),
+        this.siteContentStore.peekWorkspace(now),
       ]);
       const cand = globalLib.candidates.find((c) => c.id === opts.candidateId);
       if (!cand) throw new Error(`找不到参考截图条目：${opts.candidateId}`);
@@ -2368,7 +2379,7 @@ export class ProjectInspirationStore {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const [globalLib, contentWs] = await Promise.all([
         this.globalStore.readLibrary(now),
-        this.siteContentStore.getWorkspace(now),
+        this.siteContentStore.peekWorkspace(now),
       ]);
 
       if (opts.candidateId) {
@@ -2533,28 +2544,74 @@ export class ProjectInspirationStore {
       const staticInfos = staticFindings.filter((f) => f.severity !== 'warn');
       const allWarnFindings = [...preAuditWarns, ...browserWarns, ...staticWarns];
       const allInfoFindings = [...browserInfos, ...staticInfos];
-      const allFindingsCount = allWarnFindings.length + allInfoFindings.length;
+      const allOrderedFindings = [...allWarnFindings, ...allInfoFindings];
+      const allFindingsCount = allOrderedFindings.length;
       const totalWarnCount = allWarnFindings.length;
-      // M05：保留完整告警（浏览器告警优先置于静态告警之前，持久化上限 2000 条，绝不在 50 条处截断丢弃真实告警），空首页/零规则/零样本一律失败关闭！
-      const findings = [...allWarnFindings, ...allInfoFindings].slice(0, 2000);
-      const truncatedSuffix =
-        allFindingsCount > findings.length
-          ? `（共检查 ${allFindingsCount} 项，已优先完整保留告警共 ${findings.length} 项）`
-          : '';
+      const trialId = makeInspirationId('trial-p3');
+      const iso = now.toISOString();
+
+      // R6-02：完整结果与试排内联摘要分离——内联保留前 2000 条，超出部分按每页 2000 条完整持久化至独立溢出集合供按需分页读取，绝不虚报完整性或静默丢失第 2001+ 条告警！
+      const findings = allOrderedFindings.slice(0, MAX_INLINE_AUDIT_FINDINGS);
+      const overflowAuditPageIds: string[] = [];
+      let unarchivedCount = 0;
+      if (allFindingsCount > MAX_INLINE_AUDIT_FINDINGS) {
+        const remaining = allOrderedFindings.slice(MAX_INLINE_AUDIT_FINDINGS);
+        const neededPages = Math.ceil(remaining.length / MAX_INLINE_AUDIT_FINDINGS);
+        const persistedPages = Math.min(neededPages, MAX_OVERFLOW_AUDIT_PAGES);
+        const overflowRepo = store.repo(PROJECT_INSPIRATION_AUDIT_OVERFLOW_COLLECTION);
+        for (let pIdx = 0; pIdx < persistedPages; pIdx++) {
+          const chunk = remaining.slice(
+            pIdx * MAX_INLINE_AUDIT_FINDINGS,
+            (pIdx + 1) * MAX_INLINE_AUDIT_FINDINGS,
+          );
+          const pageId = `${trialId}-page-${pIdx + 1}`;
+          const committedPage = await overflowRepo.commit(
+            pageId,
+            {
+              runId: PROJECT_INSPIRATION_RUN_ID,
+              attemptId: RecordStore.newAttemptId(),
+              expectedRevision: 0,
+              note: 'project_inspiration_audit_overflow_page',
+            },
+            {
+              schemaVersion: 1,
+              trialId,
+              pageIndex: pIdx + 1,
+              totalPages: persistedPages,
+              totalFindingsCount: allFindingsCount,
+              totalWarnCount,
+              findings: chunk,
+              createdAt: iso,
+            },
+          );
+          if (!committedPage.ok) {
+            throw new Error(`持久化完整审查溢出页失败：${pageId}`);
+          }
+          overflowAuditPageIds.push(pageId);
+        }
+        const archivedTotal = MAX_INLINE_AUDIT_FINDINGS + persistedPages * MAX_INLINE_AUDIT_FINDINGS;
+        unarchivedCount = Math.max(0, allFindingsCount - archivedTotal);
+      }
+
+      const paginationNote =
+        unarchivedCount > 0
+          ? `（超出归档容量上限，内联与分页共保存 ${allFindingsCount - unarchivedCount} 项，尚有 ${unarchivedCount} 项未保留，按未完成降级，请分段修复后重检）`
+          : overflowAuditPageIds.length > 0
+            ? `（内联摘要展示前 ${findings.length} 项，其余 ${allFindingsCount - findings.length} 项已完整分页归档至 ${overflowAuditPageIds.length} 个溢出页，零告警丢失）`
+            : '';
       const baseStyle = structuredClone(contentWs.record.styleOverrides);
       const contrast = measureContrastRatio(
         baseStyle.customPalette?.background ?? '#FFFFFF',
         baseStyle.customPalette?.text ?? '#1F2328',
       );
-      const iso = now.toISOString();
       const modeDesc =
         hasDiskIndexHtml && this.inspectSiteInRealBrowser
           ? '确定性静态规则 + Chromium 真实浏览器 320/390/768/1440 四视口渲染核验'
           : '确定性静态规则扫描';
-      const auditPassed = totalWarnCount === 0 && hasSufficientEvidence;
+      const auditPassed = totalWarnCount === 0 && hasSufficientEvidence && unarchivedCount === 0;
 
       const trial: DigestTrialRecord = {
-        id: makeInspirationId('trial-p3'),
+        id: trialId,
         pipelineKind: 'approved_tool_check',
         recommendationOrigin: 'local_rule',
         sourceCandidateIds: opts.candidateId ? [opts.candidateId] : ['local-tool-responsive-readability'],
@@ -2564,8 +2621,8 @@ export class ProjectInspirationStore {
         summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：${modeDesc}，共核验 ${allFindingsCount} 项（告警 ${totalWarnCount} 项）`,
         preservedFactsNote: '只读测试副本体检，对正式站点文件与经营内容零修改。',
         changedFactsNote: !auditPassed
-          ? `发现 ${totalWarnCount} 项窄屏溢出、可读对比度或检查证据不足问题${truncatedSuffix}`
-          : `全部 ${allFindingsCount} 项有效检查均符合窄屏与可读对比度要求${truncatedSuffix}`,
+          ? `发现 ${totalWarnCount} 项窄屏溢出、可读对比度或检查证据不足问题${paginationNote}`.slice(0, 300)
+          : `全部 ${allFindingsCount} 项有效检查均符合窄屏与可读对比度要求${paginationNote}`.slice(0, 300),
         tradeoffCostNote: '本机受控只读执行，零外部命令、零网络外发。',
         beforeStyle: baseStyle,
         afterStyle: baseStyle,
@@ -2575,7 +2632,13 @@ export class ProjectInspirationStore {
         mobileCheckPassed: auditPassed,
         contrastRatioMeasured: contrast,
         lockIntegrityPassed: true,
-        regressionBlockReason: null,
+        regressionBlockReason:
+          unarchivedCount > 0
+            ? `检查结果超出容量上限，尚有 ${unarchivedCount} 项未保留，按检查未完成阻断。`
+            : null,
+        totalAuditFindingsCount: allFindingsCount,
+        totalAuditWarnCount: totalWarnCount,
+        ...(overflowAuditPageIds.length > 0 ? { overflowAuditPageIds } : {}),
         toolFindings: findings,
         status: 'preview_ready',
         createdAt: iso,
@@ -2599,6 +2662,74 @@ export class ProjectInspirationStore {
     });
   }
 
+  /**
+   * R6-02：按需分页或全量读取指定工具审查试排的完整检查记录（合并内联前 2000 条与全部持久化溢出页，确保 2001+ 条告警 100% 可追溯零丢失）。
+   */
+  async readFullTrialAuditFindings(
+    trialId: string,
+    opts: { pageIndex?: number } = {},
+  ): Promise<{
+    trialId: string;
+    totalFindingsCount: number;
+    totalWarnCount: number;
+    totalPages: number;
+    unretainedCount: number;
+    findings: ToolAuditFinding[];
+  }> {
+    return this.gate.run(async () => {
+      const store = await this.getRecordStore();
+      const existing = await store.repo(PROJECT_INSPIRATION_COLLECTION).get(this.recordId);
+      const trial = existing?.value.trials.find((t) => t.id === trialId);
+      if (!trial) {
+        throw new Error(`找不到工具审查试排记录：${trialId}`);
+      }
+      const pageIds = trial.overflowAuditPageIds ?? [];
+      const totalPages = 1 + pageIds.length;
+      const overflowRepo = store.repo(PROJECT_INSPIRATION_AUDIT_OVERFLOW_COLLECTION);
+
+      if (opts.pageIndex !== undefined) {
+        if (!Number.isInteger(opts.pageIndex) || opts.pageIndex < 0 || opts.pageIndex >= totalPages) {
+          throw new Error(`请求的分页索引超出范围：${opts.pageIndex}（总页数 ${totalPages}）`);
+        }
+        const pageFindings =
+          opts.pageIndex === 0
+            ? structuredClone(trial.toolFindings)
+            : structuredClone((await overflowRepo.get(pageIds[opts.pageIndex - 1]!))?.value.findings ?? []);
+        const totalFindingsCount = trial.totalAuditFindingsCount ?? trial.toolFindings.length;
+        const totalWarnCount =
+          trial.totalAuditWarnCount ?? trial.toolFindings.filter((f) => f.severity === 'warn').length;
+        return {
+          trialId,
+          totalFindingsCount,
+          totalWarnCount,
+          totalPages,
+          unretainedCount: 0,
+          findings: pageFindings,
+        };
+      }
+
+      const combined: ToolAuditFinding[] = [...structuredClone(trial.toolFindings)];
+      for (const pid of pageIds) {
+        const overflowPage = await overflowRepo.get(pid);
+        if (!overflowPage) {
+          throw new Error(`审查溢出页缺失（${pid}），拒绝返回不完整的告警集合。`);
+        }
+        combined.push(...structuredClone(overflowPage.value.findings));
+      }
+      const totalFindingsCount = trial.totalAuditFindingsCount ?? combined.length;
+      const totalWarnCount =
+        trial.totalAuditWarnCount ?? combined.filter((f) => f.severity === 'warn').length;
+      return {
+        trialId,
+        totalFindingsCount,
+        totalWarnCount,
+        totalPages,
+        unretainedCount: Math.max(0, totalFindingsCount - combined.length),
+        findings: combined,
+      };
+    });
+  }
+
   /** A2.1e「只改一点」：一次生成 3 个单变量对照小样 */
   async generateJustChangeOneVariants(
     category: InspirationCategory = 'service_pricing',
@@ -2607,7 +2738,7 @@ export class ProjectInspirationStore {
     const cat = InspirationCategorySchema.parse(category);
     return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
-      const contentWs = await this.siteContentStore.getWorkspace(now);
+      const contentWs = await this.siteContentStore.peekWorkspace(now);
       const trials = buildJustChangeOneTrials({
         idPrefix: makeInspirationId('onevar'),
         siteContent: contentWs.record,
@@ -2647,7 +2778,7 @@ export class ProjectInspirationStore {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const [globalLib, contentWs] = await Promise.all([
         this.globalStore.readLibrary(now),
-        this.siteContentStore.getWorkspace(now),
+        this.siteContentStore.peekWorkspace(now),
       ]);
       const spacingCand = opts.spacingCandidateId
         ? globalLib.candidates.find((c) => c.id === opts.spacingCandidateId) ?? null
@@ -2709,8 +2840,14 @@ export class ProjectInspirationStore {
         );
       }
 
-      const beforeWs = await this.siteContentStore.getWorkspace(now);
-      if (trial.baseSiteRevision !== undefined && beforeWs.revision !== trial.baseSiteRevision) {
+      const beforeWs = await this.siteContentStore.peekWorkspace(now);
+      // R6-03：缺少 baseSiteRevision 的历史试排无法证明生成时的站点内容版本，严禁直接应用绕过文案变更检查，要求重新生成试排预览
+      if (trial.baseSiteRevision === undefined) {
+        throw new Error(
+          '该历史试排记录缺少生成时的页面版本基线证明，无法确认此后文案或页面是否已发生变更；已保留当前页面内容，请重新生成试排预览后再应用。',
+        );
+      }
+      if (beforeWs.revision !== trial.baseSiteRevision) {
         throw new Error(
           '试排生成后站点页面内容或样式已发生新的修改，当前试排已过期；已保留你的最新修改，请重新生成试排预览后再应用。',
           {
@@ -2723,16 +2860,7 @@ export class ProjectInspirationStore {
           },
         );
       }
-      if (
-        trial.baseSiteRevision === undefined &&
-        (beforeWs.record.layoutVariant !== trial.beforeLayoutVariant ||
-          JSON.stringify(beforeWs.record.styleOverrides) !== JSON.stringify(trial.beforeStyle))
-      ) {
-        throw new Error(
-          '试排生成后站点版式或样式已发生新的修改，当前试排已过期；已保留你的最新修改，请重新生成试排预览后再应用。',
-        );
-      }
-      const expectedSiteRevision = trial.baseSiteRevision ?? beforeWs.revision;
+      const expectedSiteRevision = trial.baseSiteRevision;
       const beforeRec = beforeWs.record;
       const actualBeforeStyle = structuredClone(beforeRec.styleOverrides);
       const actualBeforeLayout = beforeRec.layoutVariant;
@@ -2883,7 +3011,7 @@ export class ProjectInspirationStore {
           pins.map((p) => [p.candidateId, p.pinnedVersion, p.pinnedCodeLicense]),
         );
 
-      const currentWs = await this.siteContentStore.getWorkspace(now);
+      const currentWs = await this.siteContentStore.peekWorkspace(now);
       if (
         (trial.appliedAfterLayoutVariant !== undefined &&
           currentWs.record.layoutVariant !== trial.appliedAfterLayoutVariant) ||
@@ -2993,7 +3121,7 @@ export class ProjectInspirationStore {
     now: Date = new Date(),
   ): Promise<{ preset: CrossProjectStylePreset; view: ProjectInspirationView }> {
     const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
-    const contentWs = await this.siteContentStore.getWorkspace(now);
+    const contentWs = await this.siteContentStore.peekWorkspace(now);
     const savedGlobal = await this.globalStore.saveCrossProjectStyle(
       {
         name: opts.name,
@@ -3025,7 +3153,7 @@ export class ProjectInspirationStore {
 
     return this.gate.runTracked(async () => {
       const { stored } = await this.loadOrCreateLocked(now);
-      const curContentWs = await this.siteContentStore.getWorkspace(now);
+      const curContentWs = await this.siteContentStore.peekWorkspace(now);
       const curContent = curContentWs.record;
       const mergedStyle: SiteStyleOverrides = {
         ...preset.styleOverrides,
@@ -3091,7 +3219,7 @@ export class ProjectInspirationStore {
       }
       const [globalLib, curWorkspace] = await Promise.all([
         this.globalStore.readLibrary(now),
-        this.siteContentStore.getWorkspace(now),
+        this.siteContentStore.peekWorkspace(now),
       ]);
       const cand = globalLib.candidates.find((c) => c.id === opts.candidateId) ?? null;
 

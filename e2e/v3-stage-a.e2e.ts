@@ -1850,6 +1850,9 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
             '原本锁定的正文段落绝不可被审美试排篡改。',
           appliedP1Spacing: appliedP1.contentWorkspace?.record.styleOverrides.spacingScale,
           findingsCount: findings.length,
+          healthyWithDisabledBtnPassed:
+            p3.trial?.mobileCheckPassed === true &&
+            findings.some((f) => f.ruleId === 'browser-4vp-verified'),
           hasExactFileLine: findings.some((f) => f.file === 'index.html' && f.line >= 1),
           hasExactCssFileLine: findings.some((f) => f.file === 'styles.css' && f.line > 1),
           forgedCallerVersionRejected,
@@ -1873,6 +1876,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(digestAndIsolationResults.mixKeptChosenPalette).toBe(true);
     expect(digestAndIsolationResults.lockedBodyIntact).toBe(true);
     expect(digestAndIsolationResults.findingsCount).toBeGreaterThanOrEqual(1);
+    expect(digestAndIsolationResults.healthyWithDisabledBtnPassed).toBe(true);
     expect(digestAndIsolationResults.hasExactFileLine).toBe(true);
     expect(digestAndIsolationResults.hasExactCssFileLine).toBe(true);
     expect(digestAndIsolationResults.forgedCallerVersionRejected).toBe(true);
@@ -1880,6 +1884,104 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(digestAndIsolationResults.upgradeZeroContentMutation).toBe(true);
     expect(digestAndIsolationResults.unverifiedUpgradeRejected).toBe(true);
     expect(digestAndIsolationResults.styleStillAiryAfterFailedUpgrade).toBe(true);
+
+    // R6-01 真实 Chromium 浏览器渲染反例回归（h1 内部近透明 span、第 65 个候选渐变背景、半透明 rgba 背景与前景均不得误报确定性达标）
+    const projAIndexPath = path.join(projA, 'index.html');
+    const origProjAIndexHtml = fs.readFileSync(projAIndexPath, 'utf8');
+    let realChromiumR6Counterexamples: {
+      h1InnerTransparentSpan: {
+        mobileCheckPassed: boolean;
+        hasHeadingWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      candidate65Gradient: {
+        mobileCheckPassed: boolean;
+        hasComplexWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      rgbaTranslucentBgAndFg: {
+        mobileCheckPassed: boolean;
+        hasTranslucentWarn: boolean;
+        has4vpVerified: boolean;
+      };
+    };
+    try {
+      const runBrowserAuditCase = async (htmlBody: string) => {
+        fs.writeFileSync(
+          projAIndexPath,
+          [
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />',
+            '<meta name="viewport" content="width=device-width, initial-scale=1" />',
+            '<link rel="stylesheet" href="styles.css" /></head><body>',
+            htmlBody,
+            '</body></html>',
+          ].join(''),
+          'utf8',
+        );
+        return session.page.evaluate(async (pid) => {
+          const s = window.studio as StudioApi;
+          const out = await s.inspirationMutateProject(pid, {
+            action: 'run_approved_tool_audit',
+            category: 'editorial_notes',
+          });
+          const tf = out.trial?.toolFindings ?? [];
+          return {
+            mobileCheckPassed: out.trial?.mobileCheckPassed ?? true,
+            ruleIds: tf.map((f) => f.ruleId),
+          };
+        }, pidA);
+      };
+
+      const caseSpan = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1><span style="opacity:0.02">门店服务与价格</span></h1><p>正常可见正文段落</p></main>',
+      );
+      const paras64 = Array.from(
+        { length: 64 },
+        (_, idx) => `<p>第 ${idx + 1} 段正常纯色正文说明</p>`,
+      ).join('');
+      const case65 = await runBrowserAuditCase(
+        `<main style="padding:20px"><h1>正常可见主标题</h1>${paras64}<p style="background-image:linear-gradient(90deg,#ffffff,#111111);color:#111111">第 65 段渐变背景文本</p></main>`,
+      );
+      const caseRgba = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1>正常可见主标题</h1><p style="background-color:rgba(0,0,0,0.15);color:rgba(0,0,0,0.8)">半透明背景与前景文本</p></main>',
+      );
+
+      realChromiumR6Counterexamples = {
+        h1InnerTransparentSpan: {
+          mobileCheckPassed: caseSpan.mobileCheckPassed,
+          hasHeadingWarn: caseSpan.ruleIds.includes('browser-usability-heading'),
+          has4vpVerified: caseSpan.ruleIds.includes('browser-4vp-verified'),
+        },
+        candidate65Gradient: {
+          mobileCheckPassed: case65.mobileCheckPassed,
+          hasComplexWarn: case65.ruleIds.includes('browser-translucent-or-complex-contrast'),
+          has4vpVerified: case65.ruleIds.includes('browser-4vp-verified'),
+        },
+        rgbaTranslucentBgAndFg: {
+          mobileCheckPassed: caseRgba.mobileCheckPassed,
+          hasTranslucentWarn: caseRgba.ruleIds.includes('browser-translucent-or-complex-contrast'),
+          has4vpVerified: caseRgba.ruleIds.includes('browser-4vp-verified'),
+        },
+      };
+    } finally {
+      fs.writeFileSync(projAIndexPath, origProjAIndexHtml, 'utf8');
+    }
+
+    expect(realChromiumR6Counterexamples.h1InnerTransparentSpan).toEqual({
+      mobileCheckPassed: false,
+      hasHeadingWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR6Counterexamples.candidate65Gradient).toEqual({
+      mobileCheckPassed: false,
+      hasComplexWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR6Counterexamples.rgbaTranslucentBgAndFg).toEqual({
+      mobileCheckPassed: false,
+      hasTranslucentWarn: true,
+      has4vpVerified: false,
+    });
 
     // 打开完全无关的新项目 B，确认偏好记录零跨项目残留
     await stubOpenDialogPaths(session.app, [projB]);
@@ -1896,6 +1998,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       blindTestResults,
       usableOnlyCheck,
       digestAndIsolationResults,
+      realChromiumR6Counterexamples,
       projBPreferencesCount,
     });
   });

@@ -272,6 +272,20 @@ export const PinnedResourceBindingSchema = z
   .strict();
 export type PinnedResourceBinding = z.infer<typeof PinnedResourceBindingSchema>;
 
+export const ToolAuditOverflowPageSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    trialId: z.string().regex(INSPIRATION_ENTITY_ID_RE),
+    pageIndex: z.number().int().min(1),
+    totalPages: z.number().int().min(1),
+    totalFindingsCount: z.number().int().min(0),
+    totalWarnCount: z.number().int().min(0),
+    findings: z.array(ToolAuditFindingSchema).max(2000),
+    createdAt: z.string().min(1).max(64),
+  })
+  .strict();
+export type ToolAuditOverflowPage = z.infer<typeof ToolAuditOverflowPageSchema>;
+
 export const PinnedResourceUpgradeTargetSchema = z
   .object({
     version: z.string().min(1).max(64),
@@ -321,6 +335,9 @@ export const DigestTrialRecordSchema = z
     contrastRatioMeasured: z.number().min(1).max(21),
     lockIntegrityPassed: z.boolean(),
     regressionBlockReason: z.string().max(300).nullable(),
+    totalAuditFindingsCount: z.number().int().min(0).optional(),
+    totalAuditWarnCount: z.number().int().min(0).optional(),
+    overflowAuditPageIds: z.array(z.string().min(1).max(160)).max(250).optional(),
     toolFindings: z.array(ToolAuditFindingSchema).max(2000),
     status: z.enum(['preview_ready', 'applied', 'undone', 'rejected', 'blocked_regression']),
     createdAt: z.string().min(1).max(64),

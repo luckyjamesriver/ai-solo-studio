@@ -2037,10 +2037,10 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       const { trial } = await inspStore.runPrincipleDigest({
         principleText: '采用舒展留白提升阅读呼吸感',
       });
-      const origGetWs = contentStore.getWorkspace.bind(contentStore);
+      const origPeekWs = contentStore.peekWorkspace.bind(contentStore);
       let hooked = false;
-      contentStore.getWorkspace = async (...args) => {
-        const ws = await origGetWs(...args);
+      contentStore.peekWorkspace = async (...args) => {
+        const ws = await origPeekWs(...args);
         if (!hooked) {
           hooked = true;
           await contentStore.setLayoutAndActions({
@@ -2050,7 +2050,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
         return ws;
       };
       await expect(inspStore.applyTrialToSite(trial.id)).rejects.toThrow(/重新生成试排预览/);
-      contentStore.getWorkspace = origGetWs;
+      contentStore.peekWorkspace = origPeekWs;
       const finalWs = await contentStore.getWorkspace();
       expect(finalWs.record.styleOverrides.headingHierarchy).toBe('calm');
       expect(finalWs.record.styleOverrides.spacingScale).toBe('balanced');
@@ -2070,10 +2070,10 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       });
       await inspStore.applyTrialToSite(trial.id);
 
-      const origGetWs = contentStore.getWorkspace.bind(contentStore);
+      const origPeekWs = contentStore.peekWorkspace.bind(contentStore);
       let hooked = false;
-      contentStore.getWorkspace = async (...args) => {
-        const ws = await origGetWs(...args);
+      contentStore.peekWorkspace = async (...args) => {
+        const ws = await origPeekWs(...args);
         if (!hooked) {
           hooked = true;
           await contentStore.setLayoutAndActions({
@@ -2083,7 +2083,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
         return ws;
       };
       await expect(inspStore.undoAppliedTrial(trial.id)).rejects.toThrow(/重新预览/);
-      contentStore.getWorkspace = origGetWs;
+      contentStore.peekWorkspace = origPeekWs;
       const finalWs = await contentStore.getWorkspace();
       expect(finalWs.record.styleOverrides.headingHierarchy).toBe('calm');
       expect(finalWs.record.styleOverrides.spacingScale).toBe('airy');
@@ -2120,7 +2120,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       // 同类路径：applyCrossProjectStyleToProject 期间用户并发保存新配色 -> 冲突拒绝且保留用户新配色
       const { preset } = await inspStore.promoteCurrentStyleToGlobal({ name: '测试跨项目样式' });
       await inspStore.setFieldLocks({ lockPalette: true });
-      const origGetWs = contentStore.getWorkspace.bind(contentStore);
+      const origPeekWs = contentStore.peekWorkspace.bind(contentStore);
       let crossHooked = false;
       const userNewPalette = {
         background: '#FAF8F5',
@@ -2128,8 +2128,8 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
         accent: '#355E3B',
         text: '#1B1B1B',
       };
-      contentStore.getWorkspace = async (...args) => {
-        const ws = await origGetWs(...args);
+      contentStore.peekWorkspace = async (...args) => {
+        const ws = await origPeekWs(...args);
         if (!crossHooked) {
           crossHooked = true;
           await contentStore.setLayoutAndActions({
@@ -2139,7 +2139,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
         return ws;
       };
       await expect(inspStore.applyCrossProjectStyleToProject(preset.id)).rejects.toThrow(/重新预览/);
-      contentStore.getWorkspace = origGetWs;
+      contentStore.peekWorkspace = origPeekWs;
       expect((await contentStore.getWorkspace()).record.styleOverrides.customPalette).toEqual(
         userNewPalette,
       );
@@ -2556,6 +2556,174 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       expect(panelSrc).toContain('人工补录');
       expect(panelSrc).toContain('人工剔除');
       expect(panelSrc).not.toMatch(/原样准确|错项修正|漏项补录|误识剔除/);
+    }
+
+    // ── 第 6 轮独审 4 项边界收口回归（R6-01..R6-04）：>2000 条告警完整分页可追溯、无基线历史试排拒绝直接应用、site-content 缺失时试升级严格零初始化写入、浏览器第 65 节点/rgba 半透明/h1 子 span 透明阻断 ──
+    {
+      // R6-02：2001 条静态溢出告警 + 2 条信息项 = 2003 项全量分页持久化零丢失
+      const { repoDir, recordStore, contentStore, globalStore, inspStore } =
+        await makeIsolatedStores('r6-2001');
+      await fs.writeFile(
+        path.join(repoDir, 'index.html'),
+        '<!doctype html><html lang="zh-CN"><body><h1>R6 Capacity Check</h1></body></html>',
+        'utf8',
+      );
+      const css2001 = [
+        ':root { --bg: #ffffff; --text: #111111; }',
+        ...Array.from({ length: 2001 }, (_, i) => `.w-${i} { min-width: ${600 + (i % 400)}px; }`),
+      ].join('\n');
+      await fs.writeFile(path.join(repoDir, 'styles.css'), css2001, 'utf8');
+
+      const r6Audit = await inspStore.runApprovedToolAudit();
+      expect(r6Audit.trial.mobileCheckPassed).toBe(false);
+      expect(r6Audit.trial.totalAuditWarnCount).toBe(2001);
+      expect(r6Audit.trial.totalAuditFindingsCount).toBe(2003);
+      expect(r6Audit.trial.toolFindings).toHaveLength(2000);
+      expect(r6Audit.trial.overflowAuditPageIds).toHaveLength(1);
+
+      const fullAudit = await inspStore.readFullTrialAuditFindings(r6Audit.trial.id);
+      expect(fullAudit.unretainedCount).toBe(0);
+      expect(fullAudit.totalPages).toBe(2);
+      expect(fullAudit.findings).toHaveLength(2003);
+      expect(fullAudit.findings.filter((f) => f.severity === 'warn')).toHaveLength(2001);
+      expect(
+        fullAudit.findings.some((f) => f.selector === '.w-2000' && f.line === 2002),
+      ).toBe(true);
+      const page1Only = await inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 });
+      expect(page1Only.findings).toHaveLength(3);
+
+      // R6-03：缺少 baseSiteRevision 的历史试排记录在文案变更后禁止直接应用，提示重新生成试排预览
+      const { trial: histTrial } = await inspStore.runPrincipleDigest({
+        principleText: '采用舒展留白提升阅读呼吸感',
+      });
+      const inspRepo = recordStore.repo({
+        name: 'site-inspiration',
+        schemaVersion: 1,
+        schema: (await import('../src/core/novice/inspiration-schema.js')).ProjectInspirationRecordSchema,
+      });
+      const curInspStored = (await inspRepo.get('site-inspiration'))!;
+      await inspRepo.commit(
+        'site-inspiration',
+        {
+          runId: 'novice-site-inspiration',
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: curInspStored.revision,
+          note: 'simulate_legacy_trial_without_base_revision',
+        },
+        {
+          ...curInspStored.value,
+          trials: curInspStored.value.trials.map((t) => {
+            if (t.id !== histTrial.id) return t;
+            const copy = { ...t };
+            delete copy.baseSiteRevision;
+            return copy;
+          }),
+        },
+      );
+      await contentStore.saveBriefQuestions({ siteTitle: '文案变更后的新标题' });
+      await expect(inspStore.applyTrialToSite(histTrial.id)).rejects.toThrow(
+        /缺少生成时的页面版本基线证明.*重新生成试排预览/,
+      );
+
+      // R6-04：固定资源存在但 site-content 记录尚未创建时，trialUpgradePinnedResource 在所有分支均对 site-content 严格零写入（零隐式初始化）
+      const r6ZeroDir = await makeTmp('r6-zero-init');
+      await G.initRepo(r6ZeroDir);
+      const r6ZeroRecordStore = await RecordStore.open(path.join(r6ZeroDir, '.studio'));
+      const r6ZeroContent = new SiteContentStore({
+        projectId: 'proj-r6-zero',
+        projectRoot: r6ZeroDir,
+        getRecordStore: async () => r6ZeroRecordStore,
+      });
+      const r6ZeroInsp = new ProjectInspirationStore({
+        projectId: 'proj-r6-zero',
+        projectRoot: r6ZeroDir,
+        getRecordStore: async () => r6ZeroRecordStore,
+        globalStore,
+        siteContentStore: r6ZeroContent,
+      });
+      const baseCand = (await globalStore.readLibrary()).candidates[0]!;
+      await globalStore.seedCandidatesForVerification([
+        {
+          ...baseCand,
+          id: 'r6-pin-only',
+          stableRepoId: 'github:studio/r6-pin-only',
+          verifiedVersion: '1.0.0',
+          originKind: 'test_fixture',
+        },
+      ]);
+      // 直接在 site-inspiration 写入已固定资源，保持 site-content 完全不存在（null）
+      const zeroInspRepo = r6ZeroRecordStore.repo({
+        name: 'site-inspiration',
+        schemaVersion: 1,
+        schema: (await import('../src/core/novice/inspiration-schema.js')).ProjectInspirationRecordSchema,
+      });
+      await zeroInspRepo.commit(
+        'site-inspiration',
+        {
+          runId: 'novice-site-inspiration',
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: 0,
+          note: 'seed_pinned_without_site_content',
+        },
+        {
+          schemaVersion: 1,
+          fieldLocks: { lockTitle: true, lockBody: true, lockPhotos: true, lockPalette: false },
+          projectPreferences: [],
+          trials: [],
+          pinnedResources: [
+            {
+              candidateId: 'r6-pin-only',
+              pinnedVersion: '1.0.0',
+              pinnedCodeLicense: 'MIT',
+              pinnedStyleSnapshot: {
+                spacingScale: 'balanced',
+                headingHierarchy: 'editorial',
+                cardImageRatio: '16:10',
+                motionIntensity: 'subtle',
+                customPalette: null,
+                appliedInspirationIds: ['r6-pin-only'],
+              },
+              lastUpgradeAttemptVersion: null,
+              lastUpgradeStatus: 'none',
+              lastUpgradeFailureReason: null,
+              pinnedAt: '2027-01-02T00:00:00.000Z',
+            },
+          ],
+          serendipityFragments: [],
+          updatedAt: '2027-01-02T00:00:00.000Z',
+        },
+      );
+      expect(await r6ZeroContent.peekRecord()).toBeNull();
+      await globalStore.recordVerifiedCandidateUpdate({
+        candidateId: 'r6-pin-only',
+        availableUpdateVersion: '2.0.0',
+      });
+      const zeroUnvRes = await r6ZeroInsp.trialUpgradePinnedResource({ candidateId: 'r6-pin-only' });
+      expect(zeroUnvRes.checkStatus).toBe('unverified_version');
+      // 核心断言：site-content 记录仍严格为 null（零隐式初始化写入！）
+      expect(await r6ZeroContent.peekRecord()).toBeNull();
+
+      await globalStore.recordVerifiedCandidateUpdate({
+        candidateId: 'r6-pin-only',
+        availableUpdateVersion: '2.1.0',
+        pendingUpdateCodeLicense: 'MIT',
+        pendingUpdateStylePatch: { spacingScale: 'airy' },
+      });
+      const zeroPreviewRes = await r6ZeroInsp.trialUpgradePinnedResource({ candidateId: 'r6-pin-only' });
+      expect(zeroPreviewRes.checkStatus).toBe('update_detected_pending');
+      expect(await r6ZeroContent.peekRecord()).toBeNull();
+      // 用户主动点击确认应用该升级预览时才正式创建并写入 site-content（expectedRevision: 0 -> 1）
+      const zeroApplied = await r6ZeroInsp.applyTrialToSite(zeroPreviewRes.trial!.id);
+      expect(zeroApplied.contentWorkspace.revision).toBe(1);
+      expect(zeroApplied.contentWorkspace.record.styleOverrides.spacingScale).toBe('airy');
+
+      // R6-01：源码核查无 64 节点盲截断、支持 rgba 半透明背景/前景与 h1 内部近透明 span 检测
+      const mainSrcAfterR6 = await fs.readFile(path.join(process.cwd(), 'src/main/index.ts'), 'utf8');
+      expect(mainSrcAfterR6).not.toContain('.slice(0, 64)');
+      expect(mainSrcAfterR6).toContain("ruleId: 'browser-partial-coverage'");
+      expect(mainSrcAfterR6).toContain('hasNearTransparentHeadingCarrier');
+      expect(mainSrcAfterR6).toContain('sample.hasTranslucentBg');
+      expect(mainSrcAfterR6).toContain('sample.hasTranslucentFg');
     }
   });
 });

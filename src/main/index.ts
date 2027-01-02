@@ -473,6 +473,9 @@ interface BrowserViewportProbeSample {
   bgHex: string;
   isLargeText: boolean;
   cumulativeOpacity: number;
+  fgAlpha: number;
+  hasTranslucentFg: boolean;
+  hasTranslucentBg: boolean;
   hasComplexBg: boolean;
 }
 
@@ -482,6 +485,8 @@ interface BrowserViewportProbeResult {
   scrollWidth: number;
   overflowCulprit: { selector: string; width: number; right: number } | null;
   headingMissingOrClipped: boolean;
+  totalTextCandidateCount: number;
+  uninspectedCandidateCount: number;
   contrastSamples: BrowserViewportProbeSample[];
 }
 
@@ -592,11 +597,33 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               : '';
             return tag + cls;
           }
+          function isInsideDisabledControl(el) {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              if (
+                typeof cur.matches === 'function' &&
+                cur.matches(':disabled, [disabled], [aria-disabled="true"]')
+              ) {
+                return true;
+              }
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          function isDescendantOf(node, ancestor) {
+            let cur = node ? node.parentElement : null;
+            while (cur) {
+              if (cur === ancestor) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
           function getRenderChainInfo(el) {
             let cur = el;
             let hidden = false;
             let cumulativeOpacity = 1;
             let hasComplexBg = false;
+            let hasTranslucentBg = false;
             while (cur && cur.nodeType === 1) {
               const st = window.getComputedStyle(cur);
               if (
@@ -612,9 +639,13 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               if (st.backgroundImage && st.backgroundImage !== 'none') {
                 hasComplexBg = true;
               }
+              const bgRgba = parseRgba(st.backgroundColor);
+              if (bgRgba[3] > 0.001 && bgRgba[3] < 0.999) {
+                hasTranslucentBg = true;
+              }
               cur = cur.parentElement;
             }
-            return { hidden, cumulativeOpacity, hasComplexBg };
+            return { hidden, cumulativeOpacity, hasComplexBg, hasTranslucentBg };
           }
           function isBoxVisibleForOverflow(el) {
             const info = getRenderChainInfo(el);
@@ -650,10 +681,56 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             document.body ? document.body.scrollWidth : 0,
           );
 
+          const baseMatches = Array.from(
+            document.querySelectorAll(
+              'body, h1, h2, h3, h4, h5, h6, p, li, a, button, span, strong, em, small, label, td, th, figcaption, blockquote, .price-badge, .primary-btn',
+            ),
+          );
+          const allBodyNodes =
+            document.body && typeof document.body.querySelectorAll === 'function'
+              ? Array.from(document.body.querySelectorAll('*'))
+              : [];
+          const uniqueElements = [];
+          const seenNodes = new Set();
+          for (const node of [...baseMatches, ...allBodyNodes]) {
+            if (node && !seenNodes.has(node)) {
+              seenNodes.add(node);
+              uniqueElements.push(node);
+            }
+          }
+
+          function getOwnDirectText(el) {
+            if (!el) return '';
+            if (el.childNodes && typeof el.childNodes.length === 'number' && el.childNodes.length > 0) {
+              let out = '';
+              for (const child of Array.from(el.childNodes)) {
+                if (child && child.nodeType === 3) {
+                  out += String(child.nodeValue || '');
+                }
+              }
+              return out.trim();
+            }
+            const queriedDesc =
+              typeof el.querySelectorAll === 'function' ? Array.from(el.querySelectorAll('*')) : [];
+            const knownDesc = uniqueElements.filter((n) => n !== el && isDescendantOf(n, el));
+            const descSet = new Set([...queriedDesc, ...knownDesc]);
+            if (descSet.size === 0) {
+              return String(el.textContent || '').trim();
+            }
+            const descArr = Array.from(descSet);
+            const topKids = descArr.filter(
+              (d) =>
+                d.parentElement === el ||
+                !descArr.some((other) => other !== d && isDescendantOf(d, other)),
+            );
+            const kidsText = topKids.map((k) => String(k.textContent || '')).join('').trim();
+            const fullText = String(el.textContent || '').trim();
+            return kidsText === fullText ? '' : fullText;
+          }
+
           let overflowCulprit = null;
           if (scrollWidth > clientWidth + 1 && document.body) {
-            const all = document.body.querySelectorAll('*');
-            for (const node of all) {
+            for (const node of allBodyNodes) {
               if (!isBoxVisibleForOverflow(node)) continue;
               const rect = node.getBoundingClientRect();
               if (rect.width > 0 && rect.right > clientWidth + 1) {
@@ -670,6 +747,38 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           const h1 = document.querySelector('h1');
           const h1Info = h1 ? getRenderChainInfo(h1) : null;
           const h1Rect = h1 ? h1.getBoundingClientRect() : null;
+          const h1SubtreeSet = new Set();
+          if (h1) {
+            h1SubtreeSet.add(h1);
+            if (typeof h1.querySelectorAll === 'function') {
+              for (const d of Array.from(h1.querySelectorAll('*'))) {
+                if (d) h1SubtreeSet.add(d);
+              }
+            }
+            for (const n of uniqueElements) {
+              if (n && isDescendantOf(n, h1)) {
+                h1SubtreeSet.add(n);
+              }
+            }
+          }
+          const h1TextCarriers = Array.from(h1SubtreeSet).filter((n) => getOwnDirectText(n).length > 0);
+          let hasOpaqueVisibleHeadingText = false;
+          let hasNearTransparentHeadingCarrier = false;
+          for (const tNode of h1TextCarriers) {
+            const tInfo = getRenderChainInfo(tNode);
+            if (tInfo.hidden) continue;
+            const tFg = parseRgba(window.getComputedStyle(tNode).color);
+            const effAlpha = tInfo.cumulativeOpacity * tFg[3];
+            const tRect = typeof tNode.getBoundingClientRect === 'function' ? tNode.getBoundingClientRect() : h1Rect;
+            const rectOk =
+              !tRect || (tRect.width >= 4 && tRect.height >= 4 && tRect.right > 0 && tRect.left < innerWidth);
+            if (effAlpha < 0.2) {
+              hasNearTransparentHeadingCarrier = true;
+            } else if (rectOk) {
+              hasOpaqueVisibleHeadingText = true;
+            }
+          }
+
           const headingMissingOrClipped = Boolean(
             !h1 ||
               !h1Info ||
@@ -680,40 +789,46 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               h1Rect.width < 20 ||
               h1Rect.height < 10 ||
               h1Rect.right <= 0 ||
-              h1Rect.left >= innerWidth,
+              h1Rect.left >= innerWidth ||
+              h1TextCarriers.length === 0 ||
+              !hasOpaqueVisibleHeadingText ||
+              hasNearTransparentHeadingCarrier,
           );
 
-          const candidates = Array.from(
-            document.querySelectorAll('body, h1, h2, h3, p, li, a, button, .price-badge, .primary-btn'),
-          ).slice(0, 64);
+          const MAX_INSPECTED_TEXT_CARRIERS = 2000;
+          const allTextCarriers = uniqueElements.filter(
+            (el) => !isInsideDisabledControl(el) && getOwnDirectText(el).length > 0,
+          );
+          const totalTextCandidateCount = allTextCarriers.length;
+          const inspectedCarriers = allTextCarriers.slice(0, MAX_INSPECTED_TEXT_CARRIERS);
+          const uninspectedCandidateCount = Math.max(0, totalTextCandidateCount - inspectedCarriers.length);
+
           const contrastSamples = [];
-          for (const el of candidates) {
-            if (
-              typeof el.matches === 'function' &&
-              el.matches(':disabled, [disabled], [aria-disabled="true"]')
-            ) {
-              continue;
-            }
+          for (const el of inspectedCarriers) {
             const info = getRenderChainInfo(el);
-            if (info.hidden || info.cumulativeOpacity <= 0.001) continue;
+            if (info.hidden) continue;
             const st = window.getComputedStyle(el);
-            const txt = String(el.textContent || '').trim();
-            if (!txt) continue;
+            const rawFg = parseRgba(st.color);
+            const effectiveFgAlpha = rawFg[3] * info.cumulativeOpacity;
+            if (effectiveFgAlpha <= 0.001) continue;
             const rect = el.getBoundingClientRect();
             if (rect.width < 4 || rect.height < 4 || rect.right <= 0 || rect.left >= innerWidth) continue;
             const bgRgb = effectiveBgRgb(el);
-            const rawFg = parseRgba(st.color);
-            const attenuatedFg = [rawFg[0], rawFg[1], rawFg[2], rawFg[3] * info.cumulativeOpacity];
+            const attenuatedFg = [rawFg[0], rawFg[1], rawFg[2], effectiveFgAlpha];
             const fgRgb = blend(attenuatedFg, bgRgb);
             const fontSize = parseFloat(st.fontSize || '16') || 16;
             const fontWeight = parseInt(st.fontWeight || '400', 10) || 400;
             const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+            const hasTranslucentFg = rawFg[3] < 0.999 || info.cumulativeOpacity < 0.999;
             contrastSamples.push({
               selector: describeEl(el),
               fgHex: toHex(fgRgb),
               bgHex: toHex(bgRgb),
               isLargeText,
               cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+              fgAlpha: Number(rawFg[3].toFixed(4)),
+              hasTranslucentFg,
+              hasTranslucentBg: info.hasTranslucentBg,
               hasComplexBg: info.hasComplexBg,
             });
           }
@@ -724,6 +839,8 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             scrollWidth,
             overflowCulprit,
             headingMissingOrClipped,
+            totalTextCandidateCount,
+            uninspectedCandidateCount,
             contrastSamples,
           };
         })()
@@ -769,6 +886,19 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
         });
       }
 
+      if (probe.uninspectedCandidateCount > 0) {
+        findings.push({
+          ruleId: 'browser-partial-coverage',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `body @${vp}px`,
+          measuredValue: `页面共有 ${probe.totalTextCandidateCount} 个文本节点，尚有 ${probe.uninspectedCandidateCount} 个未覆盖`,
+          plainExplanation: `在 ${vp}px 视口下页面文本节点超出单次确定性核验上限，存在未覆盖文本样本，不能宣称全页面确定性达标。`,
+          plainFix: '请精简单页超长元素或拆分独立详情页后重新执行可读性检查。',
+        });
+      }
+
       if (probe.contrastSamples.length === 0) {
         findings.push({
           ruleId: 'browser-no-readable-text',
@@ -801,22 +931,24 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             });
           }
         }
-        if (sample.cumulativeOpacity < 0.95 || sample.hasComplexBg) {
-          const uncertKey = `uncert|${sample.selector}|${sample.cumulativeOpacity}|${sample.hasComplexBg ? 'bg' : 'op'}`;
+        if (sample.hasTranslucentFg || sample.hasTranslucentBg || sample.hasComplexBg) {
+          const uncertKey = `uncert|${sample.selector}|${sample.cumulativeOpacity}|${sample.fgAlpha}|${sample.hasTranslucentBg ? 'tbg' : 'sbg'}|${sample.hasComplexBg ? 'cbg' : 'ncbg'}`;
           if (!seenContrastKeys.has(uncertKey)) {
             seenContrastKeys.add(uncertKey);
+            const reasonVal = sample.hasComplexBg
+              ? '叠加渐变或背景图片（background-image）'
+              : sample.hasTranslucentBg
+                ? '半透明背景色（rgba alpha < 1）'
+                : `半透明前景或元素不透明度（opacity=${sample.cumulativeOpacity}, alpha=${sample.fgAlpha}）`;
             findings.push({
               ruleId: 'browser-translucent-or-complex-contrast',
               severity: 'warn',
               file: 'styles.css',
               line: 1,
               selector: `${sample.selector} @${vp}px`.slice(0, 160),
-              measuredValue:
-                sample.cumulativeOpacity < 0.95
-                  ? `累计不透明度 ${sample.cumulativeOpacity}（半透明层级）`
-                  : '叠加渐变或背景图片（background-image）',
-              plainExplanation: `元素「${sample.selector}」存在半透明不透明度或非纯色渐变/背景图，单点合成不能保证所有区域可读性，禁止误报为确定性达标。`,
-              plainFix: '请为正文与标题容器使用不透明纯色底（opacity: 1）并人工复核文字清晰度。',
+              measuredValue: reasonVal,
+              plainExplanation: `元素「${sample.selector}」存在半透明前景/背景或非纯色渐变/背景图，单点合成不能保证所有区域确定性可读，禁止误报为确定性达标。`,
+              plainFix: '请为正文与标题使用不透明纯色前景与纯色底（alpha=1, opacity=1）并人工复核文字清晰度。',
             });
           }
         }
