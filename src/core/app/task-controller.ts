@@ -458,6 +458,7 @@ export class TaskController {
         return null;
       },
       resolveRequirementFreezeState: () => this.reqStore().getFreezeSnapshot(),
+      peekSiteContent: () => this.siteContentStore().peekRecord(),
       ...(this.o.requireDisclosureAccepted
         ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
         : {}),

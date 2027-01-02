@@ -1292,7 +1292,7 @@ export function renderV3SiteArtifacts(opts: {
   });
 
   let freshIndexHtml = `<!DOCTYPE html>
-<html lang="zh-CN" data-demo-stage="${opts.stage}" data-v3-layout="${rec.layoutVariant}" data-v3-content-version="${rec.contentVersion}">
+<html lang="zh-CN" data-demo-stage="${opts.stage}" data-v3-layout="${rec.layoutVariant}" data-v3-content-version="${rec.contentVersion}" data-v3-contact-mode="${contactSectionEnabled ? 'enabled' : 'intentionally_omitted'}">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -1364,6 +1364,7 @@ export function renderV3SiteArtifacts(opts: {
 
     <footer class="site-footer">
       <p class="footer-copy">${escapeHtml(opts.template.previewLayout.footerText)} · ${escapeHtml(siteName)}</p>
+      ${!contactSectionEnabled ? `<p class="privacy-note">${escapeHtml(opts.privacyNote)}</p>` : ''}
       <p class="template-attribution" data-testid="template-attribution">
         基于合规开源模板构建：${escapeHtml(opts.template.copyrightNotice)} · 原作者：${escapeHtml(opts.template.author)}（许可证：${escapeHtml(opts.template.license)}）
       </p>

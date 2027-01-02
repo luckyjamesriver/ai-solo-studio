@@ -634,6 +634,7 @@ export function computeApprovedPublicManifest(record: SiteContentRecord): Approv
   const publicItems = record.items
     .filter((item) => item.visibility === 'public' && !item.hidden && item.confirmationStatus === 'confirmed')
     .sort((a, b) => a.sortOrder - b.sortOrder || (a.id < b.id ? -1 : 1));
+  const publicItemsById = new Map(publicItems.map((i) => [i.id, i]));
 
   const referencedAssetIds = new Set<string>();
   for (const item of publicItems) {
@@ -644,6 +645,11 @@ export function computeApprovedPublicManifest(record: SiteContentRecord): Approv
       referencedAssetIds.add(aid);
     }
   }
+  for (const act of [record.primaryAction, record.secondaryAction]) {
+    if (act?.target.kind === 'detail_page' && publicItemsById.has(act.target.itemId)) {
+      allowedRelativePaths.add(`details/${act.target.itemId}.html`);
+    }
+  }
   if (record.hotspotShowcaseAssetId) {
     referencedAssetIds.add(record.hotspotShowcaseAssetId);
   }
@@ -652,11 +658,21 @@ export function computeApprovedPublicManifest(record: SiteContentRecord): Approv
   const forbiddenOriginalAssetSha256s = new Set<string>();
 
   for (const asset of record.assets) {
-    // 原图指纹一律禁止原样出现在公开包中（公开包只能使用剥离隐私元数据后的 publicBuffer，且未获批素材连派生图也不得进入）
-    forbiddenOriginalAssetSha256s.add(asset.originalSha256);
     if (asset.publicApproved && referencedAssetIds.has(asset.id)) {
       publicAssets.push(asset);
       allowedRelativePaths.add(`assets/published/${asset.id}${asset.ext}`);
+      for (const h of asset.hotspots) {
+        if (h.linkedItemId && publicItemsById.has(h.linkedItemId) && publicItemsById.get(h.linkedItemId)!.body.trim()) {
+          allowedRelativePaths.add(`details/${h.linkedItemId}.html`);
+        }
+      }
+      // PNG / JPEG 公开派生始终带有独立标记且剥离隐私块，原图指纹绝对不得出现在公开包中
+      if (asset.format === 'png' || asset.format === 'jpeg') {
+        forbiddenOriginalAssetSha256s.add(asset.originalSha256);
+      }
+    } else {
+      // 未授权公开或仅被私有草稿引用的照片：任何格式的原图指纹均严禁出现在公开包中
+      forbiddenOriginalAssetSha256s.add(asset.originalSha256);
     }
   }
 

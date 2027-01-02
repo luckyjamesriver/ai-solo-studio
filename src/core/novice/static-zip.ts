@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
 import { scanContentForSecrets } from './demo-state.js';
+import type { ApprovedPublicManifest } from './content-schema.js';
 import { extractValidContactFormEndpoint } from './publish-state.js';
 
 export class StaticBundleSecurityError extends Error {
@@ -313,6 +314,8 @@ export interface AssembleProductionBundleOptions {
   contactFormEndpoint?: string | null;
   /** 留言接收方式可读说明 */
   contactFormDelivery?: string;
+  /** V3 A4：由已验收版本的准许公开内容生成的显式资源白名单与防泄漏反查集合（取交集，绝不从最终 ZIP 反推清单） */
+  approvedPublicManifest?: ApprovedPublicManifest | null;
 }
 
 function isIncludedBundleRelativePath(relPath: string): { contentType: string; isLicense: boolean; ext: string } | null {
@@ -447,6 +450,9 @@ export async function assembleProductionSiteBundle(
         const meta = isIncludedBundleRelativePath(rawRel);
         if (!meta) continue;
         const safeRel = assertSafeRelativeZipPath(rawRel);
+        if (opts.approvedPublicManifest && !opts.approvedPublicManifest.allowedRelativePaths.has(safeRel)) {
+          continue;
+        }
         const blob = await G.readRegularBlobBuffer(realRoot, targetRev, safeRel, MAX_SINGLE_FILE_BYTES);
         if (blob.kind !== 'ok') {
           throw new StaticBundleSecurityError(`提交中的静态文件缺失、超限或不是普通文件：${safeRel}`);
@@ -504,6 +510,9 @@ export async function assembleProductionSiteBundle(
         const meta = isIncludedBundleRelativePath(relPath);
         if (!meta) continue;
         const safeRel = assertSafeRelativeZipPath(relPath);
+        if (opts.approvedPublicManifest && !opts.approvedPublicManifest.allowedRelativePaths.has(safeRel)) {
+          continue;
+        }
         addFileEntry(safeRel, await readSafeStaticFile(realRoot, childAbs, safeRel), meta);
       }
     };
@@ -547,6 +556,30 @@ export async function assembleProductionSiteBundle(
   collected.sort((a, b) =>
     a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0,
   );
+
+  // V3 A4（APP-39）：出包前逐条目反查独有私有草稿标记与原始图片 SHA-256 指纹，任何泄漏立即硬阻断
+  if (opts.approvedPublicManifest) {
+    const { forbiddenOriginalAssetSha256s, forbiddenPrivatePhrases } = opts.approvedPublicManifest;
+    for (const entry of collected) {
+      const entrySha = crypto.createHash('sha256').update(entry.content).digest('hex');
+      if (forbiddenOriginalAssetSha256s.has(entrySha)) {
+        throw new StaticBundleSecurityError(
+          `打包安全拦截：在 ${entry.relativePath} 中检测到未经脱敏的原始图像指纹或未授权私有图片，已阻断公开导出。`,
+        );
+      }
+      const ext = path.extname(entry.relativePath).toLowerCase();
+      if (entry.relativePath === 'LICENSE' || TEXT_SCAN_EXTS.has(ext)) {
+        const txt = entry.content.toString('utf8');
+        for (const phrase of forbiddenPrivatePhrases) {
+          if (phrase && txt.includes(phrase)) {
+            throw new StaticBundleSecurityError(
+              `打包安全拦截：在公开产物 ${entry.relativePath} 中检测到私有草稿或未确认资料字样，已阻断公开导出。`,
+            );
+          }
+        }
+      }
+    }
+  }
 
   return {
     entries: collected,

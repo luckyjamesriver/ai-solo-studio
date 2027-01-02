@@ -26,6 +26,7 @@ import {
   type CloudflarePagesConfigStore,
 } from './cloudflare-pages.js';
 import type { NoviceDemoStateView, RequirementFreezeSnapshot } from './demo-store.js';
+import { computeApprovedPublicManifest, type SiteContentRecord } from './content-schema.js';
 import {
   buildDnsRecordGuide,
   probeDomainDns,
@@ -153,6 +154,8 @@ export interface PublishStoreOptions {
   reconcileDemoAfterCodeRollback: () => Promise<NoviceDemoStateView>;
   /** 读取六步需求向导当前冻结状态与最新批准版本号 */
   resolveRequirementFreezeState?: () => Promise<RequirementFreezeSnapshot>;
+  /** V3 A4：读取结构化经营内容记录以生成准许公开资源清单并检查未同步修改与必填联系说明 */
+  peekSiteContent?: () => Promise<SiteContentRecord | null>;
   /** 检查项目是否存在施工中任务或 manualReview 异常锁定 */
   checkProjectBlockingReason?: () => Promise<string | null>;
   /** 外发网络探测/部署/回滚前必须通过 DisclosureStore.requireAccepted() 校验 */
@@ -211,6 +214,7 @@ export class PublishStore {
   private readonly resolveRequirementFreezeState:
     | (() => Promise<RequirementFreezeSnapshot>)
     | undefined;
+  private readonly peekSiteContent: (() => Promise<SiteContentRecord | null>) | undefined;
   private readonly checkProjectBlockingReason: (() => Promise<string | null>) | undefined;
   private readonly requireDisclosureAccepted: (() => Promise<void>) | undefined;
   private readonly pickZipSaveDestination:
@@ -229,6 +233,7 @@ export class PublishStore {
     this.getDemoState = opts.getDemoState;
     this.reconcileDemoAfterCodeRollback = opts.reconcileDemoAfterCodeRollback;
     this.resolveRequirementFreezeState = opts.resolveRequirementFreezeState;
+    this.peekSiteContent = opts.peekSiteContent;
     this.checkProjectBlockingReason = opts.checkProjectBlockingReason;
     this.requireDisclosureAccepted = opts.requireDisclosureAccepted;
     this.pickZipSaveDestination = opts.pickZipSaveDestination;
@@ -376,18 +381,25 @@ export class PublishStore {
       }
     }
 
+    const staleOrUnsynced = Boolean(demoState.specSyncRequired || demoState.contentSyncRequired);
+    const preflightStillMatchesHead =
+      !staleOrUnsynced &&
+      rec.lastPreflight !== null &&
+      rec.lastPreflight.checkedCommitSha !== null &&
+      rec.lastPreflight.checkedCommitSha === demoState.currentCommitSha;
+
     return {
       demoInitialized: demoState.initialized,
-      specSyncRequired: Boolean(demoState.specSyncRequired),
+      specSyncRequired: staleOrUnsynced,
       demoStage: demoState.currentStage,
-      publishUnlocked: !demoState.specSyncRequired && demoState.acceptance.publishUnlocked,
+      publishUnlocked: !staleOrUnsynced && demoState.acceptance.publishUnlocked,
       customDomain: rec.customDomain,
       cloudflareProjectName: effectiveProjectName,
       latestDeploymentId: rec.latestDeploymentId,
       latestDeploymentDomain: rec.latestDeploymentDomain,
       releaseTags,
       releases: rec.releases.map((r) => ({ ...r })),
-      lastPreflight: !demoState.specSyncRequired && rec.lastPreflight ? structuredClone(rec.lastPreflight) : null,
+      lastPreflight: preflightStillMatchesHead && rec.lastPreflight ? structuredClone(rec.lastPreflight) : null,
       lastDnsProbe: effectiveProjectName && rec.lastDnsProbe?.expectedTarget === `${effectiveProjectName}.pages.dev`
         ? structuredClone(rec.lastDnsProbe) : null,
       dnsRecordsGuide,
@@ -400,18 +412,20 @@ export class PublishStore {
 
   private async evaluatePreflightLocked(now: Date): Promise<{
     demoState: NoviceDemoStateView;
+    siteContent: SiteContentRecord | null;
     liveHeadSha: string | null;
     workspaceClean: boolean;
     preflight: PreflightReport;
   }> {
-    const [demoState, freezeSnap, liveHeadSha, workspaceClean] = await Promise.all([
+    const [demoState, freezeSnap, siteContent, liveHeadSha, workspaceClean] = await Promise.all([
       this.getDemoState(),
       this.queryFreezeSnapshot(),
+      this.peekSiteContent ? this.peekSiteContent().catch(() => null) : Promise.resolve(null),
       G.headSha(this.projectRoot).catch(() => null),
       G.isClean(this.projectRoot).catch(() => false),
     ]);
 
-    const preflight = await runPublishPreflight({
+    const basePreflight = await runPublishPreflight({
       projectRoot: this.projectRoot,
       liveHeadSha,
       workspaceClean,
@@ -428,7 +442,42 @@ export class PublishStore {
       reopenedRequirementDraft: freezeSnap.reopenedDraft,
       now,
     });
-    return { demoState, liveHeadSha, workspaceClean, preflight };
+
+    const extraBlockingReasons: string[] = [];
+    if (demoState.contentSyncRequired) {
+      extraBlockingReasons.push(
+        '经营内容或图片在验收后已发生修改，旧验收与发布预检已自动失效；请先回到「看效果」刷新预览并重新完成验收。',
+      );
+    }
+    if (
+      siteContent?.enabled &&
+      siteContent.brief.showPublicContactSection &&
+      !siteContent.brief.publicContactNotice.trim() &&
+      !demoState.contactFormEnabled
+    ) {
+      extraBlockingReasons.push(
+        '你开启了公开联系说明区块，但尚未填写已核实的联系方式说明；请补充真实联系说明或关闭公开联系区（系统不会代为编造联系方式）。',
+      );
+    }
+    if (
+      siteContent?.enabled &&
+      siteContent.assets.some((a) => a.hotspots.some((h) => h.needsReviewAfterReplace))
+    ) {
+      extraBlockingReasons.push(
+        '存在替换图片后尚未确认位置的部位定位点，请先在图片定位编辑器复核确认后再发布。',
+      );
+    }
+
+    const preflight: PreflightReport =
+      extraBlockingReasons.length === 0
+        ? basePreflight
+        : {
+            ...basePreflight,
+            status: 'blocked',
+            blockingReasons: [...extraBlockingReasons, ...basePreflight.blockingReasons].slice(0, 20),
+          };
+
+    return { demoState, siteContent, liveHeadSha, workspaceClean, preflight };
   }
 
   private async createUniqueReleaseTagWithRetry(
@@ -592,7 +641,7 @@ export class PublishStore {
       async () => {
         await this.assertProjectReadyForWrite();
         const { store, stored } = await this.loadOrCreateLocked(now);
-        const { demoState, liveHeadSha, workspaceClean, preflight } =
+        const { demoState, siteContent, liveHeadSha, workspaceClean, preflight } =
           await this.evaluatePreflightLocked(now);
 
         if (preflight.status !== 'ready' || !liveHeadSha || !workspaceClean) {
@@ -616,6 +665,8 @@ export class PublishStore {
           throw new PublishForbiddenError('当前环境未提供系统文件保存对话框，无法导出静态 ZIP 包。');
         }
 
+        const approvedPublicManifest =
+          siteContent && siteContent.enabled ? computeApprovedPublicManifest(siteContent) : null;
         const contactFormEndpoint = preflight.contactFormEnabled
           ? extractValidContactFormEndpoint(preflight.contactFormDelivery)
           : null;
@@ -625,6 +676,7 @@ export class PublishStore {
           contactFormEnabled: preflight.contactFormEnabled,
           contactFormEndpoint,
           contactFormDelivery: preflight.contactFormDelivery,
+          approvedPublicManifest,
         });
         const zip = buildDeterministicZip(bundle.entries);
 
@@ -671,15 +723,19 @@ export class PublishStore {
           );
         }
 
-        // 保存对话框返回后再次复核项目状态、需求冻结与工作区/HEAD 零漂移
+        // 保存对话框返回后再次复核项目状态、需求冻结、经营内容版本与工作区/HEAD 零漂移
         await this.assertProjectReadyForWrite();
-        const [freezeNow, headNow, cleanNow] = await Promise.all([
+        const [freezeNow, headNow, cleanNow, contentNow] = await Promise.all([
           this.queryFreezeSnapshot(),
           G.headSha(this.projectRoot),
           G.isClean(this.projectRoot),
+          this.peekSiteContent ? this.peekSiteContent().catch(() => null) : Promise.resolve(null),
         ]);
-        if (freezeNow.reopenedDraft || !cleanNow || headNow !== liveHeadSha) {
-          throw new PublishForbiddenError('导出过程中检测到项目代码或规格状态发生变动，已中止导出并取消打标。');
+        const contentDrifted =
+          Boolean(siteContent?.enabled || contentNow?.enabled) &&
+          (siteContent?.contentVersion ?? null) !== (contentNow?.contentVersion ?? null);
+        if (freezeNow.reopenedDraft || !cleanNow || headNow !== liveHeadSha || contentDrifted) {
+          throw new PublishForbiddenError('导出过程中检测到项目代码、经营内容或规格状态发生变动，已中止导出并取消打标。');
         }
 
         try {
@@ -783,7 +839,7 @@ export class PublishStore {
         await this.assertProjectReadyForWrite();
 
         const { store, stored } = await this.loadOrCreateLocked(now);
-        const { demoState, liveHeadSha, workspaceClean, preflight } =
+        const { demoState, siteContent, liveHeadSha, workspaceClean, preflight } =
           await this.evaluatePreflightLocked(now);
 
         if (preflight.status !== 'ready' || !liveHeadSha || !workspaceClean) {
@@ -824,6 +880,8 @@ export class PublishStore {
           );
         }
 
+        const approvedPublicManifest =
+          siteContent && siteContent.enabled ? computeApprovedPublicManifest(siteContent) : null;
         const contactFormEndpoint = preflight.contactFormEnabled
           ? extractValidContactFormEndpoint(preflight.contactFormDelivery)
           : null;
@@ -833,6 +891,7 @@ export class PublishStore {
           contactFormEnabled: preflight.contactFormEnabled,
           contactFormEndpoint,
           contactFormDelivery: preflight.contactFormDelivery,
+          approvedPublicManifest,
         });
         const zip = buildDeterministicZip(bundle.entries);
 

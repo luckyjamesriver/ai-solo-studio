@@ -13,6 +13,7 @@ import {
 import { DnsProbeCard } from './DnsProbeCard.js';
 import { PublishPreflightCard } from './PublishPreflightCard.js';
 import { RevertTaxonomyCard } from './RevertTaxonomyCard.js';
+import { MaintenancePromoPanel } from './novice/MaintenancePromoPanel.js';
 
 export type PublishActiveAction =
   | 'idle'
@@ -904,6 +905,14 @@ export function NovicePublishPage({
             rollingBack={activeAction === 'rollback'}
             lastRollbackResult={lastRollbackResult}
             onRollback={handleRollback}
+          />
+
+          {/* 5. V3 A4：公开资源清单、影响追踪、双渠道推广草稿、三档恢复与私有备份演练 */}
+          <MaintenancePromoPanel
+            projectId={effectiveProjectId}
+            onRestoredOrChanged={() => {
+              void refreshState();
+            }}
           />
         </div>
       )}

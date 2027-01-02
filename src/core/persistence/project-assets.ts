@@ -304,6 +304,14 @@ export function buildSanitizedPublicImageBuffer(original: Buffer, format: Suppor
         break;
       }
       if (marker === 0xda) {
+        // 写入固定无隐私公开派生注释段，保证 JPEG 公开派生与原图指纹严格分离
+        const pubCom = Buffer.from('AISS-Public-Asset', 'ascii');
+        const comSeg = Buffer.alloc(4 + pubCom.length);
+        comSeg[0] = 0xff;
+        comSeg[1] = 0xfe;
+        comSeg.writeUInt16BE(2 + pubCom.length, 2);
+        pubCom.copy(comSeg, 4);
+        outParts.push(comSeg);
         outParts.push(Buffer.from(original.subarray(markerStart)));
         break;
       }

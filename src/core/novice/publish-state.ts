@@ -550,9 +550,15 @@ export async function runPublishPreflight(
     const hasPrivacy = /class=["'][^"']*privacy-note[^"']*["']|隐私|privacy/i.test(html);
     const hasContact =
       /id=["']contact-section["']|联系|咨询|contact|mailto:|tel:/i.test(html);
-    if (hasPrivacy && hasContact) {
+    const contactIntentionallyOmitted =
+      /\bdata-v3-contact-mode=["']intentionally_omitted["']/i.test(html) &&
+      loadedSpec !== null &&
+      !loadedSpec.spec.chapters.ch4_coreUserJourney.contactFormEnabled;
+    if (hasPrivacy && (hasContact || contactIntentionallyOmitted)) {
       privacyContactOk = true;
-      privacyContactSummary = '首页已包含清晰的隐私数据说明与访客联系方式/咨询入口。';
+      privacyContactSummary = contactIntentionallyOmitted
+        ? '首页已包含访客隐私说明；本项目按设定不开启公开联系或预约区块。'
+        : '首页已包含清晰的隐私数据说明与访客联系方式/咨询入口。';
       privacyContactSuggestion = null;
     } else if (!hasPrivacy && !hasContact) {
       privacyContactSummary = '首页缺少隐私说明与联系方式说明，发布前需补全以保障访客知情权。';
