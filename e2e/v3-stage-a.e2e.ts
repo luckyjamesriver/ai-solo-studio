@@ -1817,4 +1817,121 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       projBPreferencesCount,
     });
   });
+
+  it('纯 GUI 零绕行真实用户路径：新建空白项目 → 填三问 → 添加条目 → 点第 6 步勾选假设冻结 → 生成三级预览 → 双轨验收 → 体检并导出 ZIP（全程零 window.studio 脚本调用）', async () => {
+    const userData = mkTmp('userdata-pure-gui');
+    const workspaceBase = mkTmp('projects-pure-gui');
+    const exportDir = mkTmp('exports-pure-gui');
+    const blankProjectDir = path.join(workspaceBase, 'pure-gui-tea-site');
+    fs.mkdirSync(blankProjectDir, { recursive: true });
+    const exportedZipPath = path.join(exportDir, 'pure-gui-tea-site.zip');
+
+    const session = await launchStandaloneApp(userData);
+    await dismissDisclosureWithoutConsent(session.page);
+
+    // 1. 首页纯点击「新建空白网站项目」
+    await stubOpenDialogPaths(session.app, [blankProjectDir]);
+    await session.page.getByTestId('home-create-blank-site').click();
+    await session.page.getByTestId('content-manager-panel').waitFor({ timeout: 20_000 });
+
+    // 2. 展开内容面板，仅通过真实输入框填写「三问」并点击保存
+    await session.page.getByTestId('content-manager-toggle').click();
+    await session.page.getByTestId('brief-site-title').fill('竹溪茶器修缮坊');
+    await session.page.getByTestId('brief-what-we-do').fill('提供手工锔瓷修缮与日常茶器养护指导。');
+    await session.page.getByTestId('brief-who-reads').fill('有心爱茶器磕碰需要修复的茶友与街坊');
+    await session.page.getByTestId('brief-desired-action').fill('先看修缮计价方式，再复制送修包装说明。');
+    await session.page.getByTestId('brief-arrival-note').fill('送修前请用气泡膜包好碎片原件。');
+    await session.page.getByTestId('brief-save-btn').click();
+    await session.page.getByTestId('content-manager-notice').waitFor();
+
+    // 3. 切到「2. 内容与价目」标签页，纯表单填写并点击「添加条目」
+    await session.page.getByTestId('content-tab-items').click();
+    await session.page.getByTestId('item-form-group').fill('锔钉修缮');
+    await session.page.getByTestId('item-form-title').fill('茶杯口沿银锔修复');
+    await session.page.getByTestId('item-form-price-kind').selectOption('amount');
+    await session.page.getByTestId('item-form-price-yuan').fill('65');
+    await session.page.getByTestId('item-form-summary').fill('含无铅银钉固定与天然大漆封口');
+    await session.page.getByTestId('item-form-save-btn').click();
+    await session.page.getByTestId('content-items-list').waitFor();
+    expect(await session.page.getByTestId('content-items-list').innerText()).toContain('¥65');
+
+    // 4. 直接点击向导步进条「第 6 步」，逐一勾选关键假设复选框并点击「冻结需求规格」
+    await session.page.getByTestId('wizard-step-6').click();
+    await session.page.getByTestId('plan-assumptions').waitFor();
+    const assumptionBoxes = session.page.locator('[data-testid^="assumption-check-"]');
+    const boxCount = await assumptionBoxes.count();
+    expect(boxCount).toBeGreaterThanOrEqual(1);
+    for (let i = 0; i < boxCount; i++) {
+      const box = assumptionBoxes.nth(i);
+      if (!(await box.isChecked())) {
+        await box.click();
+        await session.page.waitForTimeout(80);
+      }
+    }
+    const freezeBtn = session.page.getByTestId('freeze-spec-button');
+    await expect.poll(async () => await freezeBtn.isEnabled(), { timeout: 10_000 }).toBe(true);
+    await freezeBtn.click();
+    await session.page.getByTestId('plan-frozen-summary').waitFor({ timeout: 15_000 });
+
+    // 5. 点击「前往 Demo 工作台」，依次点击生成 Demo 1 → 推进 Demo 2 → 推进 Demo 3 → 启动预览
+    await session.page.getByTestId('plan-open-demo-studio').click();
+    await session.page.getByTestId('novice-demo-page').waitFor({ timeout: 15_000 });
+    await session.page.getByTestId('demo-bootstrap-btn').click();
+    await session.page.getByTestId('demo-advance-stage-btn').waitFor({ timeout: 20_000 });
+    await session.page.getByTestId('demo-advance-stage-btn').click();
+    await session.page.waitForFunction(
+      () => document.querySelector('[data-testid="demo-stage-title"]')?.textContent?.includes('Demo 2'),
+      { timeout: 20_000 },
+    );
+    await session.page.getByTestId('demo-advance-stage-btn').click();
+    await session.page.getByTestId('demo-stage-max-badge').waitFor({ timeout: 20_000 });
+
+    await session.page.getByTestId('demo-start-preview').click();
+    await session.page.getByTestId('demo-preview-origin').waitFor({ timeout: 15_000 });
+    await session.page.getByTestId('demo-viewport-320').click();
+    await session.page.getByTestId('demo-viewport-desktop').click();
+
+    // 6. 点击「运行机器验收」并勾选用户业务体验 4 项，点击「进入发布准备（N4）」
+    await session.page.getByTestId('demo-run-machine-acceptance').click();
+    await session.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="demo-machine-status"]')
+          ?.getAttribute('data-status') === 'passed',
+      { timeout: 30_000 },
+    );
+    for (const key of ['layoutResponsive', 'coreFlow', 'copyAndAssets', 'annotationsResolved']) {
+      const ck = session.page.getByTestId(`demo-user-check-${key}`);
+      if (!(await ck.isChecked())) {
+        await ck.click();
+        await session.page.waitForTimeout(100);
+      }
+    }
+    const goPublishBtn = session.page.getByTestId('demo-publish-btn');
+    await expect.poll(async () => await goPublishBtn.isEnabled(), { timeout: 10_000 }).toBe(true);
+    await goPublishBtn.click();
+
+    // 7. 发布页点击「开始体检」，通过后点击「导出网站压缩包（ZIP）」并校验真实落盘 ZIP 内容
+    await session.page.getByTestId('novice-publish-page').waitFor({ timeout: 15_000 });
+    await session.page.getByTestId('publish-run-preflight').click();
+    await session.page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="publish-preflight-status"]')
+          ?.getAttribute('data-status') === 'ready',
+      { timeout: 20_000 },
+    );
+
+    await stubSaveDialogPath(session.app, exportedZipPath);
+    await session.page.getByTestId('publish-export-zip-btn').click();
+    await session.page.getByTestId('publish-zip-result').waitFor({ timeout: 15_000 });
+
+    expect(fs.existsSync(exportedZipPath)).toBe(true);
+    const zipEntries = inspectDeterministicZip(fs.readFileSync(exportedZipPath));
+    const indexHtml = zipEntries.find((e) => e.relativePath === 'index.html')?.content.toString('utf8') ?? '';
+    expect(indexHtml).toContain('竹溪茶器修缮坊');
+    expect(indexHtml).toContain('茶杯口沿银锔修复');
+    expect(indexHtml).toContain('65 元');
+    expect(zipEntries.some((e) => e.relativePath === '404.html')).toBe(true);
+  });
 });

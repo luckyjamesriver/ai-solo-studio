@@ -125,6 +125,8 @@ export function InspirationDrawer({
   const [stylePresetName, setStylePresetName] = useState('');
   const [prefScope, setPrefScope] = useState<PreferenceScope>('this_project');
   const [expandedWhyId, setExpandedWhyId] = useState<string | null>(null);
+  const [modelMaterialInput, setModelMaterialInput] = useState('');
+  const [rebuttalTexts, setRebuttalTexts] = useState<Record<string, string>>({});
 
   useEffect(() => {
     setCategory(initialCategory);
@@ -1256,6 +1258,49 @@ export function InspirationDrawer({
               </div>
             </div>
 
+            {/* APP-50：真实云端模型消化新设计资料与反驳重排（与本地规则试排独立标识与记录） */}
+            <div
+              className="box stack-tight"
+              data-testid="insp-model-digest-box"
+              style={{ background: 'var(--color-surface-subtle)' }}
+            >
+              <div className="row sb" style={{ flexWrap: 'wrap' }}>
+                <strong>云端模型消化新设计资料 & 反驳重排（与本地规则推荐独立标识）</strong>
+                <span className="tag">来源标识：云端模型实测</span>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                粘贴一段从未预设过的设计笔记或排版评论，由已连接的云端模型转化为受限版式建议；若你不喜欢某条模型建议，可直接在试排卡上输入反驳理由让模型重新调整。
+              </p>
+              <textarea
+                rows={3}
+                aria-label="新设计资料原文"
+                data-testid="insp-model-material-input"
+                value={modelMaterialInput}
+                disabled={busy}
+                placeholder="粘贴任意新设计资料或排版观察（例如：手艺人小站应像器物展签，标题不抢戏，首屏先把代表作和修补说明摆在视线中央…）"
+                onChange={(e) => setModelMaterialInput(e.target.value)}
+              />
+              <div className="row">
+                <button
+                  type="button"
+                  data-testid="insp-run-model-digest-btn"
+                  disabled={busy || !modelMaterialInput.trim()}
+                  onClick={() =>
+                    void runProjectAction(
+                      {
+                        action: 'run_model_design_digest',
+                        designMaterialText: modelMaterialInput,
+                        targetScope: targetPart,
+                      },
+                      '已由云端模型消化该设计资料并生成可应用试排建议（独立标记为「云端模型实测」）。',
+                    )
+                  }
+                >
+                  请云端模型转化设计建议
+                </button>
+              </div>
+            </div>
+
             {/* 试排结果列表：前后差异、代价说明、工具行号结果、确认应用、撤销、保留意外收获 */}
             {[...projectView.projectRecord.trials]
               .slice(-8)
@@ -1269,6 +1314,14 @@ export function InspirationDrawer({
                   <div className="row sb" style={{ flexWrap: 'wrap' }}>
                     <div className="row" style={{ flexWrap: 'wrap' }}>
                       <strong>{tr.summaryTitle}</strong>
+                      <span
+                        className={tr.recommendationOrigin === 'real_model' ? 'tag ok' : 'tag'}
+                        data-testid={`trial-origin-badge-${tr.id}`}
+                      >
+                        {tr.recommendationOrigin === 'real_model'
+                          ? `云端模型实测${tr.modelLabel ? ` · ${tr.modelLabel}` : ''}`
+                          : '本地确定性规则'}
+                      </span>
                       <span className="tag">对比度 {tr.contrastRatioMeasured}:1</span>
                       <span
                         className={
@@ -1344,10 +1397,53 @@ export function InspirationDrawer({
                   </div>
 
                   <div className="muted">{tr.preservedFactsNote}</div>
+                  {tr.userRebuttalQuote && (
+                    <div className="muted" data-testid={`trial-rebuttal-note-${tr.id}`}>
+                      回应你的反驳：「{tr.userRebuttalQuote}」
+                      {tr.rebuttalOfTrialId ? `（基于上一版 ${tr.rebuttalOfTrialId} 重排）` : ''}
+                    </div>
+                  )}
                   <div><strong>变化：</strong>{tr.changedFactsNote}</div>
                   <div className="muted"><strong>取舍与代价：</strong>{tr.tradeoffCostNote}</div>
                   {tr.regressionBlockReason && (
                     <p className="error" style={{ margin: 0 }}>{tr.regressionBlockReason}</p>
+                  )}
+
+                  {tr.recommendationOrigin === 'real_model' && (
+                    <div className="row" style={{ flexWrap: 'wrap' }} data-testid={`trial-rebuttal-row-${tr.id}`}>
+                      <input
+                        type="text"
+                        aria-label="对模型设计建议提出反驳"
+                        data-testid={`trial-rebuttal-input-${tr.id}`}
+                        style={{ flex: '1 1 260px' }}
+                        value={rebuttalTexts[tr.id] ?? ''}
+                        disabled={busy}
+                        placeholder="不认同这个方向？输入反驳（如：太像促销海报，不要高对比标题，改成安静舒展留白）"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setRebuttalTexts((prev) => ({ ...prev, [tr.id]: val }));
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="secondary"
+                        data-testid={`trial-rebuttal-btn-${tr.id}`}
+                        disabled={busy || !(rebuttalTexts[tr.id] ?? '').trim()}
+                        onClick={() =>
+                          void runProjectAction(
+                            {
+                              action: 'run_model_design_digest',
+                              rebuttalOfTrialId: tr.id,
+                              userRebuttal: rebuttalTexts[tr.id] ?? '',
+                              targetScope: tr.targetScope,
+                            },
+                            '云端模型已理解你的反驳意见并生成重排方案（同时已记入本项目排除偏好）。',
+                          )
+                        }
+                      >
+                        反驳并让模型重排
+                      </button>
+                    </div>
                   )}
 
                   {tr.toolFindings.length > 0 && (

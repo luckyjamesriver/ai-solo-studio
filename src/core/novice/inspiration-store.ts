@@ -14,8 +14,13 @@ import {
   readGlobalInspirationAssetBuffer,
 } from '../persistence/project-assets.js';
 import { SerialGate } from '../proc/serial-gate.js';
-import type { LayoutVariant, SiteContentRecord, SiteStyleOverrides } from './content-schema.js';
-import type { SiteContentStore, SiteContentWorkspaceView } from './content-store.js';
+import { SiteStyleOverridesSchema, type LayoutVariant, type SiteContentRecord, type SiteStyleOverrides } from './content-schema.js';
+import type {
+  ContentBudgetGuardLike,
+  ModelTextGenerationInput,
+  SiteContentStore,
+  SiteContentWorkspaceView,
+} from './content-store.js';
 import {
   APPROVED_RESPONSIVE_AUDIT_TOOL_ID,
   buildJustChangeOneTrials,
@@ -1172,6 +1177,9 @@ export interface ProjectInspirationStoreOptions {
   getRecordStore: () => Promise<RecordStore>;
   globalStore: GlobalInspirationStore;
   siteContentStore: SiteContentStore;
+  budgetGuard?: ContentBudgetGuardLike;
+  requireDisclosureAccepted?: () => Promise<void>;
+  invokeTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
   recordId?: string;
 }
 
@@ -1242,6 +1250,9 @@ export class ProjectInspirationStore {
   private readonly getRecordStore: () => Promise<RecordStore>;
   private readonly globalStore: GlobalInspirationStore;
   private readonly siteContentStore: SiteContentStore;
+  private readonly budgetGuard: ContentBudgetGuardLike | undefined;
+  private readonly requireDisclosureAccepted: (() => Promise<void>) | undefined;
+  private readonly invokeTextModel: ProjectInspirationStoreOptions['invokeTextModel'];
   private readonly recordId: string;
   private readonly gate = new SerialGate();
 
@@ -1251,6 +1262,9 @@ export class ProjectInspirationStore {
     this.getRecordStore = opts.getRecordStore;
     this.globalStore = opts.globalStore;
     this.siteContentStore = opts.siteContentStore;
+    this.budgetGuard = opts.budgetGuard;
+    this.requireDisclosureAccepted = opts.requireDisclosureAccepted;
+    this.invokeTextModel = opts.invokeTextModel;
     this.recordId = opts.recordId ?? DEFAULT_PROJECT_INSPIRATION_ID;
   }
 
@@ -1552,6 +1566,269 @@ export class ProjectInspirationStore {
         view: await this.buildViewFromStored(saved, cat, now),
       };
     });
+  }
+
+  /**
+   * APP-50：真实云端模型消化从未见过的设计资料并提出受限可应用版式建议，支持用户反驳后理解并重排。
+   * 强制标记 `recommendationOrigin: 'real_model'`，与本地规则推荐及试排严格分列记录。
+   */
+  async runRealModelDesignDigest(
+    opts: {
+      candidateId?: string | null;
+      designMaterialText?: string;
+      rebuttalOfTrialId?: string | null;
+      userRebuttal?: string;
+      targetScope?: DigestTrialRecord['targetScope'];
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{ trial: DigestTrialRecord; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    let releaseBudget: (() => void) | undefined;
+    if (this.budgetGuard) {
+      const budgetCheck = await this.budgetGuard.checkBeforeRequest();
+      if (!budgetCheck.allowed) {
+        throw new Error(budgetCheck.reason ?? '已触达本地月度预算上限，已停止发出云端设计建议请求。');
+      }
+      releaseBudget = budgetCheck.release;
+    }
+    try {
+      if (this.requireDisclosureAccepted) {
+        await this.requireDisclosureAccepted();
+      }
+      if (!this.invokeTextModel) {
+        throw new Error(
+          '当前尚未连接可用的云端文字模型通道，请在「设置 → AI 与角色」连接模型后再运行真实模型设计建议（离线时可继续使用本地规则试排）。',
+        );
+      }
+
+      return await this.gate.runTracked(async () => {
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const [globalLib, contentWs] = await Promise.all([
+          this.globalStore.readLibrary(now),
+          this.siteContentStore.getWorkspace(now),
+        ]);
+        const cur = stored.value;
+        const cand = opts.candidateId
+          ? globalLib.candidates.find((c) => c.id === opts.candidateId) ?? null
+          : null;
+        const prevTrial = opts.rebuttalOfTrialId
+          ? cur.trials.find((t) => t.id === opts.rebuttalOfTrialId) ?? null
+          : null;
+        const cleanRebuttal = (opts.userRebuttal ?? '').trim().slice(0, 300);
+        const materialText = (
+          opts.designMaterialText?.trim() ||
+          cand?.supplementedBodyText ||
+          cand?.principleRuleText ||
+          cand?.plainImprovementSummary ||
+          prevTrial?.summaryTitle ||
+          ''
+        ).slice(0, 3000);
+
+        if (!materialText && !cleanRebuttal) {
+          throw new Error('请提供要让模型消化的新设计资料文本，或对已有模型试排输入你的反驳意见。');
+        }
+
+        const beforeStyle = structuredClone(contentWs.record.styleOverrides);
+        const beforeLayout = contentWs.record.layoutVariant;
+
+        const res = await this.invokeTextModel!({
+          systemPrompt: [
+            '你是受限建站版式与视觉层级顾问。请阅读用户给出的新设计资料（及可选的用户反驳意见），将其转化为受限、安全、可撤销的站点样式参数建议。',
+            '严格只输出一个 JSON 对象，格式如下：',
+            '{"summaryTitle":"简短白话标题","spacingScale":"compact|balanced|airy","headingHierarchy":"calm|editorial|bold_contrast","cardImageRatio":"16:10|4:3|1:1|3:4","motionIntensity":"none|subtle","layoutVariant":"content_first|action_first","customPalette":null,"changedFactsNote":"说明具体调整了哪些视觉层级以及为何回应了资料或反驳","tradeoffCostNote":"诚实说明该版式的阅读取舍代价"}',
+            '铁律：1. 若用户开启了 lockPalette 或未要求换色，customPalette 必须输出 null；若允许换色，background/surface/accent/text 必须是 #RRGGBB 且正文对比度 >= 4.5:1。2. 若存在 userRebuttal（例如嫌弃太像促销海报、高对比刺眼、太挤等），必须实质调整对应枚举参数（如从 bold_contrast 改为 calm/editorial、从 compact 改为 airy 等），绝不可原样重复上一版参数！',
+          ].join('\n'),
+          userPrompt: JSON.stringify({
+            siteBrief: {
+              siteTitle: contentWs.record.brief.siteTitle,
+              whatWeDo: contentWs.record.brief.whatWeDo,
+              publicItemCount: contentWs.publicManifestSummary.publicItemCount,
+            },
+            fieldLocks: cur.fieldLocks,
+            currentStyle: {
+              layoutVariant: beforeLayout,
+              spacingScale: beforeStyle.spacingScale,
+              headingHierarchy: beforeStyle.headingHierarchy,
+              cardImageRatio: beforeStyle.cardImageRatio,
+              motionIntensity: beforeStyle.motionIntensity,
+            },
+            projectPreferences: cur.projectPreferences.slice(-8).map((p) => ({
+              polarity: p.polarity,
+              dimension: p.dimension,
+              quote: p.userQuote,
+            })),
+            unseenDesignMaterial: materialText,
+            ...(prevTrial
+              ? {
+                  previousModelProposal: {
+                    trialId: prevTrial.id,
+                    summaryTitle: prevTrial.summaryTitle,
+                    afterLayoutVariant: prevTrial.afterLayoutVariant,
+                    afterStyle: prevTrial.afterStyle,
+                  },
+                }
+              : {}),
+            ...(cleanRebuttal ? { userRebuttal: cleanRebuttal } : {}),
+          }),
+        });
+        if (this.budgetGuard) {
+          await this.budgetGuard.recordUsage({ estimatedCostCny: 0.01, requests: 1 });
+        }
+
+        const parsed = JSON.parse(res.rawJson) as Record<string, unknown>;
+        const validSpacing =
+          parsed.spacingScale === 'compact' || parsed.spacingScale === 'balanced' || parsed.spacingScale === 'airy'
+            ? parsed.spacingScale
+            : beforeStyle.spacingScale;
+        const validHeading =
+          parsed.headingHierarchy === 'calm' ||
+          parsed.headingHierarchy === 'editorial' ||
+          parsed.headingHierarchy === 'bold_contrast'
+            ? parsed.headingHierarchy
+            : beforeStyle.headingHierarchy;
+        const validRatio =
+          parsed.cardImageRatio === '16:10' ||
+          parsed.cardImageRatio === '4:3' ||
+          parsed.cardImageRatio === '1:1' ||
+          parsed.cardImageRatio === '3:4'
+            ? parsed.cardImageRatio
+            : beforeStyle.cardImageRatio;
+        const validMotion =
+          parsed.motionIntensity === 'none' || parsed.motionIntensity === 'subtle'
+            ? parsed.motionIntensity
+            : beforeStyle.motionIntensity;
+        const afterLayout: LayoutVariant =
+          parsed.layoutVariant === 'content_first' || parsed.layoutVariant === 'action_first'
+            ? parsed.layoutVariant
+            : beforeLayout;
+
+        let nextPalette = beforeStyle.customPalette;
+        let paletteLockNote = '';
+        if (parsed.customPalette && typeof parsed.customPalette === 'object') {
+          if (cur.fieldLocks.lockPalette) {
+            paletteLockNote = '（模型建议的配色已被「锁定当前用色」自动拦截，保留你锁定的原配色）';
+          } else {
+            const palCheck = SiteStyleOverridesSchema.shape.customPalette.safeParse(parsed.customPalette);
+            if (palCheck.success) {
+              nextPalette = palCheck.data;
+            }
+          }
+        }
+
+        const sourceIds = cand
+          ? [cand.id]
+          : prevTrial
+            ? [...prevTrial.sourceCandidateIds]
+            : [];
+        const afterStyle: SiteStyleOverrides = {
+          spacingScale: validSpacing,
+          headingHierarchy: validHeading,
+          cardImageRatio: validRatio,
+          motionIntensity: validMotion,
+          customPalette: nextPalette,
+          appliedInspirationIds:
+            sourceIds.length > 0
+              ? [...new Set([...beforeStyle.appliedInspirationIds, ...sourceIds])].slice(-30)
+              : [...beforeStyle.appliedInspirationIds],
+        };
+
+        const activeBg = afterStyle.customPalette?.background ?? '#FFFFFF';
+        const activeText = afterStyle.customPalette?.text ?? '#1F2328';
+        const contrast = measureContrastRatio(activeBg, activeText);
+
+        const preservedParts = ['全部真实条目价格', '联系方式与公开范围'];
+        if (cur.fieldLocks.lockTitle) preservedParts.unshift('已锁定标题');
+        if (cur.fieldLocks.lockBody) preservedParts.unshift('已锁定正文文案');
+        if (cur.fieldLocks.lockPhotos) preservedParts.unshift('已锁定本人照片及顺序');
+        if (cur.fieldLocks.lockPalette) preservedParts.unshift('已锁定既有配色');
+
+        const iso = now.toISOString();
+        const rawSummary =
+          typeof parsed.summaryTitle === 'string' && parsed.summaryTitle.trim()
+            ? parsed.summaryTitle.trim()
+            : cleanRebuttal
+              ? `按反驳意见重排：${cleanRebuttal.slice(0, 28)}`
+              : `模型消化新资料建议：${materialText.slice(0, 28)}`;
+
+        const trial: DigestTrialRecord = {
+          id: makeInspirationId('trial-llm'),
+          pipelineKind: 'real_model_design_digest',
+          recommendationOrigin: 'real_model',
+          modelLabel: res.modelLabel.slice(0, 160),
+          rebuttalOfTrialId: prevTrial?.id ?? null,
+          userRebuttalQuote: cleanRebuttal || null,
+          sourceCandidateIds: sourceIds,
+          targetScope: opts.targetScope ?? cand?.targetSitePart ?? 'whole_site',
+          selectedDimension: 'layout',
+          cropBox: null,
+          summaryTitle: `[云端模型建议] ${rawSummary}`.slice(0, 160),
+          preservedFactsNote: `严格保留：${preservedParts.join('、')}（未改动任何业务文字与金额）${paletteLockNote}。`.slice(0, 300),
+          changedFactsNote: (
+            typeof parsed.changedFactsNote === 'string' && parsed.changedFactsNote.trim()
+              ? `${parsed.changedFactsNote.trim()}（参数：留白=${afterStyle.spacingScale}，字阶=${afterStyle.headingHierarchy}，结构=${afterLayout}）`
+              : `模型建议调整为：留白=${afterStyle.spacingScale}，字阶=${afterStyle.headingHierarchy}，图幅=${afterStyle.cardImageRatio}，结构=${afterLayout}`
+          ).slice(0, 300),
+          tradeoffCostNote: (
+            typeof parsed.tradeoffCostNote === 'string' && parsed.tradeoffCostNote.trim()
+              ? parsed.tradeoffCostNote.trim()
+              : '仅变更受限版式令牌，随时可一键撤销还原。'
+          ).slice(0, 300),
+          beforeStyle,
+          afterStyle,
+          beforeLayoutVariant: beforeLayout,
+          afterLayoutVariant: afterLayout,
+          mobileCheckPassed: contrast >= 4.5,
+          contrastRatioMeasured: contrast,
+          lockIntegrityPassed: true,
+          regressionBlockReason:
+            contrast < 4.5 ? `模型建议配色对比度仅 ${contrast}:1，低于手机可读标准 4.5:1，已自动拦截` : null,
+          toolFindings: [],
+          status: contrast >= 4.5 ? 'preview_ready' : 'blocked_regression',
+          createdAt: iso,
+          decidedAt: null,
+        };
+
+        let nextPrefs = cur.projectPreferences;
+        if (cleanRebuttal && !globalLib.learningPaused) {
+          const inferredDim: AestheticDimension =
+            prevTrial && prevTrial.afterStyle.headingHierarchy !== afterStyle.headingHierarchy
+              ? 'typography'
+              : prevTrial && prevTrial.afterStyle.spacingScale !== afterStyle.spacingScale
+                ? 'spacing'
+                : 'layout';
+          const rebuttalPref: AestheticPreferenceRule = {
+            id: makeInspirationId('pref'),
+            candidateId: cand?.id ?? prevTrial?.sourceCandidateIds[0] ?? null,
+            dimension: inferredDim,
+            polarity: 'exclude',
+            desiredValueHint: `${afterStyle.spacingScale}/${afterStyle.headingHierarchy}`,
+            userQuote: cleanRebuttal.slice(0, 240),
+            scope: 'this_project',
+            createdAt: iso,
+          };
+          nextPrefs = [...nextPrefs, rebuttalPref].slice(-100);
+        }
+
+        const saved = await this.commitLocked(
+          store,
+          stored.revision,
+          {
+            ...cur,
+            projectPreferences: nextPrefs,
+            trials: [...cur.trials, trial].slice(-60),
+            updatedAt: iso,
+          },
+          cleanRebuttal ? 'project_inspiration_model_rebuttal' : 'project_inspiration_model_digest',
+        );
+        return {
+          trial,
+          view: await this.buildViewFromStored(saved, cat, now),
+        };
+      });
+    } finally {
+      releaseBudget?.();
+    }
   }
 
   /** 消化链路 2（APP-20）：参考截图圈选局部 + 单一指定维度试排 */
@@ -2188,6 +2465,29 @@ export class ProjectInspirationStore {
           {
             candidateId: typeof obj.candidateId === 'string' ? obj.candidateId : null,
             principleText: typeof obj.principleText === 'string' ? obj.principleText : undefined,
+            targetScope:
+              obj.targetScope === 'hero' ||
+              obj.targetScope === 'content_list' ||
+              obj.targetScope === 'pricing' ||
+              obj.targetScope === 'hotspot_showcase'
+                ? obj.targetScope
+                : 'whole_site',
+            category: cat,
+          },
+          now,
+        );
+        return { view: res.view, trial: res.trial };
+      }
+      case 'run_model_design_digest': {
+        const res = await this.runRealModelDesignDigest(
+          {
+            candidateId: typeof obj.candidateId === 'string' && obj.candidateId.trim() ? obj.candidateId.trim() : null,
+            ...(typeof obj.designMaterialText === 'string' ? { designMaterialText: obj.designMaterialText } : {}),
+            rebuttalOfTrialId:
+              typeof obj.rebuttalOfTrialId === 'string' && obj.rebuttalOfTrialId.trim()
+                ? obj.rebuttalOfTrialId.trim()
+                : null,
+            ...(typeof obj.userRebuttal === 'string' ? { userRebuttal: obj.userRebuttal } : {}),
             targetScope:
               obj.targetScope === 'hero' ||
               obj.targetScope === 'content_list' ||

@@ -9,6 +9,7 @@ import type {
   CsvProofreadReport,
   ItemPrice,
   MediaAssetRecord,
+  VisionExtractionBatch,
 } from '../../core/novice/content-schema.js';
 
 export type ContentManagerTab = 'brief' | 'items' | 'assets' | 'csv';
@@ -95,6 +96,39 @@ export function ContentManagerPanel({
   const [csvReport, setCsvReport] = useState<CsvProofreadReport | null>(null);
   const [csvValidOnly, setCsvValidOnly] = useState(false);
   const [pendingDeleteAssetId, setPendingDeleteAssetId] = useState<string | null>(null);
+  const [detectedAiAvailable, setDetectedAiAvailable] = useState(false);
+  const [visionDraftBatchId, setVisionDraftBatchId] = useState<string | null>(null);
+  const [visionRowsDraft, setVisionRowsDraft] = useState<
+    Array<{
+      rowId?: string;
+      decision: 'accept' | 'discard' | 'added_missed';
+      title: string;
+      group: string;
+      rawPriceYuan: string;
+      summary: string;
+    }>
+  >([]);
+
+  const effectiveAiAvailable = aiTextAvailable || detectedAiAvailable;
+
+  const syncVisionDraftFromBatch = useCallback((batch: VisionExtractionBatch | undefined) => {
+    if (!batch) {
+      setVisionDraftBatchId(null);
+      setVisionRowsDraft([]);
+      return;
+    }
+    setVisionDraftBatchId(batch.batchId);
+    setVisionRowsDraft(
+      batch.candidates.map((c) => ({
+        rowId: c.rowId,
+        decision: 'accept',
+        title: c.title,
+        group: c.group,
+        rawPriceYuan: c.rawPriceYuan,
+        summary: c.summary,
+      })),
+    );
+  }, []);
 
   const reqSeqRef = useRef(0);
 
@@ -115,10 +149,24 @@ export function ContentManagerPanel({
     setLoading(true);
     setError(null);
     try {
-      const ws = await studio().siteGetWorkspace(projectId);
+      const [ws] = await Promise.all([
+        studio().siteGetWorkspace(projectId),
+        typeof studio().listProviderProfiles === 'function'
+          ? studio()
+              .listProviderProfiles()
+              .then((profiles) => {
+                if (reqSeqRef.current === seq) {
+                  setDetectedAiAvailable(profiles.some((p) => p.available));
+                }
+              })
+              .catch(() => undefined)
+          : Promise.resolve(),
+      ]);
       if (reqSeqRef.current !== seq) return;
       setWorkspace(ws);
       syncBriefInputs(ws);
+      const latestVision = ws.record.pendingVisionBatches?.[ws.record.pendingVisionBatches.length - 1];
+      syncVisionDraftFromBatch(latestVision);
     } catch (e) {
       if (reqSeqRef.current === seq) {
         setError(e instanceof Error ? e.message : String(e));
@@ -126,7 +174,7 @@ export function ContentManagerPanel({
     } finally {
       if (reqSeqRef.current === seq) setLoading(false);
     }
-  }, [canUseContentApi, projectId, syncBriefInputs]);
+  }, [canUseContentApi, projectId, syncBriefInputs, syncVisionDraftFromBatch]);
 
   useEffect(() => {
     setWorkspace(null);
@@ -211,6 +259,18 @@ export function ContentManagerPanel({
       }
       if (out.csvReport !== undefined) {
         setCsvReport(out.csvReport);
+      }
+      if (out.visionBatch) {
+        syncVisionDraftFromBatch(out.visionBatch);
+      } else if (
+        payload.action === 'commit_vision_proofread' ||
+        payload.action === 'cancel_vision_batch'
+      ) {
+        const nextPending =
+          out.workspace.record.pendingVisionBatches?.[
+            out.workspace.record.pendingVisionBatches.length - 1
+          ];
+        syncVisionDraftFromBatch(nextPending);
       }
       if (out.imageImport) {
         const errPart =
@@ -944,7 +1004,7 @@ export function ContentManagerPanel({
                               >
                                 本地规则建议
                               </button>
-                              {aiTextAvailable && (
+                              {effectiveAiAvailable && (
                                 <button
                                   type="button"
                                   className="secondary"
@@ -1268,6 +1328,20 @@ export function ContentManagerPanel({
                               >
                                 替换图片
                               </button>
+                              <button
+                                type="button"
+                                className="secondary"
+                                data-testid={`asset-vision-extract-btn-${asset.id}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  void runMutation(
+                                    { action: 'extract_vision_candidates', assetId: asset.id },
+                                    '已从图片提取候选资料（未改动正式条目，请在下方核对表修正错项、补录漏项后确认入库）。',
+                                  )
+                                }
+                              >
+                                AI 识图提取并核对
+                              </button>
                               {pendingDeleteAssetId === asset.id ? (
                                 <button
                                   type="button"
@@ -1314,6 +1388,211 @@ export function ContentManagerPanel({
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {/* APP-47：多模态图片识别人工核对表（核对错项、补录漏项、剔除误识项） */}
+                  {rec && (rec.pendingVisionBatches ?? []).length > 0 && visionDraftBatchId && (
+                    <div className="box stack-tight" data-testid="vision-proofread-panel">
+                      <div className="row sb" style={{ flexWrap: 'wrap' }}>
+                        <strong>
+                          图片识别人工核对表（来源照片：
+                          {rec.pendingVisionBatches?.find((b) => b.batchId === visionDraftBatchId)?.originalFilename ?? visionDraftBatchId}
+                          ）
+                        </strong>
+                        <span className="tag">
+                          {rec.pendingVisionBatches?.find((b) => b.batchId === visionDraftBatchId)?.modelLabel ?? '多模态模型'}
+                        </span>
+                      </div>
+                      <p className="muted" style={{ margin: 0 }}>
+                        AI 识图结果绝不自动入库：请对照原照片修正识别有误的名称或金额（计入「错项修正」）、剔除多余误识行，或点击下方「+ 补录模型漏认条目」（计入「漏项补录」）。
+                      </p>
+                      <div style={{ overflowX: 'auto' }}>
+                        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                          <thead>
+                            <tr style={{ borderBottom: '1px solid var(--color-border)' }}>
+                              <th style={{ padding: '6px' }}>处理方式</th>
+                              <th style={{ padding: '6px' }}>条目名称</th>
+                              <th style={{ padding: '6px' }}>分组</th>
+                              <th style={{ padding: '6px' }}>价格（元，空=待确认，0=免费）</th>
+                              <th style={{ padding: '6px' }}>简短说明</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {visionRowsDraft.map((vr, idx) => (
+                              <tr
+                                key={vr.rowId ?? `added-${idx}`}
+                                data-testid={`vision-proofread-row-${idx}`}
+                                style={{ borderBottom: '1px solid var(--color-row-divider)' }}
+                              >
+                                <td style={{ padding: '6px' }}>
+                                  <select
+                                    aria-label={`第 ${idx + 1} 行处理方式`}
+                                    data-testid={`vision-row-decision-${idx}`}
+                                    value={vr.decision}
+                                    disabled={busy}
+                                    onChange={(e) => {
+                                      const val = e.target.value as 'accept' | 'discard' | 'added_missed';
+                                      setVisionRowsDraft((prev) =>
+                                        prev.map((item, i) => (i === idx ? { ...item, decision: val } : item)),
+                                      );
+                                    }}
+                                  >
+                                    {vr.rowId ? (
+                                      <>
+                                        <option value="accept">确认采用</option>
+                                        <option value="discard">误识剔除</option>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <option value="added_missed">漏项补录</option>
+                                        <option value="discard">取消此补录行</option>
+                                      </>
+                                    )}
+                                  </select>
+                                </td>
+                                <td style={{ padding: '6px' }}>
+                                  <input
+                                    type="text"
+                                    aria-label={`第 ${idx + 1} 行名称`}
+                                    data-testid={`vision-row-title-${idx}`}
+                                    value={vr.title}
+                                    disabled={busy || vr.decision === 'discard'}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setVisionRowsDraft((prev) =>
+                                        prev.map((item, i) => (i === idx ? { ...item, title: val } : item)),
+                                      );
+                                    }}
+                                  />
+                                </td>
+                                <td style={{ padding: '6px' }}>
+                                  <input
+                                    type="text"
+                                    aria-label={`第 ${idx + 1} 行分组`}
+                                    value={vr.group}
+                                    disabled={busy || vr.decision === 'discard'}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setVisionRowsDraft((prev) =>
+                                        prev.map((item, i) => (i === idx ? { ...item, group: val } : item)),
+                                      );
+                                    }}
+                                  />
+                                </td>
+                                <td style={{ padding: '6px' }}>
+                                  <input
+                                    type="text"
+                                    aria-label={`第 ${idx + 1} 行价格`}
+                                    data-testid={`vision-row-price-${idx}`}
+                                    value={vr.rawPriceYuan}
+                                    disabled={busy || vr.decision === 'discard'}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setVisionRowsDraft((prev) =>
+                                        prev.map((item, i) => (i === idx ? { ...item, rawPriceYuan: val } : item)),
+                                      );
+                                    }}
+                                  />
+                                </td>
+                                <td style={{ padding: '6px' }}>
+                                  <input
+                                    type="text"
+                                    aria-label={`第 ${idx + 1} 行说明`}
+                                    value={vr.summary}
+                                    disabled={busy || vr.decision === 'discard'}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setVisionRowsDraft((prev) =>
+                                        prev.map((item, i) => (i === idx ? { ...item, summary: val } : item)),
+                                      );
+                                    }}
+                                  />
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="row" style={{ flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="secondary"
+                          data-testid="vision-add-missed-btn"
+                          disabled={busy}
+                          onClick={() =>
+                            setVisionRowsDraft((prev) => [
+                              ...prev,
+                              {
+                                decision: 'added_missed',
+                                title: '',
+                                group: '',
+                                rawPriceYuan: '',
+                                summary: '',
+                              },
+                            ])
+                          }
+                        >
+                          + 补录模型漏认条目
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="vision-commit-btn"
+                          disabled={busy}
+                          onClick={() =>
+                            void runMutation(
+                              {
+                                action: 'commit_vision_proofread',
+                                batchId: visionDraftBatchId,
+                                verifiedRows: visionRowsDraft,
+                              },
+                              '已完成人工核对并生成漏项/错项核对报告，核实无误的条目已入库。',
+                            )
+                          }
+                        >
+                          确认核对结果并入库
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          data-testid="vision-cancel-btn"
+                          disabled={busy}
+                          onClick={() =>
+                            void runMutation(
+                              { action: 'cancel_vision_batch', batchId: visionDraftBatchId },
+                              '已放弃本次识图候选，原稿未做任何改动。',
+                            )
+                          }
+                        >
+                          取消本次识图（保留原稿）
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {rec && (rec.visionProofreadReports ?? []).length > 0 && (
+                    <div className="box stack-tight" data-testid="vision-proofread-summary">
+                      <strong>最近一次图片识别人工核对报告</strong>
+                      {(() => {
+                        const rep = rec.visionProofreadReports![rec.visionProofreadReports!.length - 1]!;
+                        return (
+                          <div className="stack-tight">
+                            <div className="row" style={{ flexWrap: 'wrap' }}>
+                              <span className="tag">{rep.modelLabel}</span>
+                              <span className="tag ok">原样准确 {rep.exactAcceptedCount} 项</span>
+                              <span className="tag warn">错项修正 {rep.correctedWrongItems.length} 项</span>
+                              <span className="tag warn">漏项补录 {rep.addedMissedItems.length} 项</span>
+                              <span className="tag">误识剔除 {rep.discardedExtraItems.length} 项</span>
+                            </div>
+                            {rep.correctedWrongItems.length > 0 && (
+                              <div className="muted">错项修正明细：{rep.correctedWrongItems.join('；')}</div>
+                            )}
+                            {rep.addedMissedItems.length > 0 && (
+                              <div className="muted">漏项补录明细：{rep.addedMissedItems.join('；')}</div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>

@@ -327,6 +327,50 @@ export const ChangeImpactEntrySchema = z
   .strict();
 export type ChangeImpactEntry = z.infer<typeof ChangeImpactEntrySchema>;
 
+/**
+ * APP-47：多模态图片识图提取候选与人工核对差异报告（准确项 / 错项修正 / 漏项补录 / 误识剔除）。
+ * 未经人工逐项核对确认前，绝不直接写入正式公开条目。
+ */
+export const VisionExtractedCandidateSchema = z
+  .object({
+    rowId: z.string().regex(STABLE_ENTITY_ID_RE),
+    title: z.string().max(120),
+    group: z.string().max(60),
+    rawPriceYuan: z.string().max(40),
+    summary: z.string().max(400),
+    confidenceNote: z.string().max(240),
+  })
+  .strict();
+export type VisionExtractedCandidate = z.infer<typeof VisionExtractedCandidateSchema>;
+
+export const VisionExtractionBatchSchema = z
+  .object({
+    batchId: z.string().regex(/^[a-z0-9][a-z0-9-]{2,63}$/),
+    assetId: z.string().regex(/^[a-z0-9][a-z0-9-]{2,63}$/),
+    originalFilename: z.string().min(1).max(200),
+    modelLabel: z.string().min(1).max(160),
+    candidates: z.array(VisionExtractedCandidateSchema).max(50),
+    createdAt: z.string().min(1).max(64),
+  })
+  .strict();
+export type VisionExtractionBatch = z.infer<typeof VisionExtractionBatchSchema>;
+
+export const VisionProofreadReportSchema = z
+  .object({
+    batchId: z.string().regex(/^[a-z0-9][a-z0-9-]{2,63}$/),
+    assetId: z.string().regex(/^[a-z0-9][a-z0-9-]{2,63}$/),
+    modelLabel: z.string().min(1).max(160),
+    extractedCount: z.number().int().min(0),
+    exactAcceptedCount: z.number().int().min(0),
+    correctedWrongItems: z.array(z.string().max(200)).max(50),
+    addedMissedItems: z.array(z.string().max(200)).max(50),
+    discardedExtraItems: z.array(z.string().max(200)).max(50),
+    committedItemIds: z.array(z.string().regex(STABLE_ENTITY_ID_RE)).max(50),
+    committedAt: z.string().min(1).max(64),
+  })
+  .strict();
+export type VisionProofreadReport = z.infer<typeof VisionProofreadReportSchema>;
+
 export const SiteContentRecordSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -347,6 +391,8 @@ export const SiteContentRecordSchema = z
     manualConflicts: z.array(ManualEditConflictSchema).max(30),
     lastChangeImpacts: z.array(ChangeImpactEntrySchema).max(40),
     historySnapshots: z.array(ContentHistorySnapshotSchema).max(40),
+    pendingVisionBatches: z.array(VisionExtractionBatchSchema).max(20).optional(),
+    visionProofreadReports: z.array(VisionProofreadReportSchema).max(30).optional(),
     createdAt: z.string().min(1).max(64),
     updatedAt: z.string().min(1).max(64),
   })

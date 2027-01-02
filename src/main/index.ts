@@ -6,7 +6,7 @@ import { setSupplementalPath } from '../core/env/host-env.js';
 import { resolveHostTools, resolveTool } from '../core/env/path.js';
 import { validateProjectPath } from '../core/env/project-path.js';
 import { runHealthCheck, type HealthReport } from '../core/env/health.js';
-import { buildNoviceEnvSummary, type NoviceEnvSummary } from '../core/env/runtime-tiers.js';
+import { buildNoviceEnvSummary, supportsVisionRecognition, type NoviceEnvSummary } from '../core/env/runtime-tiers.js';
 import * as G from '../core/git/git.js';
 import type { SandboxCommandRunner } from '../core/checks/scripts.js';
 import type { DetectResult } from '../core/executor/types.js';
@@ -623,6 +623,60 @@ async function createController(dir: string): Promise<TaskController> {
       const lastBrace = res.text.lastIndexOf('}');
       if (firstBrace < 0 || lastBrace <= firstBrace) {
         throw new Error('模型返回格式无法解析为结构化候选建议，原稿未做任何改动。');
+      }
+      return {
+        modelLabel: `${rawProfile.label}（${res.model || rawProfile.model}）`,
+        rawJson: redactApiSecrets(res.text.slice(firstBrace, lastBrace + 1), secret),
+      };
+    },
+    invokeContentVisionModel: async ({ systemPrompt, userPrompt, image }) => {
+      const profiles = await providerProfileStore().listProfiles();
+      const readyVision = profiles.find(
+        (p) => p.available && supportsVisionRecognition(p.presetId, p.model),
+      );
+      if (!readyVision) {
+        const textOnly = profiles.find((p) => p.available);
+        if (textOnly) {
+          throw new Error(
+            `当前已连接的模型「${textOnly.label}（${textOnly.model}）」仅支持文字生成，不支持图片多模态识别（Vision）。请在「设置 → AI 与角色」连接支持识图的多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet）后再试，系统不会将照片发往纯文本接口或伪造识图结果。`,
+          );
+        }
+        throw new Error(
+          '当前尚未连接多模态 AI 通道，请在「设置 → AI 与角色」连接支持识图的模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet），或改用表格粘贴/手动录入。',
+        );
+      }
+      const rawProfile = await providerProfileStore().getProfile(readyVision.id);
+      if (!rawProfile) {
+        throw new Error('所选 AI 服务商配置不可用。');
+      }
+      const secret = rawProfile.requiresKey ? await providerProfileStore().getSecret(readyVision.id) : null;
+      const res = await callProviderModel({
+        protocol: rawProfile.protocol,
+        endpoint: rawProfile.endpoint,
+        model: rawProfile.model,
+        secret,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt, images: [image] }],
+        maxTokens: 1500,
+        timeoutMs: 60_000,
+      });
+      if (!res.ok) {
+        const cleanMsg = redactApiSecrets(res.message, secret);
+        if (
+          res.status === 400 ||
+          res.status === 422 ||
+          /image|vision|multimodal|content.*array|deserialize/i.test(cleanMsg)
+        ) {
+          throw new Error(
+            `当前已连接的模型「${rawProfile.label}（${rawProfile.model}）」不支持图片多模态识别（${cleanMsg}）。请在「设置 → AI 与角色」连接支持识图的多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet）后再试。`,
+          );
+        }
+        throw new Error(cleanMsg);
+      }
+      const firstBrace = res.text.indexOf('{');
+      const lastBrace = res.text.lastIndexOf('}');
+      if (firstBrace < 0 || lastBrace <= firstBrace) {
+        throw new Error('多模态模型返回格式无法解析为结构化候选列表，原稿未做任何改动。');
       }
       return {
         modelLabel: `${rawProfile.label}（${res.model || rawProfile.model}）`,

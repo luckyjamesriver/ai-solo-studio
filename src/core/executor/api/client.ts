@@ -31,8 +31,13 @@ export interface AgentToolResult {
   isError?: boolean;
 }
 
+export interface ModelInputImage {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  base64Data: string;
+}
+
 export type AgentTurnMessage =
-  | { role: 'user'; content: string }
+  | { role: 'user'; content: string; images?: ModelInputImage[] }
   | { role: 'assistant'; text: string; toolCalls: AgentToolCall[]; reasoningContent?: string }
   | { role: 'tool_results'; results: AgentToolResult[] };
 
@@ -171,7 +176,20 @@ function encodeOpenAiBody(req: ModelTurnRequest): Record<string, unknown> {
   if (req.system) msgs.push({ role: 'system', content: req.system });
   for (const m of req.messages) {
     if (m.role === 'user') {
-      msgs.push({ role: 'user', content: m.content });
+      if (m.images && m.images.length > 0) {
+        msgs.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: m.content },
+            ...m.images.map((img) => ({
+              type: 'image_url',
+              image_url: { url: `data:${img.mimeType};base64,${img.base64Data}` },
+            })),
+          ],
+        });
+      } else {
+        msgs.push({ role: 'user', content: m.content });
+      }
     } else if (m.role === 'assistant') {
       msgs.push({
         role: 'assistant',
@@ -260,7 +278,20 @@ function encodeAnthropicBody(req: ModelTurnRequest): Record<string, unknown> {
   const msgs: Record<string, unknown>[] = [];
   for (const m of req.messages) {
     if (m.role === 'user') {
-      msgs.push({ role: 'user', content: m.content });
+      if (m.images && m.images.length > 0) {
+        msgs.push({
+          role: 'user',
+          content: [
+            ...m.images.map((img) => ({
+              type: 'image',
+              source: { type: 'base64', media_type: img.mimeType, data: img.base64Data },
+            })),
+            { type: 'text', text: m.content },
+          ],
+        });
+      } else {
+        msgs.push({ role: 'user', content: m.content });
+      }
     } else if (m.role === 'assistant') {
       const blocks: Record<string, unknown>[] = [];
       if (m.text) blocks.push({ type: 'text', text: m.text });
@@ -349,7 +380,15 @@ function encodeGeminiBody(req: ModelTurnRequest): Record<string, unknown> {
   const contents: Record<string, unknown>[] = [];
   for (const m of req.messages) {
     if (m.role === 'user') {
-      contents.push({ role: 'user', parts: [{ text: m.content }] });
+      contents.push({
+        role: 'user',
+        parts: [
+          { text: m.content },
+          ...(m.images ?? []).map((img) => ({
+            inlineData: { mimeType: img.mimeType, data: img.base64Data },
+          })),
+        ],
+      });
     } else if (m.role === 'assistant') {
       const parts: Record<string, unknown>[] = [];
       if (m.text) parts.push({ text: m.text });

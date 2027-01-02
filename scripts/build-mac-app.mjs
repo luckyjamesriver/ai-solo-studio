@@ -101,8 +101,12 @@ async function main() {
   await fsp.mkdir(distDir, { recursive: true });
   await fsp.rm(appBundlePath, { recursive: true, force: true });
 
-  // 1. 使用 macOS /bin/cp -Rc 保留 Framework 符号链接结构并利用 APFS 克隆生成独立 .app 包
-  runChecked('/bin/cp', ['-Rc', electronTemplateApp, appBundlePath], '复制 Electron.app 骨架');
+  // 1. 优先使用 macOS /bin/cp -Rc 利用 APFS 克隆并保留 Framework 符号链接；若目标卷不支持 clonefile 则自动回退 -R
+  const cloneRes = runChecked('/bin/cp', ['-Rc', electronTemplateApp, appBundlePath], '复制 Electron.app 骨架', true);
+  if (cloneRes.status !== 0) {
+    await fsp.rm(appBundlePath, { recursive: true, force: true });
+    runChecked('/bin/cp', ['-R', electronTemplateApp, appBundlePath], '复制 Electron.app 骨架（标准回退）');
+  }
 
   // 2. 移除默认占位 default_app.asar，注入正式 Contents/Resources/app 载荷（触发 app.isPackaged === true）
   const resourcesDir = path.join(appBundlePath, 'Contents', 'Resources');

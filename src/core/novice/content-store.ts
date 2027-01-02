@@ -59,6 +59,9 @@ import {
   type SiteContentRecord,
   type SiteStyleOverrides,
   type ThreeQuestionsBrief,
+  type VisionExtractedCandidate,
+  type VisionExtractionBatch,
+  type VisionProofreadReport,
 } from './content-schema.js';
 import { buildDeterministicZip, inspectDeterministicZip } from './static-zip.js';
 
@@ -126,6 +129,8 @@ export interface SiteContentMutationOutcome {
     errors: { filename: string; code: string; reason: string }[];
   };
   proposal?: AiContentProposal;
+  visionBatch?: VisionExtractionBatch;
+  visionReport?: VisionProofreadReport;
   appliedDiff?: RestoreFactDiffPreview;
   backupSummary?: {
     archiveName: string | null;
@@ -148,6 +153,15 @@ export interface PublishedReleaseSummary {
 export interface ModelTextGenerationInput {
   systemPrompt: string;
   userPrompt: string;
+}
+
+export interface ModelVisionExtractionInput {
+  systemPrompt: string;
+  userPrompt: string;
+  image: {
+    mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+    base64Data: string;
+  };
 }
 
 export interface SiteContentStoreOptions {
@@ -178,6 +192,8 @@ export interface SiteContentStoreOptions {
   requireDisclosureAccepted?: () => Promise<void>;
   /** 可选真实模型文本建议调用器（未配置时仍支持本地规则与单列模拟测试） */
   invokeTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
+  /** 可选真实多模态识图提取调用器（APP-47：未经人工逐行核对绝不直接写入正式条目） */
+  invokeVisionModel?: (input: ModelVisionExtractionInput) => Promise<{ modelLabel: string; rawJson: string }>;
   recordId?: string;
 }
 
@@ -312,6 +328,7 @@ export class SiteContentStore {
   private readonly budgetGuard: ContentBudgetGuardLike | undefined;
   private readonly requireDisclosureAccepted: (() => Promise<void>) | undefined;
   private readonly invokeTextModel: SiteContentStoreOptions['invokeTextModel'];
+  private readonly invokeVisionModel: SiteContentStoreOptions['invokeVisionModel'];
   private readonly recordId: string;
   private readonly gate = new SerialGate();
 
@@ -328,6 +345,7 @@ export class SiteContentStore {
     this.budgetGuard = opts.budgetGuard;
     this.requireDisclosureAccepted = opts.requireDisclosureAccepted;
     this.invokeTextModel = opts.invokeTextModel;
+    this.invokeVisionModel = opts.invokeVisionModel;
     this.recordId = opts.recordId ?? DEFAULT_SITE_CONTENT_RECORD_ID;
   }
 
@@ -1454,6 +1472,320 @@ export class SiteContentStore {
       };
       const saved = await this.commitLocked(store, stored.revision, next, 'site_content_layout_actions');
       await this.notifyKeyFactChanged('更新了站点布局结构或行动按钮落点');
+      return this.toWorkspaceView(saved);
+    });
+  }
+
+  /**
+   * APP-47：调用已连接的真实多模态模型从项目图片原件提取候选条目批次（严禁直接写入正式条目，必须先进入人工核对表）。
+   */
+  async extractVisionCandidatesFromAsset(
+    input: { assetId: string; instruction?: string },
+    now: Date = new Date(),
+  ): Promise<{ batch: VisionExtractionBatch; workspace: SiteContentWorkspaceView }> {
+    let releaseBudget: (() => void) | undefined;
+    if (this.budgetGuard) {
+      const budgetCheck = await this.budgetGuard.checkBeforeRequest();
+      if (!budgetCheck.allowed) {
+        throw new Error(budgetCheck.reason ?? '已触达本地月度预算上限，已停止发出云端识图请求。');
+      }
+      releaseBudget = budgetCheck.release;
+    }
+    try {
+      if (this.requireDisclosureAccepted) {
+        await this.requireDisclosureAccepted();
+      }
+      if (!this.invokeVisionModel) {
+        throw new Error(
+          '当前尚未连接支持图片多模态识别（Vision）的模型通道。请在「设置 → AI 与角色」连接多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet），或继续使用 CSV 表格与手动录入。',
+        );
+      }
+
+      return await this.gate.runTracked(async () => {
+        const { store, stored } = await this.loadOrCreateLocked(now);
+        const cur = stored.value;
+        const asset = cur.assets.find((a) => a.id === input.assetId);
+        if (!asset) {
+          throw new Error(`找不到待识图的照片素材：${input.assetId}`);
+        }
+        const buf = await readStoredOriginalAssetBuffer(this.projectRoot, asset.id, asset.ext);
+        if (!buf) {
+          throw new Error('找不到该照片的本地持久原件文件，请重新导入照片后再试。');
+        }
+        const supportedMime: ModelVisionExtractionInput['image']['mimeType'] =
+          asset.mimeType === 'image/jpeg' ||
+          asset.mimeType === 'image/webp' ||
+          asset.mimeType === 'image/gif'
+            ? asset.mimeType
+            : 'image/png';
+
+        const res = await this.invokeVisionModel!({
+          systemPrompt:
+            '你是建站资料识图提取助手。请从用户提供的价目表或服务说明照片中提取条目，严格只输出 JSON `{"candidates":[{"title":"...","group":"...","priceYuan":"...","summary":"...","confidenceNote":"..."}]}`。看不清或图中未标价格时 `priceYuan` 必须留空字符串 `""`，绝对禁止猜测价格或编造图中没有的条目。',
+          userPrompt: JSON.stringify({
+            siteTitle: cur.brief.siteTitle,
+            instruction: input.instruction?.trim() || '如实提取图片中的项目名称、分组、标价（元）与简短说明',
+          }),
+          image: {
+            mimeType: supportedMime,
+            base64Data: buf.toString('base64'),
+          },
+        });
+        if (this.budgetGuard) {
+          await this.budgetGuard.recordUsage({ estimatedCostCny: 0.02, requests: 1 });
+        }
+
+        const parsed = JSON.parse(res.rawJson) as {
+          candidates?: Array<{
+            title?: unknown;
+            group?: unknown;
+            priceYuan?: unknown;
+            summary?: unknown;
+            confidenceNote?: unknown;
+          }>;
+        };
+        const rawList = Array.isArray(parsed.candidates) ? parsed.candidates.slice(0, 50) : [];
+        if (rawList.length === 0) {
+          throw new Error('模型未能从该图片识别出结构化条目，原稿未做任何改动。');
+        }
+
+        const candidates: VisionExtractedCandidate[] = rawList.map((row, idx) => ({
+          rowId: `vrow-${idx + 1}`,
+          title: typeof row?.title === 'string' ? row.title.trim().slice(0, 120) : '',
+          group: typeof row?.group === 'string' ? row.group.trim().slice(0, 60) : '',
+          rawPriceYuan:
+            typeof row?.priceYuan === 'string' || typeof row?.priceYuan === 'number'
+              ? String(row.priceYuan).trim().slice(0, 40)
+              : '',
+          summary: typeof row?.summary === 'string' ? row.summary.trim().slice(0, 400) : '',
+          confidenceNote:
+            typeof row?.confidenceNote === 'string' && row.confidenceNote.trim()
+              ? row.confidenceNote.trim().slice(0, 240)
+              : '请人工核对图中原文与金额',
+        }));
+
+        const iso = now.toISOString();
+        const batch: VisionExtractionBatch = {
+          batchId: createContentEntityId('vbatch'),
+          assetId: asset.id,
+          originalFilename: asset.originalFilename,
+          modelLabel: res.modelLabel.slice(0, 160),
+          candidates,
+          createdAt: iso,
+        };
+
+        const existingBatches = (cur.pendingVisionBatches ?? []).filter((b) => b.assetId !== asset.id);
+        const next: SiteContentRecord = {
+          ...cur,
+          pendingVisionBatches: [...existingBatches, batch].slice(-20),
+          updatedAt: iso,
+        };
+        const saved = await this.commitLocked(store, stored.revision, next, 'site_content_vision_extract_pending');
+        return { batch, workspace: await this.toWorkspaceView(saved) };
+      });
+    } finally {
+      releaseBudget?.();
+    }
+  }
+
+  /**
+   * APP-47：提交图片识别人工核对结果，自动对比统计「原样准确 / 错项修正 / 漏项补录 / 误识剔除」并落盘报告。
+   */
+  async commitVisionProofread(
+    input: {
+      batchId: string;
+      verifiedRows: Array<{
+        rowId?: string;
+        decision: 'accept' | 'discard' | 'added_missed';
+        title: string;
+        group?: string;
+        rawPriceYuan?: string;
+        summary?: string;
+      }>;
+      visibility?: ContentVisibility;
+    },
+    now: Date = new Date(),
+  ): Promise<{ report: VisionProofreadReport; workspace: SiteContentWorkspaceView }> {
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const cur = stored.value;
+      const pending = cur.pendingVisionBatches ?? [];
+      const batch = pending.find((b) => b.batchId === input.batchId);
+      if (!batch) {
+        throw new Error(`找不到待核对的图片识图批次：${input.batchId}`);
+      }
+
+      const origById = new Map(batch.candidates.map((c) => [c.rowId, c]));
+      const seenRowIds = new Set<string>();
+      let exactAcceptedCount = 0;
+      const correctedWrongItems: string[] = [];
+      const addedMissedItems: string[] = [];
+      const discardedExtraItems: string[] = [];
+      const rowsToCommit: Array<{
+        title: string;
+        group: string;
+        price: ItemPrice;
+        confirmationStatus: ConfirmationStatus;
+        summary: string;
+        source: ContentItem['source'];
+      }> = [];
+
+      const parseHumanVerifiedPrice = (
+        rawPrice: string,
+      ): { price: ItemPrice; confirmationStatus: ConfirmationStatus } => {
+        const clean = rawPrice.trim();
+        if (!clean || /^(待定|待确认|未知|面议)$/u.test(clean)) {
+          return { price: { kind: 'unconfirmed', ...(clean ? { note: clean.slice(0, 60) } : {}) }, confirmationStatus: 'unconfirmed' };
+        }
+        if (clean === '0' || /^免费$/u.test(clean)) {
+          return { price: { kind: 'free' }, confirmationStatus: 'confirmed' };
+        }
+        const normalized = clean.replace(/^[¥￥$]/u, '');
+        const num = Number(normalized);
+        if (!Number.isFinite(num) || num < 0) {
+          throw new Error(`核对价格「${clean}」格式无效：请填写非负数字（元）、留空标为待确认，或填 0 标为免费。`);
+        }
+        if (num === 0) {
+          return { price: { kind: 'free' }, confirmationStatus: 'confirmed' };
+        }
+        return {
+          price: { kind: 'amount', currency: 'CNY', amountMinor: Math.round(num * 100) },
+          confirmationStatus: 'confirmed',
+        };
+      };
+
+      for (const row of input.verifiedRows) {
+        const rId = row.rowId?.trim() || '';
+        if (rId) seenRowIds.add(rId);
+        const orig = rId ? origById.get(rId) : undefined;
+        const cleanTitle = row.title.trim().slice(0, 120);
+        const cleanGroup = (row.group ?? '').trim().slice(0, 60);
+        const cleanPrice = (row.rawPriceYuan ?? '').trim().slice(0, 40);
+        const cleanSummary = (row.summary ?? '').trim().slice(0, 400);
+
+        if (row.decision === 'discard') {
+          discardedExtraItems.push(`${(orig?.title || cleanTitle || rId || '未命名候选').slice(0, 80)}（人工剔除）`);
+          continue;
+        }
+
+        if (!cleanTitle) {
+          throw new Error('确认入库的条目名称不能为空；如为误识行请切换为「剔除不导入」。');
+        }
+
+        const parsedPrice = parseHumanVerifiedPrice(cleanPrice);
+        if (row.decision === 'added_missed' || !orig) {
+          addedMissedItems.push(`${cleanTitle}（模型漏认，人工补录）`);
+        } else {
+          const diffs: string[] = [];
+          if (cleanTitle !== orig.title.trim()) diffs.push(`名称「${orig.title}→${cleanTitle}」`);
+          if (cleanGroup !== orig.group.trim()) diffs.push(`分组「${orig.group || '空'}→${cleanGroup || '空'}」`);
+          if (cleanPrice !== orig.rawPriceYuan.trim()) {
+            diffs.push(`价格「${orig.rawPriceYuan || '空'}→${cleanPrice || '待确认'}」`);
+          }
+          if (cleanSummary !== orig.summary.trim()) diffs.push('说明已修正');
+
+          if (diffs.length > 0) {
+            correctedWrongItems.push(`${cleanTitle}（修正：${diffs.join('、')}）`.slice(0, 200));
+          } else {
+            exactAcceptedCount += 1;
+          }
+        }
+
+        rowsToCommit.push({
+          title: cleanTitle,
+          group: cleanGroup,
+          price: parsedPrice.price,
+          confirmationStatus: parsedPrice.confirmationStatus,
+          summary: cleanSummary,
+          source: row.decision === 'added_missed' || !orig ? 'manual' : 'vision_candidate',
+        });
+      }
+
+      for (const orig of batch.candidates) {
+        if (!seenRowIds.has(orig.rowId)) {
+          discardedExtraItems.push(`${(orig.title || orig.rowId).slice(0, 80)}（未勾选导入）`);
+        }
+      }
+
+      const iso = now.toISOString();
+      const prevSnap = makeSnapshotFromRecord(
+        cur,
+        `人工核对导入图片「${batch.originalFilename}」识别结果前`,
+        iso,
+      );
+
+      const visibility: ContentVisibility = input.visibility ?? 'public';
+      const nextItems = [...cur.items];
+      const committedItemIds: string[] = [];
+      for (const r of rowsToCommit) {
+        const id = createContentEntityId('vitem');
+        committedItemIds.push(id);
+        nextItems.push(
+          ContentItemSchema.parse({
+            id,
+            kind: 'service_item',
+            group: r.group,
+            title: r.title,
+            summary: r.summary,
+            body: r.summary,
+            tags: r.group ? [r.group] : [],
+            price: r.price,
+            assetIds: cur.assets.some((a) => a.id === batch.assetId) ? [batch.assetId] : [],
+            hasDetailPage: false,
+            copySnippet: null,
+            mapSearchQuery: null,
+            source: r.source,
+            confirmationStatus: r.confirmationStatus,
+            visibility,
+            hidden: false,
+            sortOrder: nextItems.length,
+            updatedAt: iso,
+          }),
+        );
+      }
+
+      const report: VisionProofreadReport = {
+        batchId: batch.batchId,
+        assetId: batch.assetId,
+        modelLabel: batch.modelLabel,
+        extractedCount: batch.candidates.length,
+        exactAcceptedCount,
+        correctedWrongItems: correctedWrongItems.slice(0, 50),
+        addedMissedItems: addedMissedItems.slice(0, 50),
+        discardedExtraItems: discardedExtraItems.slice(0, 50),
+        committedItemIds,
+        committedAt: iso,
+      };
+
+      const next: SiteContentRecord = {
+        ...cur,
+        enabled: true,
+        contentVersion: rowsToCommit.length > 0 ? cur.contentVersion + 1 : cur.contentVersion,
+        items: nextItems,
+        pendingVisionBatches: pending.filter((b) => b.batchId !== batch.batchId),
+        visionProofreadReports: [...(cur.visionProofreadReports ?? []), report].slice(-30),
+        historySnapshots: rowsToCommit.length > 0 ? pushSnapshot(cur.historySnapshots, prevSnap) : cur.historySnapshots,
+        updatedAt: iso,
+      };
+
+      const saved = await this.commitLocked(store, stored.revision, next, 'site_content_vision_proofread_commit');
+      if (rowsToCommit.length > 0) {
+        await this.notifyKeyFactChanged(`人工核对导入了 ${rowsToCommit.length} 条图片识别资料`);
+      }
+      return { report, workspace: await this.toWorkspaceView(saved) };
+    });
+  }
+
+  async cancelVisionBatch(batchId: string, now: Date = new Date()): Promise<SiteContentWorkspaceView> {
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const cur = stored.value;
+      const next: SiteContentRecord = {
+        ...cur,
+        pendingVisionBatches: (cur.pendingVisionBatches ?? []).filter((b) => b.batchId !== batchId),
+        updatedAt: now.toISOString(),
+      };
+      const saved = await this.commitLocked(store, stored.revision, next, 'site_content_vision_cancel');
       return this.toWorkspaceView(saved);
     });
   }
@@ -2688,6 +3020,51 @@ export class SiteContentStore {
             restoredAssetCount: res.restoredAssetCount,
           },
         };
+      }
+      case 'extract_vision_candidates': {
+        const res = await this.extractVisionCandidatesFromAsset(
+          {
+            assetId: String(obj.assetId ?? ''),
+            ...(typeof obj.instruction === 'string' ? { instruction: obj.instruction } : {}),
+          },
+          now,
+        );
+        return { workspace: res.workspace, visionBatch: res.batch };
+      }
+      case 'commit_vision_proofread': {
+        const rawRows = Array.isArray(obj.verifiedRows) ? obj.verifiedRows : [];
+        const verifiedRows = rawRows.map((r) => {
+          const rec = (r ?? {}) as Record<string, unknown>;
+          const decision: 'accept' | 'discard' | 'added_missed' =
+            rec.decision === 'discard' || rec.decision === 'added_missed' ? rec.decision : 'accept';
+          return {
+            ...(typeof rec.rowId === 'string' && rec.rowId.trim() ? { rowId: rec.rowId.trim() } : {}),
+            decision,
+            title: String(rec.title ?? ''),
+            ...(typeof rec.group === 'string' ? { group: rec.group } : {}),
+            ...(typeof rec.rawPriceYuan === 'string' ? { rawPriceYuan: rec.rawPriceYuan } : {}),
+            ...(typeof rec.summary === 'string' ? { summary: rec.summary } : {}),
+          };
+        });
+        const res = await this.commitVisionProofread(
+          {
+            batchId: String(obj.batchId ?? ''),
+            verifiedRows,
+            ...(typeof obj.visibility === 'string'
+              ? { visibility: obj.visibility as ContentVisibility }
+              : {}),
+          },
+          now,
+        );
+        return {
+          workspace: res.workspace,
+          visionReport: res.report,
+          importedCount: res.report.committedItemIds.length,
+        };
+      }
+      case 'cancel_vision_batch': {
+        const workspace = await this.cancelVisionBatch(String(obj.batchId ?? ''), now);
+        return { workspace };
       }
       default:
         throw new Error(`不支持的内容操作类型：${action}`);

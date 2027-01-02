@@ -83,6 +83,7 @@ import {
   SiteContentStore,
   type ContentBudgetGuardLike,
   type ModelTextGenerationInput,
+  type ModelVisionExtractionInput,
   type SiteContentMutationOutcome,
   type SiteContentWorkspaceView,
 } from '../novice/content-store.js';
@@ -144,6 +145,8 @@ export interface ControllerOptions {
   budgetGuard?: ContentBudgetGuardLike;
   /** 可选已验证文字生成模型调用器（零明文密钥） */
   invokeContentTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
+  /** 可选已验证多模态图片识别调用器（零明文密钥，需人工核对后方可入库） */
+  invokeContentVisionModel?: (input: ModelVisionExtractionInput) => Promise<{ modelLabel: string; rawJson: string }>;
   /** 应用级全局灵感库实例（用于与本项目隔离偏好及试排沙盒联动） */
   globalInspirationStore?: GlobalInspirationStore;
   /** 外发告知强门禁（主进程传入 DisclosureStore.requireAccepted） */
@@ -284,6 +287,13 @@ export class TaskController {
         if (!hasBriefSync) return;
         const curDraft = await this.reqStore().getOrCreateDraft();
         const wasApproved = curDraft.draft.step6.status === 'approved';
+        const derivedMustHaves = [patch.whatWeDo, patch.desiredVisitorAction]
+          .map((s) => (s ?? '').trim())
+          .filter(Boolean);
+        const needsStep3Defaults =
+          curDraft.draft.step3.mustHaveFeatures.length === 0 && derivedMustHaves.length > 0;
+        const needsVisualStyleDefault = !curDraft.draft.step4.visualStyle.trim();
+        const needsTemplateDefault = curDraft.draft.step4.templateId === null;
         await this.reqStore().saveDraftPatch({
           ...(wasApproved
             ? {
@@ -309,6 +319,23 @@ export class TaskController {
                 },
               }
             : {}),
+          ...(needsStep3Defaults
+            ? {
+                step3: {
+                  mustHaveFeatures: derivedMustHaves,
+                },
+              }
+            : {}),
+          ...(needsVisualStyleDefault || needsTemplateDefault
+            ? {
+                step4: {
+                  ...(needsVisualStyleDefault
+                    ? { visualStyle: '清晰易读、手机与桌面自适应（可在灵感库或第 4 步随时调整）' }
+                    : {}),
+                  ...(needsTemplateDefault ? { templateId: 'astrowind-creative-studio' } : {}),
+                },
+              }
+            : {}),
         });
       },
       getPublishedReleases: async () => {
@@ -329,6 +356,7 @@ export class TaskController {
         ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
         : {}),
       ...(this.o.invokeContentTextModel ? { invokeTextModel: this.o.invokeContentTextModel } : {}),
+      ...(this.o.invokeContentVisionModel ? { invokeVisionModel: this.o.invokeContentVisionModel } : {}),
     });
     return this.siteContent;
   }
@@ -365,6 +393,11 @@ export class TaskController {
           ...(this.o.storeOptions ? { storeOptions: this.o.storeOptions } : {}),
         }),
       siteContentStore: this.siteContentStore(),
+      ...(this.o.budgetGuard ? { budgetGuard: this.o.budgetGuard } : {}),
+      ...(this.o.requireDisclosureAccepted
+        ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
+        : {}),
+      ...(this.o.invokeContentTextModel ? { invokeTextModel: this.o.invokeContentTextModel } : {}),
     });
     return this.projectInspiration;
   }
