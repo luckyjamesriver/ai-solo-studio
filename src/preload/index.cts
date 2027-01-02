@@ -510,6 +510,7 @@ interface InspirationProjectMutationInput {
     | 'run_model_design_digest'
     | 'run_image_region_digest'
     | 'run_approved_tool_audit'
+    | 'read_trial_audit_findings'
     | 'generate_just_change_one'
     | 'run_mix_and_match'
     | 'apply_trial'
@@ -547,6 +548,7 @@ interface InspirationProjectMutationInput {
   paletteCandidateId?: string | null;
   layoutVariantOverride?: 'content_first' | 'action_first';
   trialId?: string;
+  auditPageIndex?: number;
   label?: string;
   styleName?: string;
   tags?: string[];

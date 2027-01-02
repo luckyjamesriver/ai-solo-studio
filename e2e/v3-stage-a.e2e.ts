@@ -1769,10 +1769,10 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           scope: 'this_project',
         });
 
-        const leaderboardStillIntact = afterPrefs.view.popularLeaderboard.map((c) =>
+        const leaderboardStillIntact = (afterPrefs.view?.popularLeaderboard ?? []).map((c) =>
           c.title.replace(/^blind\//i, '').toUpperCase(),
         );
-        const topRec = afterPrefs.view.personalizedRecommendations[0];
+        const topRec = afterPrefs.view?.personalizedRecommendations[0];
 
         // 通道一 + 混搭：仅采纳 R14 留白，保持既有颜色与锁定文案，并验证原则试排可撤销
         const p1 = await s.inspirationMutateProject(pid, {
@@ -1885,9 +1885,11 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(digestAndIsolationResults.unverifiedUpgradeRejected).toBe(true);
     expect(digestAndIsolationResults.styleStillAiryAfterFailedUpgrade).toBe(true);
 
-    // R6-01 真实 Chromium 浏览器渲染反例回归（h1 内部近透明 span、第 65 个候选渐变背景、半透明 rgba 背景与前景均不得误报确定性达标）
+    // R6-01 / R7-01 真实打包 Chromium 浏览器渲染反例回归（保留原有 3 组反例并补充透明正文、oklch 前景与背景色、普通 disabled 容器、祖先透明度、百分比 alpha）
     const projAIndexPath = path.join(projA, 'index.html');
+    const projAStylesPath = path.join(projA, 'styles.css');
     const origProjAIndexHtml = fs.readFileSync(projAIndexPath, 'utf8');
+    const origProjAStylesCss = fs.readFileSync(projAStylesPath, 'utf8');
     let realChromiumR6Counterexamples: {
       h1InnerTransparentSpan: {
         mobileCheckPassed: boolean;
@@ -1904,6 +1906,49 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         hasTranslucentWarn: boolean;
         has4vpVerified: boolean;
       };
+    };
+    let realChromiumR7Counterexamples: {
+      transparentBusinessText: {
+        mobileCheckPassed: boolean;
+        hasContrastWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      oklchForegroundColor: {
+        mobileCheckPassed: boolean;
+        hasUnparsedColorWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      oklchBackgroundColor: {
+        mobileCheckPassed: boolean;
+        hasUnparsedColorWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      plainDisabledDivContainer: {
+        mobileCheckPassed: boolean;
+        hasContrastWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      ancestorZeroOpacity: {
+        mobileCheckPassed: boolean;
+        hasContrastWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      ancestorHalfOpacity: {
+        mobileCheckPassed: boolean;
+        hasTranslucentWarn: boolean;
+        has4vpVerified: boolean;
+      };
+    };
+    let realUiR7PaginationProof: {
+      overflowTrialId: string;
+      summaryCountsText: string;
+      detailsClosedByDefault: boolean;
+      page2IndicatorText: string;
+      page2ShowsW2000: boolean;
+      userDraftPreservedDuringPagination: boolean;
+      siteContentRevisionUnchanged: boolean;
+      inspirationUpdatedAtUnchanged: boolean;
+      inspirationTrialsCountUnchanged: boolean;
     };
     try {
       const runBrowserAuditCase = async (htmlBody: string) => {
@@ -1946,6 +1991,26 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         '<main style="padding:20px"><h1>正常可见主标题</h1><p style="background-color:rgba(0,0,0,0.15);color:rgba(0,0,0,0.8)">半透明背景与前景文本</p></main>',
       );
 
+      // R7-01 新增打包态真实 Chromium 反例
+      const caseTransparent = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1>正常可见主标题</h1><p style="color:transparent">完全透明业务正文</p></main>',
+      );
+      const caseOklchFg = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1>正常可见主标题</h1><p style="color:oklch(100% 0 0)">现代色彩前景正文</p></main>',
+      );
+      const caseOklchBg = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1>正常可见主标题</h1><div style="background-color:oklch(0.15 0 0)"><p style="color:#111111">深底深字现代背景正文</p></div></main>',
+      );
+      const caseDisabledDiv = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1>正常可见主标题</h1><div disabled><p style="color:#ffffff;background-color:#ffffff">普通禁用容器白底白字正文</p></div></main>',
+      );
+      const caseAncZeroOp = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1>正常可见主标题</h1><div style="opacity:0"><p>祖先零透明度正文</p></div></main>',
+      );
+      const caseAncHalfOp = await runBrowserAuditCase(
+        '<main style="padding:20px"><h1>正常可见主标题</h1><div style="opacity:0.5"><p>祖先半透明度正文</p></div></main>',
+      );
+
       realChromiumR6Counterexamples = {
         h1InnerTransparentSpan: {
           mobileCheckPassed: caseSpan.mobileCheckPassed,
@@ -1963,8 +2028,127 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           has4vpVerified: caseRgba.ruleIds.includes('browser-4vp-verified'),
         },
       };
+
+      realChromiumR7Counterexamples = {
+        transparentBusinessText: {
+          mobileCheckPassed: caseTransparent.mobileCheckPassed,
+          hasContrastWarn: caseTransparent.ruleIds.includes('wcag-computed-contrast'),
+          has4vpVerified: caseTransparent.ruleIds.includes('browser-4vp-verified'),
+        },
+        oklchForegroundColor: {
+          mobileCheckPassed: caseOklchFg.mobileCheckPassed,
+          hasUnparsedColorWarn: caseOklchFg.ruleIds.includes('browser-unparsed-color'),
+          has4vpVerified: caseOklchFg.ruleIds.includes('browser-4vp-verified'),
+        },
+        oklchBackgroundColor: {
+          mobileCheckPassed: caseOklchBg.mobileCheckPassed,
+          hasUnparsedColorWarn: caseOklchBg.ruleIds.includes('browser-unparsed-color'),
+          has4vpVerified: caseOklchBg.ruleIds.includes('browser-4vp-verified'),
+        },
+        plainDisabledDivContainer: {
+          mobileCheckPassed: caseDisabledDiv.mobileCheckPassed,
+          hasContrastWarn: caseDisabledDiv.ruleIds.includes('wcag-computed-contrast'),
+          has4vpVerified: caseDisabledDiv.ruleIds.includes('browser-4vp-verified'),
+        },
+        ancestorZeroOpacity: {
+          mobileCheckPassed: caseAncZeroOp.mobileCheckPassed,
+          hasContrastWarn: caseAncZeroOp.ruleIds.includes('wcag-computed-contrast'),
+          has4vpVerified: caseAncZeroOp.ruleIds.includes('browser-4vp-verified'),
+        },
+        ancestorHalfOpacity: {
+          mobileCheckPassed: caseAncHalfOp.mobileCheckPassed,
+          hasTranslucentWarn: caseAncHalfOp.ruleIds.includes('browser-translucent-or-complex-contrast'),
+          has4vpVerified: caseAncHalfOp.ruleIds.includes('browser-4vp-verified'),
+        },
+      };
+
+      // R7-02 真实打包 UI 渐进披露与只读翻页验证：构造 2001 条静态溢出告警（共 2003 条记录），在界面实点翻到第 2 页查看到 .w-2000，同时证明正在编辑的用户草稿与项目状态零改动！
+      fs.writeFileSync(
+        projAIndexPath,
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><link rel="stylesheet" href="styles.css" /></head><body><main><h1>分页验证主标题</h1><p>分页验证正文</p></main></body></html>',
+        'utf8',
+      );
+      const css2001Ui = [
+        ':root { --bg: #ffffff; --text: #111111; }',
+        ...Array.from({ length: 2001 }, (_, i) => `.w-${i} { min-width: ${600 + (i % 400)}px; }`),
+      ].join('\n');
+      fs.writeFileSync(projAStylesPath, css2001Ui, 'utf8');
+
+      const overflowAuditMeta = await session.page.evaluate(async (pid) => {
+        const s = window.studio as StudioApi;
+        const out = await s.inspirationMutateProject(pid, {
+          action: 'run_approved_tool_audit',
+          category: 'editorial_notes',
+        });
+        const ws = await s.siteGetWorkspace(pid);
+        const pv = await s.inspirationGetProject(pid, 'editorial_notes');
+        return {
+          trialId: out.trial!.id,
+          totalFindingsCount: out.trial!.totalAuditFindingsCount ?? 0,
+          contentRevBefore: ws.revision,
+          inspUpdatedAtBefore: pv.projectRecord.updatedAt,
+          inspTrialsCountBefore: pv.projectRecord.trials.length,
+        };
+      }, pidA);
+      expect(overflowAuditMeta.totalFindingsCount).toBe(2004);
+
+      // 打开真实 InspirationDrawer 并切到「试排与对比」
+      await session.page.getByTestId('content-open-inspiration-btn').click();
+      await session.page.getByTestId('inspiration-drawer-dialog').waitFor();
+      await session.page.getByTestId('insp-tab-trials').click();
+      await session.page.getByTestId('insp-panel-trials').waitFor();
+
+      const countsLoc = session.page.getByTestId(`trial-audit-counts-${overflowAuditMeta.trialId}`);
+      await countsLoc.waitFor();
+      const summaryCountsText = (await countsLoc.textContent()) ?? '';
+      const detailsLoc = session.page.getByTestId(`trial-audit-details-${overflowAuditMeta.trialId}`);
+      const detailsClosedByDefault = (await detailsLoc.getAttribute('open')) === null;
+
+      // 在抽屉输入框内录入未提交的用户草稿，检验只读翻页绝不覆盖或清空编辑态
+      const draftSentinel = '用户正在编辑的原则草稿_翻页不可覆盖_R702';
+      await session.page.getByTestId('insp-principle-input').fill(draftSentinel);
+
+      // 展开原生 <details> 渐进披露并点击「下一页」加载归档第 2 页（含第 2001 条 .w-2000）
+      await detailsLoc.locator('summary').first().click();
+      await session.page.getByTestId(`trial-audit-next-${overflowAuditMeta.trialId}`).click();
+      const pageListLoc = session.page.getByTestId(`trial-audit-page-list-${overflowAuditMeta.trialId}`);
+      await pageListLoc.getByText('.w-2000').waitFor();
+      const page2Text = (await pageListLoc.textContent()) ?? '';
+      const page2IndicatorText =
+        (await session.page
+          .getByTestId(`trial-audit-page-indicator-${overflowAuditMeta.trialId}`)
+          .textContent()) ?? '';
+      const draftAfterPage = await session.page.getByTestId('insp-principle-input').inputValue();
+      await session.page.getByTestId('inspiration-drawer-close').click();
+
+      const afterPageState = await session.page.evaluate(async (pid) => {
+        const s = window.studio as StudioApi;
+        const ws = await s.siteGetWorkspace(pid);
+        const pv = await s.inspirationGetProject(pid, 'editorial_notes');
+        return {
+          contentRevAfter: ws.revision,
+          inspUpdatedAtAfter: pv.projectRecord.updatedAt,
+          inspTrialsCountAfter: pv.projectRecord.trials.length,
+        };
+      }, pidA);
+
+      realUiR7PaginationProof = {
+        overflowTrialId: overflowAuditMeta.trialId,
+        summaryCountsText,
+        detailsClosedByDefault,
+        page2IndicatorText,
+        page2ShowsW2000: page2Text.includes('.w-2000'),
+        userDraftPreservedDuringPagination: draftAfterPage === draftSentinel,
+        siteContentRevisionUnchanged:
+          afterPageState.contentRevAfter === overflowAuditMeta.contentRevBefore,
+        inspirationUpdatedAtUnchanged:
+          afterPageState.inspUpdatedAtAfter === overflowAuditMeta.inspUpdatedAtBefore,
+        inspirationTrialsCountUnchanged:
+          afterPageState.inspTrialsCountAfter === overflowAuditMeta.inspTrialsCountBefore,
+      };
     } finally {
       fs.writeFileSync(projAIndexPath, origProjAIndexHtml, 'utf8');
+      fs.writeFileSync(projAStylesPath, origProjAStylesCss, 'utf8');
     }
 
     expect(realChromiumR6Counterexamples.h1InnerTransparentSpan).toEqual({
@@ -1982,6 +2166,45 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       hasTranslucentWarn: true,
       has4vpVerified: false,
     });
+    expect(realChromiumR7Counterexamples.transparentBusinessText).toEqual({
+      mobileCheckPassed: false,
+      hasContrastWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR7Counterexamples.oklchForegroundColor).toEqual({
+      mobileCheckPassed: false,
+      hasUnparsedColorWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR7Counterexamples.oklchBackgroundColor).toEqual({
+      mobileCheckPassed: false,
+      hasUnparsedColorWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR7Counterexamples.plainDisabledDivContainer).toEqual({
+      mobileCheckPassed: false,
+      hasContrastWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR7Counterexamples.ancestorZeroOpacity).toEqual({
+      mobileCheckPassed: false,
+      hasContrastWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR7Counterexamples.ancestorHalfOpacity).toEqual({
+      mobileCheckPassed: false,
+      hasTranslucentWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realUiR7PaginationProof.summaryCountsText).toContain('全部记录：2004 条');
+    expect(realUiR7PaginationProof.summaryCountsText).toContain('归档分页：1 页（共 4 条）');
+    expect(realUiR7PaginationProof.detailsClosedByDefault).toBe(true);
+    expect(realUiR7PaginationProof.page2IndicatorText).toContain('第 2 / 2 页');
+    expect(realUiR7PaginationProof.page2ShowsW2000).toBe(true);
+    expect(realUiR7PaginationProof.userDraftPreservedDuringPagination).toBe(true);
+    expect(realUiR7PaginationProof.siteContentRevisionUnchanged).toBe(true);
+    expect(realUiR7PaginationProof.inspirationUpdatedAtUnchanged).toBe(true);
+    expect(realUiR7PaginationProof.inspirationTrialsCountUnchanged).toBe(true);
 
     // 打开完全无关的新项目 B，确认偏好记录零跨项目残留
     await stubOpenDialogPaths(session.app, [projB]);
@@ -1999,6 +2222,8 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       usableOnlyCheck,
       digestAndIsolationResults,
       realChromiumR6Counterexamples,
+      realChromiumR7Counterexamples,
+      realUiR7PaginationProof,
       projBPreferencesCount,
     });
   });

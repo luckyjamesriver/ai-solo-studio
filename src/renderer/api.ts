@@ -311,12 +311,14 @@ import type {
 import type {
   GlobalInspirationView,
   ProjectInspirationView,
+  TrialAuditFindingsPageResult,
 } from '../core/novice/inspiration-store.js';
 import type {
   CrossProjectStylePreset,
   DigestTrialRecord,
   InspirationCategory,
   SerendipityFragment,
+  ToolAuditFinding,
 } from '../core/novice/inspiration-schema.js';
 
 export type {
@@ -325,6 +327,8 @@ export type {
   ProjectInspirationView,
   SiteContentMutationOutcome,
   SiteContentWorkspaceView,
+  ToolAuditFinding,
+  TrialAuditFindingsPageResult,
 };
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
@@ -401,9 +405,10 @@ interface StudioApi {
   }>;
   inspirationGetProject(projectId: string, category?: InspirationCategory): Promise<ProjectInspirationView>;
   inspirationMutateProject(projectId: string, input: Record<string, unknown>): Promise<{
-    view: ProjectInspirationView;
+    view?: ProjectInspirationView;
     trial?: DigestTrialRecord;
     trials?: DigestTrialRecord[];
+    auditFindingsPage?: TrialAuditFindingsPageResult;
     fragment?: SerendipityFragment;
     savedPreset?: CrossProjectStylePreset;
     upgradeOutcome?: {

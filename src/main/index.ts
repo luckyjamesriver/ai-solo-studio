@@ -469,14 +469,24 @@ function controllerFor(projectId: unknown): TaskController {
 
 interface BrowserViewportProbeSample {
   selector: string;
-  fgHex: string;
-  bgHex: string;
+  classification: 'evaluable' | 'readability_issue' | 'needs_manual_review';
+  issueKind?:
+    | 'transparent_business_text'
+    | 'unparsed_fg_color'
+    | 'unparsed_bg_color'
+    | 'svg_text_fill'
+    | 'complex_compositing'
+    | 'collapsed_or_offscreen_box';
+  rawColor?: string;
+  fgHex: string | null;
+  bgHex: string | null;
   isLargeText: boolean;
   cumulativeOpacity: number;
   fgAlpha: number;
   hasTranslucentFg: boolean;
   hasTranslucentBg: boolean;
   hasComplexBg: boolean;
+  hasComplexCompositing: boolean;
 }
 
 interface BrowserViewportProbeResult {
@@ -485,6 +495,7 @@ interface BrowserViewportProbeResult {
   scrollWidth: number;
   overflowCulprit: { selector: string; width: number; right: number } | null;
   headingMissingOrClipped: boolean;
+  excludedTextCarrierCount: number;
   totalTextCandidateCount: number;
   uninspectedCandidateCount: number;
   contrastSamples: BrowserViewportProbeSample[];
@@ -542,6 +553,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
     const findings: ToolAuditFinding[] = [];
     const seenContrastKeys = new Set<string>();
     const viewports = [320, 390, 768, 1440] as const;
+    let allViewportsPositivelyPassed = true;
 
     for (const vp of viewports) {
       if (dbgAttached) {
@@ -558,16 +570,75 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
       const probe = (await win.webContents.executeJavaScript(`
         (async () => {
           await new Promise((r) => setTimeout(r, 32));
-          function parseRgba(str) {
-            if (!str) return [0, 0, 0, 0];
-            const m = String(str).match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/i);
-            if (!m) return [0, 0, 0, 0];
-            return [
-              Math.max(0, Math.min(255, Number(m[1]))),
-              Math.max(0, Math.min(255, Number(m[2]))),
-              Math.max(0, Math.min(255, Number(m[3]))),
-              m[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(m[4]))),
-            ];
+          // R7-01：严格区分「已解析颜色（含 transparent、rgb/rgba、百分比 alpha、hex）」与「无法可靠解析的现代颜色（oklch/lab/lch/color 等）」，严禁将未知颜色静默默认为透明色！
+          function parseColorChannel(token) {
+            const s = String(token || '').trim();
+            if (!s) return NaN;
+            if (s.endsWith('%')) {
+              const pct = Number(s.slice(0, -1));
+              return Number.isFinite(pct) ? (pct / 100) * 255 : NaN;
+            }
+            return Number(s);
+          }
+          function parseAlphaChannel(token) {
+            if (token === undefined || token === null || token === '') return 1;
+            const s = String(token).trim();
+            if (s.endsWith('%')) {
+              const pct = Number(s.slice(0, -1));
+              return Number.isFinite(pct) ? Math.max(0, Math.min(1, pct / 100)) : NaN;
+            }
+            const num = Number(s);
+            return Number.isFinite(num) ? Math.max(0, Math.min(1, num)) : NaN;
+          }
+          function parseCssColor(str, emptyIsTransparent) {
+            if (str === undefined || str === null || String(str).trim() === '') {
+              if (emptyIsTransparent) return { parsed: true, rgba: [0, 0, 0, 0], raw: '' };
+              return { parsed: false, rgba: null, raw: '' };
+            }
+            const raw = String(str).trim();
+            const lower = raw.toLowerCase();
+            if (lower === 'transparent') {
+              return { parsed: true, rgba: [0, 0, 0, 0], raw };
+            }
+            const m = raw.match(
+              /^rgba?\\(\\s*([\\d.]+%?)[,\\s]+([\\d.]+%?)[,\\s]+([\\d.]+%?)(?:\\s*[,/]\\s*([\\d.]+%?))?\\s*\\)$/i,
+            );
+            if (m) {
+              const r = parseColorChannel(m[1]);
+              const g = parseColorChannel(m[2]);
+              const b = parseColorChannel(m[3]);
+              const a = parseAlphaChannel(m[4]);
+              if ([r, g, b, a].every(Number.isFinite)) {
+                return {
+                  parsed: true,
+                  rgba: [
+                    Math.max(0, Math.min(255, r)),
+                    Math.max(0, Math.min(255, g)),
+                    Math.max(0, Math.min(255, b)),
+                    a,
+                  ],
+                  raw,
+                };
+              }
+              return { parsed: false, rgba: null, raw };
+            }
+            const hm = raw.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+            if (hm) {
+              const h = hm[1];
+              if (h.length === 3 || h.length === 4) {
+                const r = parseInt(h[0] + h[0], 16);
+                const g = parseInt(h[1] + h[1], 16);
+                const b = parseInt(h[2] + h[2], 16);
+                const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+                return { parsed: true, rgba: [r, g, b, a], raw };
+              }
+              const r = parseInt(h.slice(0, 2), 16);
+              const g = parseInt(h.slice(2, 4), 16);
+              const b = parseInt(h.slice(4, 6), 16);
+              const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+              return { parsed: true, rgba: [r, g, b, a], raw };
+            }
+            return { parsed: false, rgba: null, raw };
           }
           function blend(topRgba, baseRgb) {
             const a = topRgba[3];
@@ -597,14 +668,125 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               : '';
             return tag + cls;
           }
-          function isInsideDisabledControl(el) {
+          const NON_RENDERED_TAGS = new Set([
+            'SCRIPT',
+            'STYLE',
+            'NOSCRIPT',
+            'TEMPLATE',
+            'HEAD',
+            'TITLE',
+            'META',
+            'LINK',
+            'OPTION',
+            'OPTGROUP',
+          ]);
+          const NATIVE_DISABLEABLE_TAGS = new Set([
+            'BUTTON',
+            'INPUT',
+            'SELECT',
+            'TEXTAREA',
+            'OPTION',
+            'OPTGROUP',
+          ]);
+          const INTERACTIVE_ARIA_ROLES = new Set([
+            'button',
+            'menuitem',
+            'menuitemcheckbox',
+            'menuitemradio',
+            'tab',
+            'option',
+            'switch',
+            'checkbox',
+            'radio',
+            'combobox',
+            'listbox',
+            'slider',
+            'spinbutton',
+            'textbox',
+            'link',
+          ]);
+          function isNonRenderedNode(el) {
             let cur = el;
             while (cur && cur.nodeType === 1) {
+              const tag = String(cur.tagName || '').toUpperCase();
+              if (NON_RENDERED_TAGS.has(tag)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          function isInsideClosedDetails(el) {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const parent = cur.parentElement;
               if (
-                typeof cur.matches === 'function' &&
-                cur.matches(':disabled, [disabled], [aria-disabled="true"]')
+                parent &&
+                String(parent.tagName || '').toUpperCase() === 'DETAILS' &&
+                !(typeof parent.hasAttribute === 'function' ? parent.hasAttribute('open') : Boolean(parent.open))
               ) {
+                if (String(cur.tagName || '').toUpperCase() !== 'SUMMARY') {
+                  return true;
+                }
+              }
+              cur = parent;
+            }
+            return false;
+          }
+          function isDisabledByAncestorFieldset(controlEl) {
+            let cur = controlEl ? controlEl.parentElement : null;
+            let prev = controlEl;
+            while (cur && cur.nodeType === 1) {
+              if (
+                String(cur.tagName || '').toUpperCase() === 'FIELDSET' &&
+                ((typeof cur.hasAttribute === 'function' && cur.hasAttribute('disabled')) || cur.disabled === true)
+              ) {
+                // 按 HTML 规范：首个直接子 <legend> 内的表单控件不受 fieldset[disabled] 禁用影响
+                let firstLegend = null;
+                if (cur.children && cur.children.length > 0) {
+                  for (const ch of Array.from(cur.children)) {
+                    if (ch && String(ch.tagName || '').toUpperCase() === 'LEGEND') {
+                      firstLegend = ch;
+                      break;
+                    }
+                  }
+                }
+                if (firstLegend && (prev === firstLegend || isDescendantOf(controlEl, firstLegend))) {
+                  return false;
+                }
                 return true;
+              }
+              prev = cur;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          // R7-01：仅合法可禁用交互控件可归入「1. 合法排除」，绝不允许普通容器 <div disabled> / <section aria-disabled="true"> / <fieldset disabled><p> 使正文退出检查！
+          function isInsideRealDisabledControl(el) {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const tag = String(cur.tagName || '').toUpperCase();
+              const ariaDisabled =
+                typeof cur.getAttribute === 'function' && cur.getAttribute('aria-disabled') === 'true';
+              if (NATIVE_DISABLEABLE_TAGS.has(tag)) {
+                const nativeDisabled =
+                  (typeof cur.matches === 'function' && cur.matches(':disabled')) ||
+                  (typeof cur.hasAttribute === 'function' && cur.hasAttribute('disabled')) ||
+                  cur.disabled === true ||
+                  isDisabledByAncestorFieldset(cur);
+                if (nativeDisabled || ariaDisabled) {
+                  return true;
+                }
+              } else if (ariaDisabled) {
+                const role =
+                  typeof cur.getAttribute === 'function'
+                    ? String(cur.getAttribute('role') || '').trim().toLowerCase()
+                    : '';
+                const isAnchorLink =
+                  tag === 'A' &&
+                  typeof cur.hasAttribute === 'function' &&
+                  cur.hasAttribute('href');
+                if (isAnchorLink || INTERACTIVE_ARIA_ROLES.has(role)) {
+                  return true;
+                }
               }
               cur = cur.parentElement;
             }
@@ -624,9 +806,17 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             let cumulativeOpacity = 1;
             let hasComplexBg = false;
             let hasTranslucentBg = false;
+            let hasUnparsedBg = false;
+            let unparsedBgRaw = '';
+            let hasComplexCompositing = false;
             while (cur && cur.nodeType === 1) {
               const st = window.getComputedStyle(cur);
+              const hiddenAttr =
+                typeof cur.hasAttribute === 'function' &&
+                cur.hasAttribute('hidden') &&
+                String(cur.getAttribute('hidden') || '').toLowerCase() !== 'until-found';
               if (
+                hiddenAttr ||
                 st.display === 'none' ||
                 st.visibility === 'hidden' ||
                 st.visibility === 'collapse'
@@ -639,19 +829,39 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               if (st.backgroundImage && st.backgroundImage !== 'none') {
                 hasComplexBg = true;
               }
-              const bgRgba = parseRgba(st.backgroundColor);
-              if (bgRgba[3] > 0.001 && bgRgba[3] < 0.999) {
+              if (st.mixBlendMode && st.mixBlendMode !== 'normal') {
+                hasComplexCompositing = true;
+              }
+              if (st.filter && st.filter !== 'none') {
+                hasComplexCompositing = true;
+              }
+              if (st.backgroundClip === 'text' || st.webkitBackgroundClip === 'text') {
+                hasComplexCompositing = true;
+              }
+              const bgParsed = parseCssColor(st.backgroundColor, true);
+              if (!bgParsed.parsed) {
+                hasUnparsedBg = true;
+                if (!unparsedBgRaw) unparsedBgRaw = bgParsed.raw;
+              } else if (bgParsed.rgba[3] > 0.001 && bgParsed.rgba[3] < 0.999) {
                 hasTranslucentBg = true;
               }
               cur = cur.parentElement;
             }
-            return { hidden, cumulativeOpacity, hasComplexBg, hasTranslucentBg };
+            return {
+              hidden,
+              cumulativeOpacity,
+              hasComplexBg,
+              hasTranslucentBg,
+              hasUnparsedBg,
+              unparsedBgRaw,
+              hasComplexCompositing,
+            };
           }
           function isBoxVisibleForOverflow(el) {
             const info = getRenderChainInfo(el);
             return !info.hidden && info.cumulativeOpacity > 0.001;
           }
-          function effectiveBgRgb(el) {
+          function effectiveBgInfo(el) {
             const chain = [];
             let cur = el;
             while (cur && cur.nodeType === 1) {
@@ -660,17 +870,25 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             }
             let rgb = [255, 255, 255];
             let ancestorOpacity = 1;
+            let hasUnparsedBg = false;
+            let unparsedBgRaw = '';
             for (const node of chain) {
               const st = window.getComputedStyle(node);
               const rawOp = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
               const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
               ancestorOpacity *= op;
-              const rgba = parseRgba(st.backgroundColor);
-              if (rgba[3] > 0) {
-                rgb = blend([rgba[0], rgba[1], rgba[2], rgba[3] * ancestorOpacity], rgb);
+              const bgParsed = parseCssColor(st.backgroundColor, true);
+              if (!bgParsed.parsed) {
+                hasUnparsedBg = true;
+                if (!unparsedBgRaw) unparsedBgRaw = bgParsed.raw;
+              } else if (bgParsed.rgba[3] > 0) {
+                rgb = blend(
+                  [bgParsed.rgba[0], bgParsed.rgba[1], bgParsed.rgba[2], bgParsed.rgba[3] * ancestorOpacity],
+                  rgb,
+                );
               }
             }
-            return rgb;
+            return { rgb, hasUnparsedBg, unparsedBgRaw };
           }
 
           const innerWidth = window.innerWidth;
@@ -731,7 +949,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           let overflowCulprit = null;
           if (scrollWidth > clientWidth + 1 && document.body) {
             for (const node of allBodyNodes) {
-              if (!isBoxVisibleForOverflow(node)) continue;
+              if (isNonRenderedNode(node) || !isBoxVisibleForOverflow(node)) continue;
               const rect = node.getBoundingClientRect();
               if (rect.width > 0 && rect.right > clientWidth + 1) {
                 overflowCulprit = {
@@ -744,7 +962,16 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             }
           }
 
-          const h1 = document.querySelector('h1');
+          const allH1s =
+            typeof document.querySelectorAll === 'function'
+              ? Array.from(document.querySelectorAll('h1'))
+              : [];
+          const singleH1 = document.querySelector('h1');
+          const h1List = allH1s.length > 0 ? allH1s : singleH1 ? [singleH1] : [];
+          const h1 =
+            h1List.find((cand) => !getRenderChainInfo(cand).hidden && !isInsideClosedDetails(cand)) ||
+            h1List[0] ||
+            null;
           const h1Info = h1 ? getRenderChainInfo(h1) : null;
           const h1Rect = h1 ? h1.getBoundingClientRect() : null;
           const h1SubtreeSet = new Set();
@@ -761,21 +988,37 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               }
             }
           }
-          const h1TextCarriers = Array.from(h1SubtreeSet).filter((n) => getOwnDirectText(n).length > 0);
-          let hasOpaqueVisibleHeadingText = false;
+          const h1TextCarriers = Array.from(h1SubtreeSet).filter(
+            (n) => !isNonRenderedNode(n) && getOwnDirectText(n).length > 0,
+          );
+          let hasVisibleHeadingCarrier = false;
           let hasNearTransparentHeadingCarrier = false;
           for (const tNode of h1TextCarriers) {
             const tInfo = getRenderChainInfo(tNode);
             if (tInfo.hidden) continue;
-            const tFg = parseRgba(window.getComputedStyle(tNode).color);
-            const effAlpha = tInfo.cumulativeOpacity * tFg[3];
+            const tFgParsed = parseCssColor(window.getComputedStyle(tNode).color, false);
             const tRect = typeof tNode.getBoundingClientRect === 'function' ? tNode.getBoundingClientRect() : h1Rect;
             const rectOk =
-              !tRect || (tRect.width >= 4 && tRect.height >= 4 && tRect.right > 0 && tRect.left < innerWidth);
-            if (effAlpha < 0.2) {
-              hasNearTransparentHeadingCarrier = true;
-            } else if (rectOk) {
-              hasOpaqueVisibleHeadingText = true;
+              !tRect ||
+              (tRect.width >= 4 &&
+                tRect.height >= 4 &&
+                tRect.right > 0 &&
+                tRect.left < innerWidth &&
+                (tRect.bottom === undefined || tRect.bottom > 0));
+            if (tFgParsed.parsed) {
+              const effAlpha = tInfo.cumulativeOpacity * tFgParsed.rgba[3];
+              if (effAlpha < 0.2) {
+                hasNearTransparentHeadingCarrier = true;
+              } else if (rectOk) {
+                hasVisibleHeadingCarrier = true;
+              }
+            } else {
+              // 不可解析颜色的 h1 交由统一文本载体循环标记 browser-unparsed-color 人工确认，但仍校验祖先透明度与几何位置
+              if (tInfo.cumulativeOpacity < 0.2) {
+                hasNearTransparentHeadingCarrier = true;
+              } else if (rectOk) {
+                hasVisibleHeadingCarrier = true;
+              }
             }
           }
 
@@ -783,6 +1026,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             !h1 ||
               !h1Info ||
               h1Info.hidden ||
+              isInsideClosedDetails(h1) ||
               h1Info.cumulativeOpacity < 0.2 ||
               !String(h1.textContent || '').trim() ||
               !h1Rect ||
@@ -790,46 +1034,183 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               h1Rect.height < 10 ||
               h1Rect.right <= 0 ||
               h1Rect.left >= innerWidth ||
+              (h1Rect.bottom !== undefined && h1Rect.bottom <= 0) ||
               h1TextCarriers.length === 0 ||
-              !hasOpaqueVisibleHeadingText ||
+              !hasVisibleHeadingCarrier ||
               hasNearTransparentHeadingCarrier,
           );
 
+          // R7-01：统一文字检查结果四分类——先分离「1. 合法排除」，其余所有直接文本载体严禁静默跳过！
           const MAX_INSPECTED_TEXT_CARRIERS = 2000;
-          const allTextCarriers = uniqueElements.filter(
-            (el) => !isInsideDisabledControl(el) && getOwnDirectText(el).length > 0,
-          );
-          const totalTextCandidateCount = allTextCarriers.length;
-          const inspectedCarriers = allTextCarriers.slice(0, MAX_INSPECTED_TEXT_CARRIERS);
+          const activeTextCarriers = [];
+          let excludedTextCarrierCount = 0;
+          for (const el of uniqueElements) {
+            if (isNonRenderedNode(el)) {
+              if (getOwnDirectText(el).length > 0) excludedTextCarrierCount += 1;
+              continue;
+            }
+            if (getOwnDirectText(el).length === 0) continue;
+            const chainInfo = getRenderChainInfo(el);
+            if (
+              chainInfo.hidden ||
+              isInsideClosedDetails(el) ||
+              isInsideRealDisabledControl(el)
+            ) {
+              excludedTextCarrierCount += 1;
+              continue;
+            }
+            activeTextCarriers.push({ el, chainInfo });
+          }
+
+          const totalTextCandidateCount = activeTextCarriers.length;
+          const inspectedCarriers = activeTextCarriers.slice(0, MAX_INSPECTED_TEXT_CARRIERS);
           const uninspectedCandidateCount = Math.max(0, totalTextCandidateCount - inspectedCarriers.length);
 
           const contrastSamples = [];
-          for (const el of inspectedCarriers) {
-            const info = getRenderChainInfo(el);
-            if (info.hidden) continue;
+          for (const { el, chainInfo: info } of inspectedCarriers) {
             const st = window.getComputedStyle(el);
-            const rawFg = parseRgba(st.color);
-            const effectiveFgAlpha = rawFg[3] * info.cumulativeOpacity;
-            if (effectiveFgAlpha <= 0.001) continue;
-            const rect = el.getBoundingClientRect();
-            if (rect.width < 4 || rect.height < 4 || rect.right <= 0 || rect.left >= innerWidth) continue;
-            const bgRgb = effectiveBgRgb(el);
-            const attenuatedFg = [rawFg[0], rawFg[1], rawFg[2], effectiveFgAlpha];
-            const fgRgb = blend(attenuatedFg, bgRgb);
+            const tag = String(el.tagName || '').toUpperCase();
             const fontSize = parseFloat(st.fontSize || '16') || 16;
             const fontWeight = parseInt(st.fontWeight || '400', 10) || 400;
             const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
-            const hasTranslucentFg = rawFg[3] < 0.999 || info.cumulativeOpacity < 0.999;
+            const selector = describeEl(el);
+
+            // 4. 证据不足：SVG <text>/<tspan> 实际由 fill 绘制而非 CSS color
+            if (tag === 'TEXT' || tag === 'TSPAN') {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'svg_text_fill',
+                fgHex: null,
+                bgHex: null,
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: 1,
+                hasTranslucentFg: false,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing: true,
+              });
+              continue;
+            }
+
+            const fgParsed = parseCssColor(st.color, false);
+            const bgInfo = effectiveBgInfo(el);
+            const hasUnparsedBg = info.hasUnparsedBg || bgInfo.hasUnparsedBg;
+            const unparsedBgRaw = info.unparsedBgRaw || bgInfo.unparsedBgRaw;
+
+            // 4. 证据不足：前景色无法可靠解析（如 oklch / lab / lch / color(display-p3 ...)）
+            if (!fgParsed.parsed) {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'unparsed_fg_color',
+                rawColor: fgParsed.raw || '(empty)',
+                fgHex: null,
+                bgHex: hasUnparsedBg ? null : toHex(bgInfo.rgb),
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: 1,
+                hasTranslucentFg: false,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing: info.hasComplexCompositing,
+              });
+              continue;
+            }
+
+            // 4. 证据不足：背景色无法可靠解析（如祖先 background-color: oklch(...)），禁止回退为白底 #FFFFFF
+            if (hasUnparsedBg) {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'unparsed_bg_color',
+                rawColor: unparsedBgRaw || '(unparsed)',
+                fgHex: toHex([fgParsed.rgba[0], fgParsed.rgba[1], fgParsed.rgba[2]]),
+                bgHex: null,
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
+                hasTranslucentFg: fgParsed.rgba[3] < 0.999 || info.cumulativeOpacity < 0.999,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing: info.hasComplexCompositing,
+              });
+              continue;
+            }
+
+            const effectiveFgAlpha = fgParsed.rgba[3] * info.cumulativeOpacity;
+            const hasTextFillOverride = Boolean(
+              st.webkitTextFillColor &&
+                st.color &&
+                String(st.webkitTextFillColor).trim() !== '' &&
+                String(st.webkitTextFillColor).trim().toLowerCase() !== String(st.color).trim().toLowerCase(),
+            );
+            const hasComplexCompositing = info.hasComplexCompositing || hasTextFillOverride;
+
+            // 3. 已发现可读性问题：完全透明业务正文（color:transparent / rgba(...,0) / 祖先 opacity:0），严禁静默跳过！
+            if (effectiveFgAlpha <= 0.001) {
+              contrastSamples.push({
+                selector,
+                classification: 'readability_issue',
+                issueKind: 'transparent_business_text',
+                rawColor: fgParsed.raw,
+                fgHex: toHex(bgInfo.rgb),
+                bgHex: toHex(bgInfo.rgb),
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
+                hasTranslucentFg: true,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing,
+              });
+              continue;
+            }
+
+            const rect = el.getBoundingClientRect();
+            const boxCollapsedOrOffscreen = Boolean(
+              !rect ||
+                rect.width <= 0.5 ||
+                rect.height <= 0.5 ||
+                rect.right <= 0 ||
+                rect.left >= innerWidth ||
+                (rect.bottom !== undefined && rect.bottom <= 0),
+            );
+            // 4. 证据不足：非隐藏业务正文尺寸塌陷或移出视口外（如 font-size:0 / top:-9999px / left:-9999px），禁止静默跳过！
+            if (boxCollapsedOrOffscreen) {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'collapsed_or_offscreen_box',
+                fgHex: toHex([fgParsed.rgba[0], fgParsed.rgba[1], fgParsed.rgba[2]]),
+                bgHex: toHex(bgInfo.rgb),
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
+                hasTranslucentFg: fgParsed.rgba[3] < 0.999 || info.cumulativeOpacity < 0.999,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing,
+              });
+              continue;
+            }
+
+            const attenuatedFg = [fgParsed.rgba[0], fgParsed.rgba[1], fgParsed.rgba[2], effectiveFgAlpha];
+            const fgRgb = blend(attenuatedFg, bgInfo.rgb);
+            const hasTranslucentFg = fgParsed.rgba[3] < 0.999 || info.cumulativeOpacity < 0.999;
             contrastSamples.push({
-              selector: describeEl(el),
+              selector,
+              classification: 'evaluable',
               fgHex: toHex(fgRgb),
-              bgHex: toHex(bgRgb),
+              bgHex: toHex(bgInfo.rgb),
               isLargeText,
               cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
-              fgAlpha: Number(rawFg[3].toFixed(4)),
+              fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
               hasTranslucentFg,
               hasTranslucentBg: info.hasTranslucentBg,
               hasComplexBg: info.hasComplexBg,
+              hasComplexCompositing,
             });
           }
 
@@ -839,6 +1220,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             scrollWidth,
             overflowCulprit,
             headingMissingOrClipped,
+            excludedTextCarrierCount,
             totalTextCandidateCount,
             uninspectedCandidateCount,
             contrastSamples,
@@ -846,7 +1228,12 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
         })()
       `)) as BrowserViewportProbeResult;
 
+      let viewportPassedCarrierCount = 0;
+      let viewportReadabilityIssueCount = 0;
+      let viewportNeedsManualReviewCount = probe.uninspectedCandidateCount;
+
       if (probe.innerWidth !== vp) {
+        allViewportsPositivelyPassed = false;
         findings.push({
           ruleId: 'browser-viewport-mismatch',
           severity: 'warn',
@@ -860,6 +1247,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
       }
 
       if (probe.scrollWidth > probe.clientWidth + 1) {
+        allViewportsPositivelyPassed = false;
         const culprit = probe.overflowCulprit;
         findings.push({
           ruleId: vp <= 390 ? 'mobile-320-overflow' : 'browser-responsive-overflow',
@@ -874,6 +1262,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
       }
 
       if (probe.headingMissingOrClipped) {
+        allViewportsPositivelyPassed = false;
         findings.push({
           ruleId: 'browser-usability-heading',
           severity: 'warn',
@@ -887,35 +1276,102 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
       }
 
       if (probe.uninspectedCandidateCount > 0) {
+        allViewportsPositivelyPassed = false;
         findings.push({
           ruleId: 'browser-partial-coverage',
           severity: 'warn',
           file: 'index.html',
           line: 1,
           selector: `body @${vp}px`,
-          measuredValue: `页面共有 ${probe.totalTextCandidateCount} 个文本节点，尚有 ${probe.uninspectedCandidateCount} 个未覆盖`,
+          measuredValue: `页面共有 ${probe.totalTextCandidateCount} 个待检文本节点，尚有 ${probe.uninspectedCandidateCount} 个未覆盖`,
           plainExplanation: `在 ${vp}px 视口下页面文本节点超出单次确定性核验上限，存在未覆盖文本样本，不能宣称全页面确定性达标。`,
           plainFix: '请精简单页超长元素或拆分独立详情页后重新执行可读性检查。',
         });
       }
 
-      if (probe.contrastSamples.length === 0) {
-        findings.push({
-          ruleId: 'browser-no-readable-text',
-          severity: 'warn',
-          file: 'index.html',
-          line: 1,
-          selector: `body @${vp}px`,
-          measuredValue: `视口 ${vp}px 下有效可见文本对比度样本数为 0`,
-          plainExplanation: `在 ${vp}px 视口下未提取到任何可见正文或标题样本，无法判为可读对比度已达标。`,
-          plainFix: '请检查页面正文与标题是否被隐藏、透明化或移出可视区域。',
-        });
-      }
-
       for (const sample of probe.contrastSamples) {
-        const ratio = measureContrastRatio(sample.bgHex, sample.fgHex);
+        if (sample.classification === 'readability_issue') {
+          viewportReadabilityIssueCount += 1;
+          const dedupeKey = `trans|${sample.selector}|${sample.cumulativeOpacity}|${sample.fgAlpha}`;
+          if (!seenContrastKeys.has(dedupeKey)) {
+            seenContrastKeys.add(dedupeKey);
+            findings.push({
+              ruleId: 'wcag-computed-contrast',
+              severity: 'warn',
+              file: 'styles.css',
+              line: 1,
+              selector: `${sample.selector} @${vp}px`.slice(0, 160),
+              measuredValue: `1:1（完全透明业务文本，累计不透明度 ${sample.cumulativeOpacity}，前景色 alpha=${sample.fgAlpha}，原始值 ${sample.rawColor ?? 'transparent'}）`,
+              plainExplanation: `真实浏览器在 ${vp}px 视口下检测到「${sample.selector}」的正文为完全透明状态（不可见），访客无法阅读该段业务文字。`,
+              plainFix: '请移除 color: transparent 或过低/为零的祖先 opacity，为正文设置清晰不透明颜色；若为刻意隐藏内容请使用 display: none 或折叠元素。',
+            });
+          }
+          continue;
+        }
+
+        if (sample.classification === 'needs_manual_review') {
+          viewportNeedsManualReviewCount += 1;
+          if (sample.issueKind === 'unparsed_fg_color' || sample.issueKind === 'unparsed_bg_color') {
+            const colorRole = sample.issueKind === 'unparsed_fg_color' ? '前景色' : '背景色';
+            const dedupeKey = `unparsed|${sample.issueKind}|${sample.selector}|${sample.rawColor ?? ''}`;
+            if (!seenContrastKeys.has(dedupeKey)) {
+              seenContrastKeys.add(dedupeKey);
+              findings.push({
+                ruleId: 'browser-unparsed-color',
+                severity: 'warn',
+                file: 'styles.css',
+                line: 1,
+                selector: `${sample.selector} @${vp}px`.slice(0, 160),
+                measuredValue: `无法可靠解析的${colorRole}格式：${sample.rawColor ?? 'unknown'}（需人工确认对比度）`,
+                plainExplanation: `元素「${sample.selector}」使用了当前静态换算未覆盖的现代色彩表达式（${sample.rawColor ?? 'unknown'}），无法自动证明对比度达标，禁止误报为确定性通过。`,
+                plainFix: '请改用标准 sRGB 十六进制或 rgb() 纯色以通过自动核验，或在真机预览中人工确认文字清晰可读。',
+              });
+            }
+          } else if (sample.issueKind === 'collapsed_or_offscreen_box') {
+            const dedupeKey = `offbox|${sample.selector}|${vp}`;
+            if (!seenContrastKeys.has(dedupeKey)) {
+              seenContrastKeys.add(dedupeKey);
+              findings.push({
+                ruleId: 'browser-partial-coverage',
+                severity: 'warn',
+                file: 'index.html',
+                line: 1,
+                selector: `${sample.selector} @${vp}px`.slice(0, 160),
+                measuredValue: `文本盒尺寸过小或位于 ${vp}px 可视区域之外，检查证据不足`,
+                plainExplanation: `元素「${sample.selector}」包含正文文本，但在 ${vp}px 视口下盒尺寸为零或被移出可视区，无法完成确定性可读核验。`,
+                plainFix: '请检查是否存在 font-size: 0、高度塌陷或负定位移出屏幕的文字样式，或在预览中人工确认。',
+              });
+            }
+          } else {
+            const dedupeKey = `comp|${sample.issueKind ?? 'other'}|${sample.selector}`;
+            if (!seenContrastKeys.has(dedupeKey)) {
+              seenContrastKeys.add(dedupeKey);
+              findings.push({
+                ruleId: 'browser-translucent-or-complex-contrast',
+                severity: 'warn',
+                file: 'styles.css',
+                line: 1,
+                selector: `${sample.selector} @${vp}px`.slice(0, 160),
+                measuredValue:
+                  sample.issueKind === 'svg_text_fill'
+                    ? '内联 SVG 文本使用 fill 绘制，需人工确认对比度'
+                    : '存在滤镜、混合模式或文本填充覆盖，需人工确认对比度',
+                plainExplanation: `元素「${sample.selector}」采用了特殊绘制或合成模式，无法仅凭单点 RGB 合成保证确定性可读，需人工复核。`,
+                plainFix: '请优先使用常规不透明纯色 HTML 文本并人工确认实际显示清晰度。',
+              });
+            }
+          }
+          continue;
+        }
+
+        // classification === 'evaluable'
+        const ratio =
+          sample.bgHex && sample.fgHex ? measureContrastRatio(sample.bgHex, sample.fgHex) : 1;
         const minRequired = sample.isLargeText ? 3.0 : 4.5;
+        let sampleFailed = false;
         if (ratio < minRequired) {
+          sampleFailed = true;
+          viewportReadabilityIssueCount += 1;
           const dedupeKey = `low|${sample.selector}|${sample.fgHex}|${sample.bgHex}|${sample.cumulativeOpacity}`;
           if (!seenContrastKeys.has(dedupeKey)) {
             seenContrastKeys.add(dedupeKey);
@@ -931,15 +1387,24 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
             });
           }
         }
-        if (sample.hasTranslucentFg || sample.hasTranslucentBg || sample.hasComplexBg) {
-          const uncertKey = `uncert|${sample.selector}|${sample.cumulativeOpacity}|${sample.fgAlpha}|${sample.hasTranslucentBg ? 'tbg' : 'sbg'}|${sample.hasComplexBg ? 'cbg' : 'ncbg'}`;
+        if (
+          sample.hasTranslucentFg ||
+          sample.hasTranslucentBg ||
+          sample.hasComplexBg ||
+          sample.hasComplexCompositing
+        ) {
+          sampleFailed = true;
+          viewportNeedsManualReviewCount += 1;
+          const uncertKey = `uncert|${sample.selector}|${sample.cumulativeOpacity}|${sample.fgAlpha}|${sample.hasTranslucentBg ? 'tbg' : 'sbg'}|${sample.hasComplexBg ? 'cbg' : 'ncbg'}|${sample.hasComplexCompositing ? 'cc' : 'nc'}`;
           if (!seenContrastKeys.has(uncertKey)) {
             seenContrastKeys.add(uncertKey);
             const reasonVal = sample.hasComplexBg
               ? '叠加渐变或背景图片（background-image）'
-              : sample.hasTranslucentBg
-                ? '半透明背景色（rgba alpha < 1）'
-                : `半透明前景或元素不透明度（opacity=${sample.cumulativeOpacity}, alpha=${sample.fgAlpha}）`;
+              : sample.hasComplexCompositing
+                ? '存在滤镜、混合模式或文本填充覆盖（mix-blend-mode/filter/text-fill-color）'
+                : sample.hasTranslucentBg
+                  ? '半透明背景色（rgba alpha < 1）'
+                  : `半透明前景或元素不透明度（opacity=${sample.cumulativeOpacity}, alpha=${sample.fgAlpha}）`;
             findings.push({
               ruleId: 'browser-translucent-or-complex-contrast',
               severity: 'warn',
@@ -947,23 +1412,52 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               line: 1,
               selector: `${sample.selector} @${vp}px`.slice(0, 160),
               measuredValue: reasonVal,
-              plainExplanation: `元素「${sample.selector}」存在半透明前景/背景或非纯色渐变/背景图，单点合成不能保证所有区域确定性可读，禁止误报为确定性达标。`,
+              plainExplanation: `元素「${sample.selector}」存在半透明前景/背景、渐变背景或复杂合成，单点合成不能保证所有区域确定性可读，禁止误报为确定性达标。`,
               plainFix: '请为正文与标题使用不透明纯色前景与纯色底（alpha=1, opacity=1）并人工复核文字清晰度。',
             });
           }
         }
+        if (!sampleFailed) {
+          viewportPassedCarrierCount += 1;
+        }
+      }
+
+      if (
+        viewportPassedCarrierCount === 0 &&
+        viewportReadabilityIssueCount === 0 &&
+        viewportNeedsManualReviewCount === 0
+      ) {
+        allViewportsPositivelyPassed = false;
+        findings.push({
+          ruleId: 'browser-no-readable-text',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `body @${vp}px`,
+          measuredValue: `视口 ${vp}px 下有效可见文本对比度样本数为 0（合法排除 ${probe.excludedTextCarrierCount} 个）`,
+          plainExplanation: `在 ${vp}px 视口下未提取到任何可见正文或标题样本，无法判为可读对比度已达标。`,
+          plainFix: '请检查页面正文与标题是否被隐藏、透明化或移出可视区域。',
+        });
+      }
+
+      if (
+        viewportPassedCarrierCount === 0 ||
+        viewportReadabilityIssueCount > 0 ||
+        viewportNeedsManualReviewCount > 0
+      ) {
+        allViewportsPositivelyPassed = false;
       }
     }
 
-    if (!findings.some((f) => f.severity === 'warn')) {
+    if (allViewportsPositivelyPassed && !findings.some((f) => f.severity === 'warn')) {
       findings.push({
         ruleId: 'browser-4vp-verified',
         severity: 'info',
         file: 'index.html',
         line: 1,
         selector: 'html @320/390/768/1440px',
-        measuredValue: '320 / 390 / 768 / 1440 四档真实视口零横向溢出且计算对比度达标',
-        plainExplanation: '已通过真实 Chromium 渲染引擎在 320px、390px、768px、1440px 四档精确内部视口完成布局可用性与计算样式对比度核验。',
+        measuredValue: '320 / 390 / 768 / 1440 四档真实视口零横向溢出、零覆盖缺口且全部待检文本对比度达标',
+        plainExplanation: '已通过真实 Chromium 渲染引擎在 320px、390px、768px、1440px 四档精确内部视口完成布局可用性与全量计算样式对比度核验。',
         plainFix: '当前四档响应式排版与可读性表现良好，无需调整。',
       });
     }

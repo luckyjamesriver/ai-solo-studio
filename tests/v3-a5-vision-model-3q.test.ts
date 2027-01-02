@@ -426,7 +426,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
     expect(rebuttalRes.trial?.afterStyle.customPalette).toBeNull();
     // 本项目自动记录排除偏好，但绝不污染新项目 B
     expect(
-      rebuttalRes.view.projectRecord.projectPreferences.some((p) =>
+      rebuttalRes.view?.projectRecord.projectPreferences.some((p) =>
         p.userQuote.includes('太像促销海报'),
       ),
     ).toBe(true);
@@ -2322,7 +2322,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       // (e) src/main/index.ts 浏览器脚本核查：祖先 opacity: 0.02 累计不透明度与半透明对比度告警逻辑已就位
       const mainSrc = await fs.readFile(path.join(process.cwd(), 'src/main/index.ts'), 'utf8');
       expect(mainSrc).toContain('h1Info.cumulativeOpacity < 0.2');
-      expect(mainSrc).toContain('rawFg[3] * info.cumulativeOpacity');
+      expect(mainSrc).toContain('fgParsed.rgba[3] * info.cumulativeOpacity');
       expect(mainSrc).toContain("ruleId: 'browser-translucent-or-complex-contrast'");
     }
 
@@ -2591,6 +2591,156 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       ).toBe(true);
       const page1Only = await inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 });
       expect(page1Only.findings).toHaveLength(3);
+      expect(page1Only.pageIndex).toBe(1);
+      expect(page1Only.totalFindingsCount).toBe(2003);
+      expect(page1Only.overflowPageCount).toBe(1);
+      expect(page1Only.unretainedCount).toBe(0);
+      expect(page1Only.findings.some((f) => f.selector === '.w-2000' && f.line === 2002)).toBe(true);
+
+      // R7-02：经既有 inspirationMutateProject 通道执行严格只读分页查询（零写入 site-content 与 site-inspiration，不改版本号与灵感状态）
+      const contentRevBeforePage = (await contentStore.getWorkspace()).revision;
+      const inspRepoForR7 = recordStore.repo({
+        name: 'site-inspiration',
+        schemaVersion: 1,
+        schema: (await import('../src/core/novice/inspiration-schema.js')).ProjectInspirationRecordSchema,
+      });
+      const inspBeforePage = (await inspRepoForR7.get('site-inspiration'))!;
+      const ipcPage1 = await inspStore.executeProjectMutation({
+        action: 'read_trial_audit_findings',
+        trialId: r6Audit.trial.id,
+        auditPageIndex: 1,
+      });
+      expect(ipcPage1.view).toBeUndefined();
+      expect(ipcPage1.auditFindingsPage?.pageIndex).toBe(1);
+      expect(ipcPage1.auditFindingsPage?.totalFindingsCount).toBe(2003);
+      expect(ipcPage1.auditFindingsPage?.totalPages).toBe(2);
+      expect(ipcPage1.auditFindingsPage?.overflowPageCount).toBe(1);
+      expect(ipcPage1.auditFindingsPage?.unretainedCount).toBe(0);
+      expect(ipcPage1.auditFindingsPage?.findings).toHaveLength(3);
+      expect(
+        ipcPage1.auditFindingsPage?.findings.some((f) => f.selector === '.w-2000' && f.line === 2002),
+      ).toBe(true);
+      expect((await contentStore.getWorkspace()).revision).toBe(contentRevBeforePage);
+      const inspAfterPage = (await inspRepoForR7.get('site-inspiration'))!;
+      expect(inspAfterPage.revision).toBe(inspBeforePage.revision);
+      expect(inspAfterPage.value.updatedAt).toBe(inspBeforePage.value.updatedAt);
+
+      // R7-02 反向探针：非法页码 / 错页（trialId 错位、pageIndex 错位、totalPages 不一致）/ 末页不完整 / 缺页，全量与单页均一致抛错，绝不返回空数组并声明零缺失！
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: -1 }),
+      ).rejects.toThrow(/超出范围/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 2 }),
+      ).rejects.toThrow(/超出范围/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1.5 }),
+      ).rejects.toThrow(/超出范围/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: Number.NaN }),
+      ).rejects.toThrow(/超出范围/);
+
+      const overflowRepoForR7 = recordStore.repo({
+        name: 'site-inspiration-audit-overflow',
+        schemaVersion: 1,
+        schema: (await import('../src/core/novice/inspiration-schema.js')).ToolAuditOverflowPageSchema,
+      });
+      const overflowPageId = r6Audit.trial.overflowAuditPageIds![0]!;
+      const origOverflowStored = (await overflowRepoForR7.get(overflowPageId))!;
+      const origOverflowVal = structuredClone(origOverflowStored.value);
+      let curOverflowRev = origOverflowStored.revision;
+
+      // (a) 错页：trialId 归属错位
+      const wrongTrialRes = await overflowRepoForR7.commit(
+        overflowPageId,
+        {
+          runId: 'novice-site-inspiration',
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: curOverflowRev,
+          note: 'test_wrong_trial_id',
+        },
+        { ...origOverflowVal, trialId: 'trial-p3-other-0001' },
+      );
+      expect(wrongTrialRes.ok).toBe(true);
+      if (wrongTrialRes.ok) curOverflowRev = wrongTrialRes.revision;
+      await expect(inspStore.readFullTrialAuditFindings(r6Audit.trial.id)).rejects.toThrow(/归属错位/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 }),
+      ).rejects.toThrow(/归属错位/);
+
+      // (b) 错页：pageIndex 页码错位
+      const wrongIdxRes = await overflowRepoForR7.commit(
+        overflowPageId,
+        {
+          runId: 'novice-site-inspiration',
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: curOverflowRev,
+          note: 'test_wrong_page_index',
+        },
+        { ...origOverflowVal, pageIndex: 2 },
+      );
+      expect(wrongIdxRes.ok).toBe(true);
+      if (wrongIdxRes.ok) curOverflowRev = wrongIdxRes.revision;
+      await expect(inspStore.readFullTrialAuditFindings(r6Audit.trial.id)).rejects.toThrow(/页码错位/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 }),
+      ).rejects.toThrow(/页码错位/);
+
+      // (c) 错页：totalPages 总页数不一致
+      const wrongTotalPagesRes = await overflowRepoForR7.commit(
+        overflowPageId,
+        {
+          runId: 'novice-site-inspiration',
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: curOverflowRev,
+          note: 'test_wrong_total_pages',
+        },
+        { ...origOverflowVal, totalPages: 3 },
+      );
+      expect(wrongTotalPagesRes.ok).toBe(true);
+      if (wrongTotalPagesRes.ok) curOverflowRev = wrongTotalPagesRes.revision;
+      await expect(inspStore.readFullTrialAuditFindings(r6Audit.trial.id)).rejects.toThrow(/总页数不一致/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 }),
+      ).rejects.toThrow(/总页数不一致/);
+
+      // (d) 末页不完整：3 条被截断为 2 条
+      const incompleteLastRes = await overflowRepoForR7.commit(
+        overflowPageId,
+        {
+          runId: 'novice-site-inspiration',
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: curOverflowRev,
+          note: 'test_incomplete_last_page',
+        },
+        { ...origOverflowVal, findings: origOverflowVal.findings.slice(0, 2) },
+      );
+      expect(incompleteLastRes.ok).toBe(true);
+      if (incompleteLastRes.ok) curOverflowRev = incompleteLastRes.revision;
+      await expect(inspStore.readFullTrialAuditFindings(r6Audit.trial.id)).rejects.toThrow(
+        /记录不完整（pageIndex=1，期望 3 条，实际 2 条）/,
+      );
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 }),
+      ).rejects.toThrow(/记录不完整（pageIndex=1，期望 3 条，实际 2 条）/);
+
+      // (e) 缺页：物理移除溢出页后，全量、单页与只读 IPC 均明确报缺失异常，严禁返回 [] 且 unretainedCount=0
+      const overflowDir = path.join(repoDir, '.studio', 'records', 'site-inspiration-audit-overflow');
+      for (const fname of await fs.readdir(overflowDir)) {
+        if (fname.includes(overflowPageId)) {
+          await fs.rm(path.join(overflowDir, fname), { force: true });
+        }
+      }
+      await expect(inspStore.readFullTrialAuditFindings(r6Audit.trial.id)).rejects.toThrow(/审查溢出页缺失/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 }),
+      ).rejects.toThrow(/审查溢出页缺失/);
+      await expect(
+        inspStore.executeProjectMutation({
+          action: 'read_trial_audit_findings',
+          trialId: r6Audit.trial.id,
+          auditPageIndex: 1,
+        }),
+      ).rejects.toThrow(/审查溢出页缺失/);
 
       // R6-03：缺少 baseSiteRevision 的历史试排记录在文案变更后禁止直接应用，提示重新生成试排预览
       const { trial: histTrial } = await inspStore.runPrincipleDigest({
@@ -2717,13 +2867,242 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       expect(zeroApplied.contentWorkspace.revision).toBe(1);
       expect(zeroApplied.contentWorkspace.record.styleOverrides.spacingScale).toBe('airy');
 
-      // R6-01：源码核查无 64 节点盲截断、支持 rgba 半透明背景/前景与 h1 内部近透明 span 检测
-      const mainSrcAfterR6 = await fs.readFile(path.join(process.cwd(), 'src/main/index.ts'), 'utf8');
-      expect(mainSrcAfterR6).not.toContain('.slice(0, 64)');
-      expect(mainSrcAfterR6).toContain("ruleId: 'browser-partial-coverage'");
-      expect(mainSrcAfterR6).toContain('hasNearTransparentHeadingCarrier');
-      expect(mainSrcAfterR6).toContain('sample.hasTranslucentBg');
-      expect(mainSrcAfterR6).toContain('sample.hasTranslucentFg');
+      // R6-01 / R7-01：直接提取并执行 src/main/index.ts 生产浏览器探针脚本，覆盖全部 7 组原反例 + 新增透明正文 / oklch 前后景 / 普通 disabled 容器 / fieldset disabled 正文 / 祖先透明度 / 百分比 alpha / 2001 节点容量反例
+      const mainSrcAfterR7 = await fs.readFile(path.join(process.cwd(), 'src/main/index.ts'), 'utf8');
+      expect(mainSrcAfterR7).not.toContain('.slice(0, 64)');
+      expect(mainSrcAfterR7).toContain("ruleId: 'browser-partial-coverage'");
+      expect(mainSrcAfterR7).toContain("ruleId: 'browser-unparsed-color'");
+      expect(mainSrcAfterR7).toContain('isInsideRealDisabledControl');
+      expect(mainSrcAfterR7).toContain('allViewportsPositivelyPassed');
+
+      const scriptMatch = mainSrcAfterR7.match(
+        /win\.webContents\.executeJavaScript\(`([\s\S]*?)`\)\)\s+as\s+BrowserViewportProbeResult/,
+      );
+      expect(scriptMatch).not.toBeNull();
+      const rawProbeScript = scriptMatch![1]!.replace(/\\\\/g, '\\');
+
+      interface MockNode {
+        nodeType: number;
+        tagName: string;
+        id?: string;
+        className?: string;
+        textContent?: string;
+        childNodes?: Array<{ nodeType: number; nodeValue?: string }>;
+        parentElement: MockNode | null;
+        children: MockNode[];
+        attrs: Record<string, string>;
+        style: Record<string, string>;
+        rect: { width: number; height: number; left: number; right: number; top: number; bottom: number };
+        disabled?: boolean;
+        hasAttribute(name: string): boolean;
+        getAttribute(name: string): string | null;
+        matches(sel: string): boolean;
+        getBoundingClientRect(): { width: number; height: number; left: number; right: number; top: number; bottom: number };
+        querySelectorAll(sel: string): MockNode[];
+      }
+
+      const mkNode = (
+        tag: string,
+        opts: {
+          text?: string;
+          parent?: MockNode | null;
+          style?: Record<string, string>;
+          attrs?: Record<string, string>;
+          rect?: Partial<MockNode['rect']>;
+          disabled?: boolean;
+          id?: string;
+          className?: string;
+        } = {},
+      ): MockNode => {
+        const node: MockNode = {
+          nodeType: 1,
+          tagName: tag.toUpperCase(),
+          id: opts.id,
+          className: opts.className,
+          textContent: opts.text ?? '',
+          childNodes: opts.text ? [{ nodeType: 3, nodeValue: opts.text }] : [],
+          parentElement: opts.parent ?? null,
+          children: [],
+          attrs: opts.attrs ?? {},
+          style: {
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            color: 'rgb(17, 17, 17)',
+            backgroundColor: 'rgba(0, 0, 0, 0)',
+            backgroundImage: 'none',
+            mixBlendMode: 'normal',
+            filter: 'none',
+            fontSize: tag.toLowerCase() === 'h1' ? '28px' : '16px',
+            fontWeight: tag.toLowerCase() === 'h1' ? '700' : '400',
+            ...(opts.style ?? {}),
+          },
+          rect: {
+            width: 200,
+            height: 24,
+            left: 16,
+            right: 216,
+            top: 20,
+            bottom: 44,
+            ...(opts.rect ?? {}),
+          },
+          disabled: opts.disabled,
+          hasAttribute(name: string) {
+            return Object.prototype.hasOwnProperty.call(this.attrs, name);
+          },
+          getAttribute(name: string) {
+            return this.hasAttribute(name) ? this.attrs[name]! : null;
+          },
+          matches(sel: string) {
+            if (sel === ':disabled') {
+              const nativeTags = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP']);
+              return nativeTags.has(this.tagName) && (Boolean(this.disabled) || this.hasAttribute('disabled'));
+            }
+            return false;
+          },
+          getBoundingClientRect() {
+            return this.rect;
+          },
+          querySelectorAll(sel: string) {
+            const out: MockNode[] = [];
+            const walk = (n: MockNode) => {
+              for (const ch of n.children) {
+                if (sel === '*' || ch.tagName.toLowerCase() === sel.toLowerCase()) out.push(ch);
+                walk(ch);
+              }
+            };
+            walk(this);
+            return out;
+          },
+        };
+        if (opts.parent) opts.parent.children.push(node);
+        return node;
+      };
+
+      const runExtractedProbe = async (buildTree: (body: MockNode) => void) => {
+        const htmlEl = mkNode('html', { style: { backgroundColor: 'rgb(255, 255, 255)' } });
+        const body = mkNode('body', { parent: htmlEl, style: { backgroundColor: 'rgb(255, 255, 255)' } });
+        buildTree(body);
+        const allNodes = body.querySelectorAll('*');
+        const h1s = allNodes.filter((n) => n.tagName === 'H1');
+        const mockWindow = {
+          innerWidth: 390,
+          getComputedStyle: (el: MockNode) => el.style,
+        };
+        const mockDocument = {
+          documentElement: { clientWidth: 390, scrollWidth: 390 },
+          body: Object.assign(body, { scrollWidth: 390 }),
+          querySelector: (sel: string) => (sel === 'h1' ? h1s[0] ?? null : null),
+          querySelectorAll: (sel: string) => (sel === 'h1' ? h1s : [body, ...allNodes]),
+        };
+        const fn = new Function('window', 'document', `return (${rawProbeScript});`);
+        return (await fn(mockWindow, mockDocument)) as {
+          headingMissingOrClipped: boolean;
+          excludedTextCarrierCount: number;
+          totalTextCandidateCount: number;
+          uninspectedCandidateCount: number;
+          contrastSamples: Array<{
+            selector: string;
+            classification: string;
+            issueKind?: string;
+            rawColor?: string;
+            hasTranslucentFg: boolean;
+            hasTranslucentBg: boolean;
+            hasComplexBg: boolean;
+          }>;
+        };
+      };
+
+      // (1) 透明业务正文：必须归类 readability_issue（transparent_business_text），严禁静默跳过
+      const probeTransparent = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        mkNode('p', { parent: body, text: '透明正文', style: { color: 'rgba(0, 0, 0, 0)' } });
+      });
+      expect(probeTransparent.contrastSamples).toHaveLength(2);
+      expect(
+        probeTransparent.contrastSamples.some(
+          (s) => s.classification === 'readability_issue' && s.issueKind === 'transparent_business_text',
+        ),
+      ).toBe(true);
+
+      // (2) 无法解析的前景色 oklch(1 0 0)：必须归类 needs_manual_review（unparsed_fg_color），严禁默认为透明或跳过
+      const probeOklchFg = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        mkNode('p', { parent: body, text: '现代色正文', style: { color: 'oklch(1 0 0)' } });
+      });
+      expect(
+        probeOklchFg.contrastSamples.some(
+          (s) =>
+            s.classification === 'needs_manual_review' &&
+            s.issueKind === 'unparsed_fg_color' &&
+            s.rawColor === 'oklch(1 0 0)',
+        ),
+      ).toBe(true);
+
+      // (3) 无法解析的背景色 oklch(0.15 0 0)：必须归类 needs_manual_review（unparsed_bg_color），严禁回退白底
+      const probeOklchBg = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        const box = mkNode('div', { parent: body, style: { backgroundColor: 'oklch(0.15 0 0)' } });
+        mkNode('p', { parent: box, text: '深底深字正文', style: { color: 'rgb(17, 17, 17)' } });
+      });
+      expect(
+        probeOklchBg.contrastSamples.some(
+          (s) =>
+            s.classification === 'needs_manual_review' &&
+            s.issueKind === 'unparsed_bg_color' &&
+            s.rawColor === 'oklch(0.15 0 0)',
+        ),
+      ).toBe(true);
+
+      // (4) 普通容器 <div disabled> / <section aria-disabled="true"> / <fieldset disabled><p> 均不得豁免正文；仅合法 <button disabled> 归入合法排除
+      const probeDisabledDiv = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        const div = mkNode('div', { parent: body, attrs: { disabled: '' } });
+        mkNode('p', { parent: div, text: '普通禁用容器正文', style: { color: 'rgb(255, 255, 255)' } });
+        const sec = mkNode('section', { parent: body, attrs: { 'aria-disabled': 'true' } });
+        mkNode('p', { parent: sec, text: '非交互区正文', style: { color: 'rgb(255, 255, 255)' } });
+        const fsEl = mkNode('fieldset', { parent: body, attrs: { disabled: '' }, disabled: true });
+        mkNode('p', { parent: fsEl, text: 'fieldset普通正文', style: { color: 'rgb(255, 255, 255)' } });
+        const btn = mkNode('button', {
+          parent: body,
+          attrs: { disabled: '' },
+          disabled: true,
+          style: { opacity: '0.55' },
+        });
+        mkNode('span', { parent: btn, text: '禁用按钮文字' });
+        mkNode('script', { parent: body, text: 'window.__ignoredScript = 1;' });
+      });
+      // h1 + 3 个不可豁免的 p = 4 个待检载体；禁用 button 内 span 与 script 合法排除 = 2
+      expect(probeDisabledDiv.totalTextCandidateCount).toBe(4);
+      expect(probeDisabledDiv.excludedTextCarrierCount).toBe(2);
+
+      // (5) 百分比 alpha rgb(0 0 0 / 50%) 与祖先 opacity: 0 / 0.5
+      const probeOpacity = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        mkNode('p', { parent: body, text: '百分比半透', style: { color: 'rgb(0 0 0 / 50%)' } });
+        const zeroAnc = mkNode('div', { parent: body, style: { opacity: '0' } });
+        mkNode('p', { parent: zeroAnc, text: '零透明祖先正文' });
+        const halfAnc = mkNode('div', { parent: body, style: { opacity: '0.5' } });
+        mkNode('p', { parent: halfAnc, text: '半透明祖先正文' });
+      });
+      expect(
+        probeOpacity.contrastSamples.filter((s) => s.hasTranslucentFg).length,
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        probeOpacity.contrastSamples.some(
+          (s) => s.classification === 'readability_issue' && s.issueKind === 'transparent_business_text',
+        ),
+      ).toBe(true);
+
+      // (6) 2001 个待检文本载体：超限记录 uninspectedCandidateCount = 1
+      const probe2001 = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        for (let i = 0; i < 2000; i++) {
+          mkNode('p', { parent: body, text: `正文 ${i}` });
+        }
+      });
+      expect(probe2001.totalTextCandidateCount).toBe(2001);
+      expect(probe2001.uninspectedCandidateCount).toBe(1);
     }
   });
 });

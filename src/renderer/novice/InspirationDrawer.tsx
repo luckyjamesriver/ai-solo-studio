@@ -10,6 +10,7 @@ import type {
   DigestTrialRecord,
   InspirationCandidate,
   PreferenceScope,
+  ToolAuditFinding,
 } from '../../core/novice/inspiration-schema.js';
 
 export type InspirationDrawerTab =
@@ -128,6 +129,23 @@ export function InspirationDrawer({
   const [expandedWhyId, setExpandedWhyId] = useState<string | null>(null);
   const [modelMaterialInput, setModelMaterialInput] = useState('');
   const [rebuttalTexts, setRebuttalTexts] = useState<Record<string, string>>({});
+  // R7-02：独立只读分页状态（绝不走 runProjectAction，翻页绝不触发全局 busy / setProjectView，确保用户当前编辑草稿零覆盖）
+  const [auditPageStates, setAuditPageStates] = useState<
+    Record<
+      string,
+      {
+        activePageIndex: number;
+        pages: Record<number, ToolAuditFinding[]>;
+        totalFindingsCount: number;
+        totalWarnCount: number;
+        totalPages: number;
+        overflowPageCount: number;
+        unretainedCount: number;
+        loading: boolean;
+        error: string | null;
+      }
+    >
+  >({});
 
   useEffect(() => {
     setCategory(initialCategory);
@@ -230,8 +248,10 @@ export function InspirationDrawer({
     setNotice(null);
     try {
       const res = await studio().inspirationMutateProject(projectId, { category, ...payload });
-      setProjectView(res.view);
-      setGlobalView(res.view.globalView);
+      if (res.view) {
+        setProjectView(res.view);
+        setGlobalView(res.view.globalView);
+      }
       if (okMsg) setNotice(okMsg);
       if (res.contentWorkspace) {
         onAppliedToProject?.();
@@ -242,6 +262,103 @@ export function InspirationDrawer({
       return null;
     } finally {
       setBusy(false);
+    }
+  };
+
+  // R7-02：复用既有 inspirationMutateProject 通道执行严格只读分页查询，零改动全局状态与用户正在编辑的输入草稿
+  const loadTrialAuditPage = async (tr: DigestTrialRecord, targetPageIndex: number) => {
+    if (!projectId) return;
+    const inlineTotal = tr.totalAuditFindingsCount ?? tr.toolFindings.length;
+    const inlineWarns =
+      tr.totalAuditWarnCount ?? tr.toolFindings.filter((f) => f.severity === 'warn').length;
+    const overflowCount = tr.overflowAuditPageIds?.length ?? 0;
+    const totalPages = 1 + overflowCount;
+
+    if (targetPageIndex === 0) {
+      setAuditPageStates((prev) => {
+        const cur = prev[tr.id];
+        return {
+          ...prev,
+          [tr.id]: {
+            activePageIndex: 0,
+            pages: { ...(cur?.pages ?? {}), 0: tr.toolFindings },
+            totalFindingsCount: cur?.totalFindingsCount ?? inlineTotal,
+            totalWarnCount: cur?.totalWarnCount ?? inlineWarns,
+            totalPages: cur?.totalPages ?? totalPages,
+            overflowPageCount: cur?.overflowPageCount ?? overflowCount,
+            unretainedCount: cur?.unretainedCount ?? 0,
+            loading: false,
+            error: null,
+          },
+        };
+      });
+      return;
+    }
+
+    setAuditPageStates((prev) => {
+      const cur = prev[tr.id];
+      return {
+        ...prev,
+        [tr.id]: {
+          activePageIndex: cur?.activePageIndex ?? 0,
+          pages: cur?.pages ?? { 0: tr.toolFindings },
+          totalFindingsCount: cur?.totalFindingsCount ?? inlineTotal,
+          totalWarnCount: cur?.totalWarnCount ?? inlineWarns,
+          totalPages: cur?.totalPages ?? totalPages,
+          overflowPageCount: cur?.overflowPageCount ?? overflowCount,
+          unretainedCount: cur?.unretainedCount ?? 0,
+          loading: true,
+          error: null,
+        },
+      };
+    });
+
+    try {
+      const res = await studio().inspirationMutateProject(projectId, {
+        action: 'read_trial_audit_findings',
+        trialId: tr.id,
+        auditPageIndex: targetPageIndex,
+      });
+      const pageRes = res.auditFindingsPage;
+      if (!pageRes) {
+        throw new Error('分页读取未返回有效检查记录。');
+      }
+      setAuditPageStates((prev) => {
+        const cur = prev[tr.id];
+        return {
+          ...prev,
+          [tr.id]: {
+            activePageIndex: targetPageIndex,
+            pages: { ...(cur?.pages ?? { 0: tr.toolFindings }), [targetPageIndex]: pageRes.findings },
+            totalFindingsCount: pageRes.totalFindingsCount,
+            totalWarnCount: pageRes.totalWarnCount,
+            totalPages: pageRes.totalPages,
+            overflowPageCount: pageRes.overflowPageCount,
+            unretainedCount: pageRes.unretainedCount,
+            loading: false,
+            error: null,
+          },
+        };
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setAuditPageStates((prev) => {
+        const cur = prev[tr.id];
+        return {
+          ...prev,
+          [tr.id]: {
+            activePageIndex: cur?.activePageIndex ?? 0,
+            pages: cur?.pages ?? { 0: tr.toolFindings },
+            totalFindingsCount: cur?.totalFindingsCount ?? inlineTotal,
+            totalWarnCount: cur?.totalWarnCount ?? inlineWarns,
+            totalPages: cur?.totalPages ?? totalPages,
+            overflowPageCount: cur?.overflowPageCount ?? overflowCount,
+            unretainedCount: cur?.unretainedCount ?? 0,
+            loading: false,
+            error: msg,
+          },
+        };
+      });
     }
   };
 
@@ -1645,36 +1762,165 @@ export function InspirationDrawer({
                     </div>
                   )}
 
-                  {tr.toolFindings.length > 0 && (
-                    <div
-                      className="box stack-tight"
-                      data-testid={`trial-tool-findings-${tr.id}`}
-                      style={{ background: 'var(--color-surface-subtle)' }}
-                    >
-                      <strong>受控工具逐行实测报告（共 {tr.toolFindings.length} 条记录，非静态模板文字）：</strong>
-                      <ul style={{ margin: '4px 0', paddingLeft: '18px' }}>
-                        {tr.toolFindings.slice(0, 50).map((f, fi) => (
-                          <li key={fi}>
-                            <code>{f.file}:{f.line}</code> · <code>{f.selector}</code> — 实测值：{f.measuredValue}。{f.plainExplanation}
-                          </li>
-                        ))}
-                      </ul>
-                      {tr.toolFindings.length > 50 && (
-                        <details>
+                  {tr.toolFindings.length > 0 && (() => {
+                    const pageState = auditPageStates[tr.id];
+                    const totalFindingsCount =
+                      pageState?.totalFindingsCount ?? tr.totalAuditFindingsCount ?? tr.toolFindings.length;
+                    const totalWarnCount =
+                      pageState?.totalWarnCount ??
+                      tr.totalAuditWarnCount ??
+                      tr.toolFindings.filter((f) => f.severity === 'warn').length;
+                    const overflowPageCount =
+                      pageState?.overflowPageCount ?? tr.overflowAuditPageIds?.length ?? 0;
+                    const totalPages = pageState?.totalPages ?? 1 + overflowPageCount;
+                    const activePageIndex = pageState?.activePageIndex ?? 0;
+                    const activePageFindings =
+                      activePageIndex === 0
+                        ? tr.toolFindings
+                        : pageState?.pages[activePageIndex] ?? [];
+                    const archivedOverflowFindingsCount = Math.max(
+                      0,
+                      totalFindingsCount - tr.toolFindings.length,
+                    );
+                    const topActionableWarns = tr.toolFindings
+                      .filter((f) => f.severity === 'warn')
+                      .slice(0, 3);
+                    const affectedFiles = Array.from(
+                      new Set(tr.toolFindings.map((f) => f.file)),
+                    ).join('、');
+                    const scopeLabelMap: Record<DigestTrialRecord['targetScope'], string> = {
+                      whole_site: '整站页面与样式',
+                      hero: '首屏与主标题',
+                      content_list: '内容列表区',
+                      pricing: '服务价目区',
+                      hotspot_showcase: '图集热点区',
+                    };
+                    return (
+                      <div
+                        className="box stack-tight"
+                        data-testid={`trial-tool-findings-${tr.id}`}
+                        style={{ background: 'var(--color-surface-subtle)' }}
+                      >
+                        <div className="stack-tight" data-testid={`trial-audit-summary-${tr.id}`}>
+                          <strong>
+                            受控工具检查摘要（{tr.mobileCheckPassed ? '检查通过' : `发现 ${totalWarnCount} 项需关注问题`}）
+                          </strong>
+                          <div className="muted" data-testid={`trial-audit-counts-${tr.id}`}>
+                            全部记录：{totalFindingsCount} 条 ｜ 当前页展示：{activePageFindings.length} 条（内联摘要 {tr.toolFindings.length} 条） ｜ 归档分页：{overflowPageCount} 页（共 {archivedOverflowFindingsCount} 条）
+                          </div>
+                          <div className="muted">
+                            影响范围：{scopeLabelMap[tr.targetScope]}（涉及 {affectedFiles}）
+                          </div>
+                          {topActionableWarns.length > 0 ? (
+                            <ul style={{ margin: '4px 0', paddingLeft: '18px' }}>
+                              {topActionableWarns.map((f, fi) => (
+                                <li key={`sum-${fi}`}>
+                                  <strong>定位：</strong>
+                                  <code>{f.file}:{f.line}</code> · <code>{f.selector}</code> — {f.plainExplanation} <strong>修复建议：</strong>{f.plainFix}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <div className="muted">
+                              定位与结果：<code>{tr.toolFindings[0]?.file}:{tr.toolFindings[0]?.line}</code> — {tr.toolFindings[0]?.plainExplanation}
+                            </div>
+                          )}
+                        </div>
+
+                        <details data-testid={`trial-audit-details-${tr.id}`}>
                           <summary style={{ cursor: 'pointer' }}>
-                            展开剩余 {tr.toolFindings.length - 50} 条完整检查与告警明细
+                            展开完整技术检查记录与只读分页明细（全部 {totalFindingsCount} 条 · 当前第 {activePageIndex + 1}/{totalPages} 页展示 {activePageFindings.length} 条{overflowPageCount > 0 ? ` · 含 ${overflowPageCount} 个归档分页` : ''}）
                           </summary>
-                          <ul style={{ margin: '4px 0', paddingLeft: '18px' }}>
-                            {tr.toolFindings.slice(50).map((f, fi) => (
-                              <li key={fi + 50}>
-                                <code>{f.file}:{f.line}</code> · <code>{f.selector}</code> — 实测值：{f.measuredValue}。{f.plainExplanation}
-                              </li>
-                            ))}
-                          </ul>
+                          <div className="stack-tight" style={{ marginTop: '8px' }}>
+                            {totalPages > 1 && (
+                              <div
+                                className="row"
+                                style={{ flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}
+                                data-testid={`trial-audit-pagination-${tr.id}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  data-testid={`trial-audit-prev-${tr.id}`}
+                                  disabled={Boolean(pageState?.loading) || activePageIndex <= 0}
+                                  onClick={() => void loadTrialAuditPage(tr, activePageIndex - 1)}
+                                >
+                                  上一页
+                                </button>
+                                <span className="muted" data-testid={`trial-audit-page-indicator-${tr.id}`}>
+                                  第 {activePageIndex + 1} / {totalPages} 页（当前展示 {activePageFindings.length} 条 / 全部 {totalFindingsCount} 条 / 归档分页 {overflowPageCount} 页）
+                                </span>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  data-testid={`trial-audit-next-${tr.id}`}
+                                  disabled={
+                                    Boolean(pageState?.loading) || activePageIndex >= totalPages - 1
+                                  }
+                                  onClick={() => void loadTrialAuditPage(tr, activePageIndex + 1)}
+                                >
+                                  下一页
+                                </button>
+                                {Array.from({ length: Math.min(totalPages, 5) }, (_, pIdx) => (
+                                  <button
+                                    key={pIdx}
+                                    type="button"
+                                    className={activePageIndex === pIdx ? 'primary' : 'secondary'}
+                                    data-testid={`trial-audit-page-btn-${tr.id}-${pIdx}`}
+                                    disabled={Boolean(pageState?.loading)}
+                                    onClick={() => void loadTrialAuditPage(tr, pIdx)}
+                                  >
+                                    {pIdx === 0
+                                      ? `第 1 页（内联 ${tr.toolFindings.length} 条）`
+                                      : `第 ${pIdx + 1} 页（归档分页 ${pIdx}）`}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            {pageState?.loading && (
+                              <div className="muted">正在只读加载该分页完整检查记录…</div>
+                            )}
+                            {pageState?.error && (
+                              <p
+                                className="error"
+                                data-testid={`trial-audit-error-${tr.id}`}
+                                style={{ margin: 0 }}
+                              >
+                                {pageState.error}
+                              </p>
+                            )}
+
+                            <ul
+                              style={{ margin: '4px 0', paddingLeft: '18px' }}
+                              data-testid={`trial-audit-page-list-${tr.id}`}
+                            >
+                              {activePageFindings.slice(0, 50).map((f, fi) => (
+                                <li key={`p${activePageIndex}-${fi}`}>
+                                  <code>{f.file}:{f.line}</code> · <code>{f.selector}</code> — 实测值：{f.measuredValue}。{f.plainExplanation} 建议：{f.plainFix}
+                                </li>
+                              ))}
+                            </ul>
+
+                            {activePageFindings.length > 50 && (
+                              <details data-testid={`trial-audit-page-more-${tr.id}`}>
+                                <summary style={{ cursor: 'pointer' }}>
+                                  展开本页剩余 {activePageFindings.length - 50} 条技术明细
+                                </summary>
+                                <ul style={{ margin: '4px 0', paddingLeft: '18px' }}>
+                                  {activePageFindings.slice(50).map((f, fi) => (
+                                    <li key={`p${activePageIndex}-more-${fi}`}>
+                                      <code>{f.file}:{f.line}</code> · <code>{f.selector}</code> — 实测值：{f.measuredValue}。{f.plainExplanation} 建议：{f.plainFix}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </details>
+                            )}
+                          </div>
                         </details>
-                      )}
-                    </div>
-                  )}
+                      </div>
+                    );
+                  })()}
                 </div>
               ))}
           </div>
