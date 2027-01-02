@@ -15,6 +15,7 @@ import {
   type SiteType,
 } from './api.js';
 import { BusinessPlanCard } from './BusinessPlanCard.js';
+import { ContentManagerPanel } from './novice/ContentManagerPanel.js';
 import {
   WizardStep1Panel,
   WizardStep2Panel,
@@ -665,6 +666,26 @@ export function NoviceWizardPage({
         </section>
       ) : (
         <>
+          <ContentManagerPanel
+            projectId={effectiveProjectId}
+            onBriefSynced={() => {
+              if (typeof window === 'undefined' || !window.studio || typeof studio().getRequirementDraft !== 'function') {
+                return;
+              }
+              const seq = ++draftSeqRef.current;
+              studio()
+                .getRequirementDraft(effectiveProjectId)
+                .then((loaded) => {
+                  if (!mountedRef.current || draftSeqRef.current !== seq) return;
+                  setView(loaded);
+                  syncFormFromDraft(loaded.draft);
+                })
+                .catch((e: Error) => {
+                  if (mountedRef.current && draftSeqRef.current === seq) setError(e.message);
+                });
+            }}
+          />
+
           <nav className="wizard-stepper" data-testid="wizard-stepper" aria-label="需求向导进度">
             {WIZARD_STEPS.map((item) => {
               const isCurrent = item.step === step;

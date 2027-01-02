@@ -10,6 +10,8 @@ const api = {
   getRequirementDraft: (projectId: string) => ipcRenderer.invoke('novice:getRequirementDraft', projectId),
   saveRequirementDraft: (projectId: string, patch: RequirementDraftPatchInput) => ipcRenderer.invoke('novice:saveRequirementDraft', projectId, patch),
   freezeRequirementSpec: (projectId: string) => ipcRenderer.invoke('novice:freezeRequirementSpec', projectId),
+  siteGetWorkspace: (projectId: string) => ipcRenderer.invoke('novice:siteGetWorkspace', projectId),
+  siteMutateContent: (projectId: string, input: SiteContentMutationInput) => ipcRenderer.invoke('novice:siteMutateContent', projectId, input),
   demoGetState: (projectId: string) => ipcRenderer.invoke('novice:demoGetState', projectId),
   demoBootstrap: (projectId: string, input?: DemoBootstrapInput) => ipcRenderer.invoke('novice:demoBootstrap', projectId, input),
   demoStartPreview: (projectId: string) => ipcRenderer.invoke('novice:demoStartPreview', projectId),
@@ -317,6 +319,124 @@ interface PublishRollbackInput {
   releaseTag?: string;
   deploymentId?: string;
   confirmRollback: boolean;
+}
+
+interface SiteUnconfirmedFactInput {
+  id: string;
+  label: string;
+  draftNote: string;
+  confirmed: boolean;
+}
+
+interface SiteHotspotInput {
+  id: string;
+  label: string;
+  xRatio: number;
+  yRatio: number;
+  description?: string;
+  shortDescription?: string;
+  linkedItemId?: string | null;
+  needsReviewAfterReplace?: boolean;
+}
+
+interface SiteActionButtonInput {
+  id: string;
+  label: string;
+  emphasis?: 'primary' | 'secondary';
+  targetKind: 'section' | 'detail_page' | 'copy_text' | 'map_search' | 'contact';
+  sectionId?: 'content_list' | 'hotspot_showcase' | 'pricing' | 'arrival_copy';
+  targetItemId?: string;
+  copyValue?: string;
+  successHint?: string;
+  mapQuery?: string;
+}
+
+interface SiteStylePatchInput {
+  spacingScale?: 'compact' | 'balanced' | 'airy';
+  headingHierarchy?: 'calm' | 'editorial' | 'bold_contrast';
+  cardImageRatio?: '16:10' | '4:3' | '1:1' | '3:4';
+  motionIntensity?: 'none' | 'subtle';
+  appliedInspirationIds?: string[];
+}
+
+interface SiteContentMutationInput {
+  action:
+    | 'save_brief'
+    | 'upsert_item'
+    | 'delete_item'
+    | 'reorder_items'
+    | 'pick_and_import_images'
+    | 'replace_asset_via_dialog'
+    | 'update_asset_meta'
+    | 'set_asset_hotspots'
+    | 'delete_asset'
+    | 'preview_csv'
+    | 'pick_and_preview_csv'
+    | 'commit_csv'
+    | 'set_layout_and_actions'
+    | 'create_proposal'
+    | 'decide_proposal'
+    | 'generate_promo_drafts'
+    | 'save_promo_draft'
+    | 'restore_by_scope'
+    | 'resolve_manual_conflict'
+    | 'export_sanitized_backup'
+    | 'restore_sanitized_backup';
+  siteTitle?: string;
+  whatWeDo?: string;
+  whoReads?: string;
+  desiredVisitorAction?: string;
+  showPublicContactSection?: boolean;
+  publicContactNotice?: string;
+  arrivalCopyNote?: string;
+  unconfirmedFacts?: SiteUnconfirmedFactInput[];
+  itemId?: string;
+  itemKind?: 'service_item' | 'article_note' | 'gallery_piece' | 'faq_note';
+  group?: string;
+  title?: string;
+  summary?: string;
+  body?: string;
+  tags?: string[];
+  priceKind?: 'unset' | 'free' | 'unconfirmed' | 'amount';
+  currency?: 'CNY' | 'USD';
+  amountMinor?: number;
+  priceNote?: string;
+  assetIds?: string[];
+  hasDetailPage?: boolean;
+  copySnippet?: string | null;
+  mapSearchQuery?: string | null;
+  confirmationStatus?: 'confirmed' | 'unconfirmed';
+  visibility?: 'public' | 'private_draft';
+  hidden?: boolean;
+  orderedIds?: string[];
+  rawCsvText?: string;
+  validRowsOnly?: boolean;
+  assetId?: string;
+  altText?: string;
+  publicApproved?: boolean;
+  usageRole?: 'hero' | 'gallery' | 'item_photo' | 'hotspot_map' | 'reference_only';
+  setAsHotspotShowcase?: boolean;
+  confirmReferencedDelete?: boolean;
+  hotspots?: SiteHotspotInput[];
+  layoutVariant?: 'content_first' | 'action_first';
+  sectionOrder?: ('content_list' | 'hotspot_showcase' | 'pricing' | 'arrival_copy')[];
+  primaryAction?: SiteActionButtonInput | null;
+  secondaryAction?: SiteActionButtonInput | null;
+  styleOverrides?: SiteStylePatchInput;
+  sourceKind?: 'real_model' | 'template_rule';
+  allowedFields?: ('title' | 'summary' | 'body' | 'tags' | 'ctaLabel')[];
+  instruction?: string;
+  proposalId?: string;
+  decision?: 'apply' | 'reject' | 'undo';
+  channel?: 'xiaohongshu_note' | 'wechat_article_lead';
+  headline?: string;
+  referencedAssetIds?: string[];
+  markReadyToCopy?: boolean;
+  preserveUserEdited?: boolean;
+  restoreScope?: 'undo_last_edit' | 'restore_layout_only' | 'restore_full_version';
+  snapshotId?: string;
+  slotKey?: string;
+  resolution?: 'keep_manual' | 'accept_suggested';
 }
 
 interface SaveProgressEvent {

@@ -22,7 +22,7 @@ import {
   type SubscriptionCliId,
 } from '../core/executor/cli/subscriptions.js';
 import { API_PROVIDER_CATALOG, findProviderPreset, normalizeApiEndpoint } from '../core/executor/api/catalog.js';
-import { fetchProviderModels } from '../core/executor/api/client.js';
+import { callProviderModel, fetchProviderModels, redactApiSecrets } from '../core/executor/api/client.js';
 import { ApiThinker } from '../core/thinking/api-thinker.js';
 import { SubscriptionCliThinker } from '../core/thinking/subscription-cli-thinker.js';
 import { ClaudeCliThinker, DEV_PERSONAL_ENV } from '../core/thinking/claude-cli.js';
@@ -540,6 +540,73 @@ async function createController(dir: string): Promise<TaskController> {
       });
       return r.canceled || !r.filePath ? null : r.filePath;
     },
+    pickImageFiles: async () => {
+      const r = await showOpenDialogForMain({
+        properties: ['openFile', 'multiSelections'],
+        title: '选择要导入项目素材库的图片',
+        filters: [{ name: '图片（PNG / JPG / WebP / GIF）', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      });
+      return r.canceled || r.filePaths.length === 0 ? null : r.filePaths;
+    },
+    pickCsvFile: async () => {
+      const r = await showOpenDialogForMain({
+        properties: ['openFile'],
+        title: '选择 CSV 表格文件（用于逐行校对导入）',
+        filters: [{ name: 'CSV 表格（.csv / .txt）', extensions: ['csv', 'txt'] }],
+      });
+      return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+    },
+    pickBackupSavePath: async (suggestedArchiveName: string) => {
+      const r = await showSaveDialogForMain({
+        title: '导出脱敏私有项目备份包（不含任何密钥与会话）',
+        defaultPath: suggestedArchiveName,
+        filters: [{ name: 'AISS 私有项目备份（.zip）', extensions: ['zip'] }],
+      });
+      return r.canceled || !r.filePath ? null : r.filePath;
+    },
+    pickBackupOpenPath: async () => {
+      const r = await showOpenDialogForMain({
+        properties: ['openFile'],
+        title: '选择要恢复到当前空白项目的 AISS 备份包',
+        filters: [{ name: 'AISS 私有项目备份（.zip）', extensions: ['zip'] }],
+      });
+      return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+    },
+    budgetGuard: getBudgetGuard(),
+    invokeContentTextModel: async ({ systemPrompt, userPrompt }) => {
+      const profiles = await providerProfileStore().listProfiles();
+      const ready = profiles.find((p) => p.available);
+      if (!ready) {
+        throw new Error('当前尚未连接可用的文字生成 AI 通道，请先使用「本地规则建议」或在「设置 → AI 与角色」连接模型密钥。');
+      }
+      const rawProfile = await providerProfileStore().getProfile(ready.id);
+      if (!rawProfile) {
+        throw new Error('所选 AI 服务商配置不可用。');
+      }
+      const secret = rawProfile.requiresKey ? await providerProfileStore().getSecret(ready.id) : null;
+      const res = await callProviderModel({
+        protocol: rawProfile.protocol,
+        endpoint: rawProfile.endpoint,
+        model: rawProfile.model,
+        secret,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+        maxTokens: 1024,
+        timeoutMs: 45_000,
+      });
+      if (!res.ok) {
+        throw new Error(redactApiSecrets(res.message, secret));
+      }
+      const firstBrace = res.text.indexOf('{');
+      const lastBrace = res.text.lastIndexOf('}');
+      if (firstBrace < 0 || lastBrace <= firstBrace) {
+        throw new Error('模型返回格式无法解析为结构化候选建议，原稿未做任何改动。');
+      }
+      return {
+        modelLabel: `${rawProfile.label}（${res.model || rawProfile.model}）`,
+        rawJson: redactApiSecrets(res.text.slice(firstBrace, lastBrace + 1), secret),
+      };
+    },
     requireDisclosureAccepted: () => disclosureStore().requireAccepted(),
     cloudflareConfigStore: getCloudflarePagesConfigStore(),
     prefs: new TaskPrefs(dataDir(), STORE_OPTS),
@@ -838,6 +905,8 @@ ipcMain.handle('novice:listTemplates', () => listNoviceTemplates());
 ipcMain.handle('novice:getRequirementDraft', (_e, projectId: unknown) => controllerFor(projectId).getRequirementDraft());
 ipcMain.handle('novice:saveRequirementDraft', (_e, projectId: unknown, patch: unknown) => controllerFor(projectId).saveRequirementDraft(patch));
 ipcMain.handle('novice:freezeRequirementSpec', (_e, projectId: unknown) => controllerFor(projectId).freezeRequirementSpec());
+ipcMain.handle('novice:siteGetWorkspace', (_e, projectId: unknown) => controllerFor(projectId).siteGetWorkspace());
+ipcMain.handle('novice:siteMutateContent', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).siteMutateContent(input));
 ipcMain.handle('novice:demoGetState', (_e, projectId: unknown) => controllerFor(projectId).demoGetState());
 ipcMain.handle('novice:demoBootstrap', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoBootstrap(input));
 ipcMain.handle('novice:demoStartPreview', (_e, projectId: unknown) => controllerFor(projectId).demoStartPreview());

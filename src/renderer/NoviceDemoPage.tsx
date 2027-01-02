@@ -14,6 +14,7 @@ import {
 } from './api.js';
 import { DemoDiffCard, formatShortSha } from './DemoDiffCard.js';
 import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
+import { ContentManagerPanel } from './novice/ContentManagerPanel.js';
 import { DemoAnnotationSection } from './novice/DemoAnnotationSection.js';
 
 export type PreviewViewportMode = 'desktop' | 'mobile';
@@ -694,6 +695,17 @@ export function NoviceDemoPage({
                     按最新冻结规格同步更新 Demo
                   </button>
                 )}
+                {state.initialized && state.currentStage && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    data-testid="demo-refresh-content-btn"
+                    disabled={busy}
+                    onClick={() => void handleBootstrapStage(state.currentStage!)}
+                  >
+                    刷新站点内容预览
+                  </button>
+                )}
                 {!state.initialized ? (
                   <button
                     type="button"
@@ -762,6 +774,14 @@ export function NoviceDemoPage({
               </div>
             )}
           </section>
+
+          <ContentManagerPanel
+            projectId={effectiveProjectId}
+            defaultTab="items"
+            onContentChanged={() => {
+              setNotice('经营资料已保存。点击上方「刷新站点内容预览」即可将最新图文与价格写入页面并更新预览。');
+            }}
+          />
 
           {/* 2. 受控回环预览与点选批注（Pin & Edit） */}
           {state.initialized && (

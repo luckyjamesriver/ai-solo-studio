@@ -304,6 +304,12 @@ import type {
   PublishPreflightResult,
   PublishRollbackResult,
 } from '../core/novice/publish-store.js';
+import type {
+  SiteContentMutationOutcome,
+  SiteContentWorkspaceView,
+} from '../core/novice/content-store.js';
+
+export type { SiteContentMutationOutcome, SiteContentWorkspaceView };
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
 export interface RequirementEditInput { id?: string; text: string }
@@ -363,6 +369,8 @@ interface StudioApi {
   getRequirementDraft(projectId: string): Promise<RequirementDraftView>;
   saveRequirementDraft(projectId: string, patch: RequirementDraftPatch): Promise<RequirementDraftView>;
   freezeRequirementSpec(projectId: string): Promise<FreezeRequirementResult>;
+  siteGetWorkspace(projectId: string): Promise<SiteContentWorkspaceView>;
+  siteMutateContent(projectId: string, input: Record<string, unknown>): Promise<SiteContentMutationOutcome>;
   demoGetState(projectId: string): Promise<NoviceDemoStateView>;
   demoBootstrap(projectId: string, input?: DemoBootstrapInput): Promise<NoviceDemoStateView>;
   demoStartPreview(projectId: string): Promise<DemoPreviewView>;

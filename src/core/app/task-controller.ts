@@ -79,6 +79,13 @@ import {
   type PublishPreflightResult,
   type PublishRollbackResult,
 } from '../novice/publish-store.js';
+import {
+  SiteContentStore,
+  type ContentBudgetGuardLike,
+  type ModelTextGenerationInput,
+  type SiteContentMutationOutcome,
+  type SiteContentWorkspaceView,
+} from '../novice/content-store.js';
 
 export interface PlanInput {
   goal: string;
@@ -119,6 +126,18 @@ export interface ControllerOptions {
   pickReportFile?: () => Promise<string | null>;
   /** 系统文件保存对话框（导出静态发布 ZIP 包，仅主进程弹出；渲染进程拿不到路径） */
   pickZipSavePath?: (suggestedArchiveName: string) => Promise<string | null>;
+  /** 主进程系统多选图片对话框（零渲染层路径参数） */
+  pickImageFiles?: () => Promise<string[] | null>;
+  /** 主进程系统 CSV 文件选择框（零渲染层路径参数） */
+  pickCsvFile?: () => Promise<string | null>;
+  /** 主进程系统私有备份导出保存框（零渲染层路径参数） */
+  pickBackupSavePath?: (suggestedArchiveName: string) => Promise<string | null>;
+  /** 主进程系统私有备份恢复选择框（零渲染层路径参数） */
+  pickBackupOpenPath?: () => Promise<string | null>;
+  /** 本地月度预算熔断钩子 */
+  budgetGuard?: ContentBudgetGuardLike;
+  /** 可选已验证文字生成模型调用器（零明文密钥） */
+  invokeContentTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
   /** 外发告知强门禁（主进程传入 DisclosureStore.requireAccepted） */
   requireDisclosureAccepted?: () => Promise<void>;
   /** 应用级 Cloudflare Pages 加密凭证存储（userData） */
@@ -166,6 +185,7 @@ export class TaskController {
   private runner: TaskRunner | undefined;
   private discussion: DiscussionService | undefined;
   private requirements: RequirementsStore | undefined;
+  private siteContent: SiteContentStore | undefined;
   private demo: DemoStore | undefined;
   private publish: PublishStore | undefined;
   private readonly active = new Set<string>();
@@ -236,6 +256,76 @@ export class TaskController {
   /** N2A：校验方案卡阻断项清零后冻结规格，原子写入 docs/requirements/ 并更新状态为 approved。 */
   async freezeRequirementSpec(): Promise<FreezeRequirementResult> {
     return this.reqStore().freezeSpec();
+  }
+
+  private siteContentStore(): SiteContentStore {
+    this.siteContent ??= new SiteContentStore({
+      projectRoot: this.o.repo,
+      getRecordStore: () => this.openRecordStore(),
+      syncToRequirementsDraft: async (patch) => {
+        const hasBriefSync = Boolean(
+          patch.siteName || patch.whatWeDo || patch.whoReads || patch.desiredVisitorAction,
+        );
+        if (!hasBriefSync) return;
+        const curDraft = await this.reqStore().getOrCreateDraft();
+        const wasApproved = curDraft.draft.step6.status === 'approved';
+        await this.reqStore().saveDraftPatch({
+          ...(wasApproved
+            ? {
+                reopenForRevision: true,
+                revisionReason: patch.invalidateFrozenReason ?? '三问经营资料已更新，请重新确认方案卡',
+              }
+            : {}),
+          step1: {
+            ...(patch.siteName ? { siteName: patch.siteName } : {}),
+            ...(patch.whatWeDo
+              ? {
+                  oneLinePositioning: patch.whatWeDo,
+                  ...(curDraft.draft.step1.coreGoals.length === 0 ? { coreGoals: [patch.whatWeDo] } : {}),
+                }
+              : {}),
+            ...(patch.whoReads ? { targetVisitors: patch.whoReads } : {}),
+            ...(patch.desiredVisitorAction ? { successCriteria: patch.desiredVisitorAction } : {}),
+          },
+          ...(patch.desiredVisitorAction
+            ? {
+                step2: {
+                  coreUserJourney: patch.desiredVisitorAction,
+                },
+              }
+            : {}),
+        });
+      },
+      getPublishedReleases: async () => {
+        const pub = await this.publishStore().getState();
+        return pub.releases.map((r) => ({
+          releaseTag: r.releaseTag,
+          channel: r.channel,
+          deploymentDomain: r.customDomain ?? r.deploymentDomain ?? null,
+          createdAt: r.createdAt,
+        }));
+      },
+      ...(this.o.pickImageFiles ? { pickImageFiles: this.o.pickImageFiles } : {}),
+      ...(this.o.pickCsvFile ? { pickCsvFile: this.o.pickCsvFile } : {}),
+      ...(this.o.pickBackupSavePath ? { pickBackupSavePath: this.o.pickBackupSavePath } : {}),
+      ...(this.o.pickBackupOpenPath ? { pickBackupOpenPath: this.o.pickBackupOpenPath } : {}),
+      ...(this.o.budgetGuard ? { budgetGuard: this.o.budgetGuard } : {}),
+      ...(this.o.requireDisclosureAccepted
+        ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
+        : {}),
+      ...(this.o.invokeContentTextModel ? { invokeTextModel: this.o.invokeContentTextModel } : {}),
+    });
+    return this.siteContent;
+  }
+
+  /** V3 A2–A4：读取本项目结构化经营内容、原件素材预览、公开清单摘要与三档恢复对比预览。 */
+  async siteGetWorkspace(): Promise<SiteContentWorkspaceView> {
+    return this.siteContentStore().getWorkspace();
+  }
+
+  /** V3 A2–A4：执行零路径参数的经营内容、素材导入、CSV 校对、受控建议、推广草稿或备份恢复操作。 */
+  async siteMutateContent(input: unknown): Promise<SiteContentMutationOutcome> {
+    return this.siteContentStore().executeMutation(input);
   }
 
   private demoStore(): DemoStore {
@@ -413,7 +503,7 @@ export class TaskController {
 
   /** 是否仍有任务在施工、讨论、Demo/发布流水线或保存/撤销/放弃等独占操作中（用于阻止关闭项目）。 */
   async hasRunningTasks(): Promise<boolean> {
-    if (this.requirements?.hasActiveOperations() || this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
+    if (this.requirements?.hasActiveOperations() || this.siteContent?.hasActiveOperations() || this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
     if (await isProjectWriteLocked(this.o.repo)) return true;
     return this.hasActiveTaskOperations();
   }
