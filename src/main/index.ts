@@ -32,6 +32,8 @@ import { ProjectSessionStore, type ProjectSessionPatch } from '../core/app/proje
 import { inspectBlankProjectDirectory } from '../core/persistence/project-init.js';
 import { BudgetGuard } from '../core/app/budget-guard.js';
 import { EntryModeStore } from '../core/novice/entry-mode.js';
+import { GlobalInspirationStore } from '../core/novice/inspiration-store.js';
+import { InspirationCategorySchema, type InspirationCategory } from '../core/novice/inspiration-schema.js';
 import { listNoviceTemplates } from '../core/novice/template-catalog.js';
 import { stopAllDemoPreviewServers } from '../core/novice/demo-preview-server.js';
 import { CloudflarePagesConfigStore } from '../core/novice/cloudflare-pages.js';
@@ -154,6 +156,25 @@ function getCloudflarePagesConfigStore(): CloudflarePagesConfigStore {
     cloudflareConfigSingleton = new CloudflarePagesConfigStore(dataDir(), safeStorageVault, STORE_OPTS);
   }
   return cloudflareConfigSingleton;
+}
+let globalInspirationSingleton: GlobalInspirationStore | null = null;
+function getGlobalInspirationStore(): GlobalInspirationStore {
+  if (!globalInspirationSingleton) {
+    globalInspirationSingleton = new GlobalInspirationStore({
+      dataDir: dataDir(),
+      storeOptions: STORE_OPTS,
+      isDisclosureAccepted: async () => (await disclosureStore().get()) !== null,
+      pickReferenceImage: async () => {
+        const r = await showOpenDialogForMain({
+          properties: ['openFile'],
+          title: '选择要存入「我的灵感库」的参考截图',
+          filters: [{ name: '参考截图（PNG / JPG / WebP / GIF）', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+        });
+        return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+      },
+    });
+  }
+  return globalInspirationSingleton;
 }
 function resolveBundledBinDir(): string | undefined {
   if (app.isPackaged) {
@@ -573,6 +594,7 @@ async function createController(dir: string): Promise<TaskController> {
       return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
     },
     budgetGuard: getBudgetGuard(),
+    globalInspirationStore: getGlobalInspirationStore(),
     invokeContentTextModel: async ({ systemPrompt, userPrompt }) => {
       const profiles = await providerProfileStore().listProfiles();
       const ready = profiles.find((p) => p.available);
@@ -907,6 +929,14 @@ ipcMain.handle('novice:saveRequirementDraft', (_e, projectId: unknown, patch: un
 ipcMain.handle('novice:freezeRequirementSpec', (_e, projectId: unknown) => controllerFor(projectId).freezeRequirementSpec());
 ipcMain.handle('novice:siteGetWorkspace', (_e, projectId: unknown) => controllerFor(projectId).siteGetWorkspace());
 ipcMain.handle('novice:siteMutateContent', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).siteMutateContent(input));
+ipcMain.handle('novice:inspirationGetGlobal', (_e, category: unknown) => {
+  const parsed = InspirationCategorySchema.safeParse(category);
+  const cat: InspirationCategory = parsed.success ? parsed.data : 'service_pricing';
+  return getGlobalInspirationStore().getView(cat);
+});
+ipcMain.handle('novice:inspirationMutateGlobal', (_e, input: unknown) => getGlobalInspirationStore().executeGlobalMutation(input));
+ipcMain.handle('novice:inspirationGetProject', (_e, projectId: unknown, category: unknown) => controllerFor(projectId).inspirationGetProject(category));
+ipcMain.handle('novice:inspirationMutateProject', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).inspirationMutateProject(input));
 ipcMain.handle('novice:demoGetState', (_e, projectId: unknown) => controllerFor(projectId).demoGetState());
 ipcMain.handle('novice:demoBootstrap', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoBootstrap(input));
 ipcMain.handle('novice:demoStartPreview', (_e, projectId: unknown) => controllerFor(projectId).demoStartPreview());

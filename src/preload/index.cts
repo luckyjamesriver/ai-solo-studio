@@ -12,6 +12,10 @@ const api = {
   freezeRequirementSpec: (projectId: string) => ipcRenderer.invoke('novice:freezeRequirementSpec', projectId),
   siteGetWorkspace: (projectId: string) => ipcRenderer.invoke('novice:siteGetWorkspace', projectId),
   siteMutateContent: (projectId: string, input: SiteContentMutationInput) => ipcRenderer.invoke('novice:siteMutateContent', projectId, input),
+  inspirationGetGlobal: (category?: string) => ipcRenderer.invoke('novice:inspirationGetGlobal', category),
+  inspirationMutateGlobal: (input: InspirationGlobalMutationInput) => ipcRenderer.invoke('novice:inspirationMutateGlobal', input),
+  inspirationGetProject: (projectId: string, category?: string) => ipcRenderer.invoke('novice:inspirationGetProject', projectId, category),
+  inspirationMutateProject: (projectId: string, input: InspirationProjectMutationInput) => ipcRenderer.invoke('novice:inspirationMutateProject', projectId, input),
   demoGetState: (projectId: string) => ipcRenderer.invoke('novice:demoGetState', projectId),
   demoBootstrap: (projectId: string, input?: DemoBootstrapInput) => ipcRenderer.invoke('novice:demoBootstrap', projectId, input),
   demoStartPreview: (projectId: string) => ipcRenderer.invoke('novice:demoStartPreview', projectId),
@@ -437,6 +441,102 @@ interface SiteContentMutationInput {
   snapshotId?: string;
   slotKey?: string;
   resolution?: 'keep_manual' | 'accept_suggested';
+}
+
+interface InspirationCropBoxInput {
+  xRatio: number;
+  yRatio: number;
+  widthRatio: number;
+  heightRatio: number;
+}
+
+interface InspirationGlobalMutationInput {
+  action:
+    | 'update_settings'
+    | 'discover_category'
+    | 'import_material'
+    | 'supplement_restricted_body'
+    | 'pick_reference_screenshot'
+    | 'toggle_bookmark'
+    | 'delete_cross_project_style'
+    | 'clear_global_preferences';
+  category?:
+    | 'service_pricing'
+    | 'gallery_portfolio'
+    | 'editorial_notes'
+    | 'chinese_typography'
+    | 'responsive_audit';
+  topN?: number;
+  onlineDiscoveryMode?: 'local_only' | 'consented_online';
+  usableOnlyFilter?: boolean;
+  usableOnly?: boolean;
+  language?: string;
+  forceRefresh?: boolean;
+  learningPaused?: boolean;
+  allowExploration?: boolean;
+  sourceTitle?: string;
+  rawText?: string;
+  publicLinkText?: string;
+  candidateId?: string;
+  bodyText?: string;
+  userNote?: string;
+  cropBox?: InspirationCropBoxInput;
+  bookmarked?: boolean;
+  styleId?: string;
+}
+
+interface InspirationProjectMutationInput {
+  action:
+    | 'set_field_locks'
+    | 'save_preference'
+    | 'delete_preference'
+    | 'reset_preferences'
+    | 'run_principle_digest'
+    | 'run_image_region_digest'
+    | 'run_approved_tool_audit'
+    | 'generate_just_change_one'
+    | 'run_mix_and_match'
+    | 'apply_trial'
+    | 'undo_trial'
+    | 'save_serendipity_fragment'
+    | 'promote_style_to_global'
+    | 'apply_cross_project_style'
+    | 'trial_upgrade_pinned_resource';
+  category?:
+    | 'service_pricing'
+    | 'gallery_portfolio'
+    | 'editorial_notes'
+    | 'chinese_typography'
+    | 'responsive_audit';
+  lockTitle?: boolean;
+  lockBody?: boolean;
+  lockPhotos?: boolean;
+  lockPalette?: boolean;
+  candidateId?: string | null;
+  dimension?: 'spacing' | 'palette' | 'typography' | 'layout' | 'motion';
+  polarity?: 'like' | 'exclude';
+  desiredValueHint?: string;
+  userQuote?: string;
+  scope?: 'this_time' | 'this_project' | 'all_projects';
+  preferenceId?: string;
+  alsoClearGlobal?: boolean;
+  principleText?: string;
+  targetScope?: 'whole_site' | 'hero' | 'content_list' | 'pricing' | 'hotspot_showcase';
+  cropBox?: InspirationCropBoxInput;
+  selectedDimension?: 'spacing' | 'palette';
+  spacingCandidateId?: string | null;
+  paletteCandidateId?: string | null;
+  layoutVariantOverride?: 'content_first' | 'action_first';
+  trialId?: string;
+  label?: string;
+  styleName?: string;
+  tags?: string[];
+  whyChosen?: string;
+  notSuitableFor?: string;
+  styleId?: string;
+  newVersion?: string;
+  newCodeLicense?: string;
+  simulateIncompatibleBreakingChange?: boolean;
 }
 
 interface SaveProgressEvent {

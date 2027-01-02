@@ -308,8 +308,24 @@ import type {
   SiteContentMutationOutcome,
   SiteContentWorkspaceView,
 } from '../core/novice/content-store.js';
+import type {
+  GlobalInspirationView,
+  ProjectInspirationView,
+} from '../core/novice/inspiration-store.js';
+import type {
+  CrossProjectStylePreset,
+  DigestTrialRecord,
+  InspirationCategory,
+  SerendipityFragment,
+} from '../core/novice/inspiration-schema.js';
 
-export type { SiteContentMutationOutcome, SiteContentWorkspaceView };
+export type {
+  GlobalInspirationView,
+  InspirationCategory,
+  ProjectInspirationView,
+  SiteContentMutationOutcome,
+  SiteContentWorkspaceView,
+};
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
 export interface RequirementEditInput { id?: string; text: string }
@@ -371,6 +387,28 @@ interface StudioApi {
   freezeRequirementSpec(projectId: string): Promise<FreezeRequirementResult>;
   siteGetWorkspace(projectId: string): Promise<SiteContentWorkspaceView>;
   siteMutateContent(projectId: string, input: Record<string, unknown>): Promise<SiteContentMutationOutcome>;
+  inspirationGetGlobal(category?: InspirationCategory): Promise<GlobalInspirationView>;
+  inspirationMutateGlobal(input: Record<string, unknown>): Promise<{
+    view: GlobalInspirationView;
+    cancelled?: boolean;
+    addedIds?: string[];
+    mergedDuplicateIds?: string[];
+    explicitIds?: string[];
+    ambiguousIds?: string[];
+    extendedIds?: string[];
+    restrictedCandidateId?: string | null;
+    savedPreset?: CrossProjectStylePreset;
+  }>;
+  inspirationGetProject(projectId: string, category?: InspirationCategory): Promise<ProjectInspirationView>;
+  inspirationMutateProject(projectId: string, input: Record<string, unknown>): Promise<{
+    view: ProjectInspirationView;
+    trial?: DigestTrialRecord;
+    trials?: DigestTrialRecord[];
+    fragment?: SerendipityFragment;
+    savedPreset?: CrossProjectStylePreset;
+    upgradeOutcome?: { upgraded: boolean; failureReason: string | null };
+    contentWorkspace?: SiteContentWorkspaceView;
+  }>;
   demoGetState(projectId: string): Promise<NoviceDemoStateView>;
   demoBootstrap(projectId: string, input?: DemoBootstrapInput): Promise<NoviceDemoStateView>;
   demoStartPreview(projectId: string): Promise<DemoPreviewView>;

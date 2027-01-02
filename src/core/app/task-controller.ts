@@ -86,6 +86,12 @@ import {
   type SiteContentMutationOutcome,
   type SiteContentWorkspaceView,
 } from '../novice/content-store.js';
+import {
+  GlobalInspirationStore,
+  ProjectInspirationStore,
+  type ProjectInspirationView,
+} from '../novice/inspiration-store.js';
+import { InspirationCategorySchema, type InspirationCategory } from '../novice/inspiration-schema.js';
 
 export interface PlanInput {
   goal: string;
@@ -138,6 +144,8 @@ export interface ControllerOptions {
   budgetGuard?: ContentBudgetGuardLike;
   /** 可选已验证文字生成模型调用器（零明文密钥） */
   invokeContentTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
+  /** 应用级全局灵感库实例（用于与本项目隔离偏好及试排沙盒联动） */
+  globalInspirationStore?: GlobalInspirationStore;
   /** 外发告知强门禁（主进程传入 DisclosureStore.requireAccepted） */
   requireDisclosureAccepted?: () => Promise<void>;
   /** 应用级 Cloudflare Pages 加密凭证存储（userData） */
@@ -186,6 +194,7 @@ export class TaskController {
   private discussion: DiscussionService | undefined;
   private requirements: RequirementsStore | undefined;
   private siteContent: SiteContentStore | undefined;
+  private projectInspiration: ProjectInspirationStore | undefined;
   private demo: DemoStore | undefined;
   private publish: PublishStore | undefined;
   private readonly active = new Set<string>();
@@ -326,6 +335,33 @@ export class TaskController {
   /** V3 A2–A4：执行零路径参数的经营内容、素材导入、CSV 校对、受控建议、推广草稿或备份恢复操作。 */
   async siteMutateContent(input: unknown): Promise<SiteContentMutationOutcome> {
     return this.siteContentStore().executeMutation(input);
+  }
+
+  private projectInspirationStore(): ProjectInspirationStore {
+    this.projectInspiration ??= new ProjectInspirationStore({
+      projectRoot: this.o.repo,
+      getRecordStore: () => this.openRecordStore(),
+      globalStore:
+        this.o.globalInspirationStore ??
+        new GlobalInspirationStore({
+          dataDir: path.join(this.o.repo, '.studio', 'fallback-inspiration-global'),
+          ...(this.o.storeOptions ? { storeOptions: this.o.storeOptions } : {}),
+        }),
+      siteContentStore: this.siteContentStore(),
+    });
+    return this.projectInspiration;
+  }
+
+  /** V3 A2.1：读取本项目隔离审美偏好、锁定配置、热门榜与三分解释个性化推荐。 */
+  async inspirationGetProject(rawCategory?: unknown): Promise<ProjectInspirationView> {
+    const parsed = InspirationCategorySchema.safeParse(rawCategory);
+    const cat: InspirationCategory = parsed.success ? parsed.data : 'service_pricing';
+    return this.projectInspirationStore().getView(cat);
+  }
+
+  /** V3 A2.1：执行本项目审美偏好、三条消化管线、局部混搭、只改一点、版本试升级或一键撤销。 */
+  async inspirationMutateProject(input: unknown) {
+    return this.projectInspirationStore().executeProjectMutation(input);
   }
 
   private demoStore(): DemoStore {
@@ -503,7 +539,7 @@ export class TaskController {
 
   /** 是否仍有任务在施工、讨论、Demo/发布流水线或保存/撤销/放弃等独占操作中（用于阻止关闭项目）。 */
   async hasRunningTasks(): Promise<boolean> {
-    if (this.requirements?.hasActiveOperations() || this.siteContent?.hasActiveOperations() || this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
+    if (this.requirements?.hasActiveOperations() || this.siteContent?.hasActiveOperations() || this.projectInspiration?.hasActiveOperations() || this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
     if (await isProjectWriteLocked(this.o.repo)) return true;
     return this.hasActiveTaskOperations();
   }

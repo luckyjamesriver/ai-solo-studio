@@ -660,3 +660,45 @@ export async function materializePublishedAssetFile(opts: {
     publicSha256: sha256Hex(publicBuffer),
   };
 }
+
+/**
+ * 将用户在「我的灵感库」上传的参考截图安全保存到 userData/inspiration-assets/（无打开项目时也可用）。
+ */
+export async function persistGlobalInspirationAssetFile(opts: {
+  dataDir: string;
+  assetId: string;
+  ext: '.png' | '.jpg' | '.webp' | '.gif';
+  buffer: Buffer;
+}): Promise<string> {
+  if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(opts.assetId)) {
+    throw new AssetValidationError('INVALID_SOURCE', `非法的灵感参考图标识：${opts.assetId}`);
+  }
+  await fs.mkdir(opts.dataDir, { recursive: true });
+  const realDataDir = await fs.realpath(opts.dataDir);
+  const targetAbs = path.join(realDataDir, 'inspiration-assets', `${opts.assetId}${opts.ext}`);
+  await writeWorktreeBinaryFile(targetAbs, opts.buffer, { allowedRoots: [realDataDir] });
+  return targetAbs;
+}
+
+export async function readGlobalInspirationAssetBuffer(
+  dataDir: string,
+  assetId: string,
+  ext: '.png' | '.jpg' | '.webp' | '.gif',
+): Promise<Buffer | null> {
+  if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(assetId)) return null;
+  let realDataDir: string;
+  try {
+    realDataDir = await fs.realpath(dataDir);
+  } catch {
+    return null;
+  }
+  const targetAbs = path.join(realDataDir, 'inspiration-assets', `${assetId}${ext}`);
+  if (!isInsideRoot(targetAbs, realDataDir)) return null;
+  try {
+    const st = await fs.lstat(targetAbs);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_IMAGE_ASSET_BYTES) return null;
+    return await fs.readFile(targetAbs);
+  } catch {
+    return null;
+  }
+}

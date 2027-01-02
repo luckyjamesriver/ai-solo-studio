@@ -10,6 +10,7 @@ import { Disclosure, SettingsPage, type SettingsTab } from './SettingsPage.js';
 import { Sidebar, type SidebarActive } from './Sidebar.js';
 import { TaskPage } from './TaskPage.js';
 import { Workbench } from './Workbench.js';
+import { InspirationDrawer } from './novice/InspirationDrawer.js';
 import {
   studio,
   type BudgetGuardPatch,
@@ -64,6 +65,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [disc, setDisc] = useState<DisclosureState | null>(null);
   const [showDisc, setShowDisc] = useState(false);
+  const [showGlobalInspiration, setShowGlobalInspiration] = useState(false);
   const [aiSettings, setAiSettings] = useState<GlobalAiSettingsView | null>(null);
   const [noviceEnv, setNoviceEnv] = useState<NoviceEnvSummary | null>(null);
   const [noviceRefreshing, setNoviceRefreshing] = useState(false);
@@ -767,6 +769,7 @@ export function App() {
             onCreateBlankSite={() => requestLeave(handleCreateBlankSite)}
             onContinueProject={(card) => requestLeave(() => handleContinueProjectCard(card))}
             onOpenExistingProject={() => requestLeave(() => handleOpenResult(studio().chooseProject()))}
+            onOpenInspirationLibrary={() => setShowGlobalInspiration(true)}
           />
         )}
 
@@ -866,6 +869,7 @@ export function App() {
             onOpenWizard={() => openNoviceWizard()}
             onOpenDemoStudio={() => openNoviceDemo()}
             onOpenPublishStudio={() => openNovicePublish()}
+            onOpenInspirationLibrary={() => setShowGlobalInspiration(true)}
           />
         )}
 
@@ -972,6 +976,12 @@ export function App() {
           onClose={() => setShowDisc(false)}
         />
       )}
+
+      <InspirationDrawer
+        open={showGlobalInspiration}
+        projectId={'projectId' in screen && screen.projectId ? screen.projectId : workbench.projects[0]?.id ?? null}
+        onClose={() => setShowGlobalInspiration(false)}
+      />
     </div>
   );
 }

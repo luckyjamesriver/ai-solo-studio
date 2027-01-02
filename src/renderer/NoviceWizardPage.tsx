@@ -16,6 +16,7 @@ import {
 } from './api.js';
 import { BusinessPlanCard } from './BusinessPlanCard.js';
 import { ContentManagerPanel } from './novice/ContentManagerPanel.js';
+import { InspirationDrawer } from './novice/InspirationDrawer.js';
 import {
   WizardStep1Panel,
   WizardStep2Panel,
@@ -187,6 +188,7 @@ export function NoviceWizardPage({
   const [freezing, setFreezing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [inspirationOpen, setInspirationOpen] = useState(false);
 
   // Step 1 本地表单态
   const [siteName, setSiteName] = useState('');
@@ -668,6 +670,7 @@ export function NoviceWizardPage({
         <>
           <ContentManagerPanel
             projectId={effectiveProjectId}
+            onOpenInspiration={() => setInspirationOpen(true)}
             onBriefSynced={() => {
               if (typeof window === 'undefined' || !window.studio || typeof studio().getRequirementDraft !== 'function') {
                 return;
@@ -889,6 +892,15 @@ export function NoviceWizardPage({
           )}
         </>
       )}
+
+      <InspirationDrawer
+        open={inspirationOpen}
+        projectId={effectiveProjectId}
+        onClose={() => setInspirationOpen(false)}
+        onAppliedToProject={() => {
+          setNotice('已将灵感试排参数写入本项目样式记录。');
+        }}
+      />
     </main>
   );
 }

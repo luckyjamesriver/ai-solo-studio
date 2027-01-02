@@ -1,0 +1,2317 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { AppStore, type AppStoreOptions } from '../app/app-store.js';
+import {
+  RecordStore,
+  StateConflictError,
+  type CollectionDef,
+  type Stored,
+} from '../persistence/index.js';
+import {
+  inspectImageBuffer,
+  persistGlobalInspirationAssetFile,
+  readExternalImageSafely,
+  readGlobalInspirationAssetBuffer,
+} from '../persistence/project-assets.js';
+import { SerialGate } from '../proc/serial-gate.js';
+import type { LayoutVariant, SiteContentRecord, SiteStyleOverrides } from './content-schema.js';
+import type { SiteContentStore, SiteContentWorkspaceView } from './content-store.js';
+import {
+  APPROVED_RESPONSIVE_AUDIT_TOOL_ID,
+  buildJustChangeOneTrials,
+  buildLocalCuratedInspirationPool,
+  buildMixAndMatchTrial,
+  buildPersonalizedRecommendations,
+  buildPurposeDiscoveryQuery,
+  digestPrincipleToTrial,
+  digestReferenceImageRegionToTrial,
+  discoverPublicGitHubTopN,
+  evaluatePinnedResourceUpgrade,
+  extractCandidatesFromPastedMaterial,
+  fetchPublicInspirationPageSafely,
+  measureContrastRatio,
+  rankInspirationLeaderboard,
+  runApprovedResponsiveAuditTool,
+  type PersonalizedRecommendationItem,
+} from './inspiration-engine.js';
+import {
+  GlobalInspirationLibrarySchema,
+  ImageCropBoxSchema,
+  InspirationCategorySchema,
+  ProjectInspirationRecordSchema,
+  type AestheticDimension,
+  type AestheticPreferenceRule,
+  type CrossProjectStylePreset,
+  type DigestTrialRecord,
+  type DiscoveryQuerySnapshot,
+  type FieldLockConfig,
+  type GlobalInspirationLibrary,
+  type ImageCropBox,
+  type InspirationCandidate,
+  type InspirationCategory,
+  type PinnedResourceBinding,
+  type PreferenceScope,
+  type ProjectInspirationRecord,
+  type SerendipityFragment,
+} from './inspiration-schema.js';
+
+const GLOBAL_INSPIRATION_RECORD_ID = 'global-inspiration-library-v3';
+const DISCOVERY_CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_REF_PREVIEW_BYTES = 256 * 1024;
+
+export const PROJECT_INSPIRATION_COLLECTION: CollectionDef<ProjectInspirationRecord> = {
+  name: 'site-inspiration',
+  schemaVersion: 1,
+  schema: ProjectInspirationRecordSchema,
+};
+
+const DEFAULT_PROJECT_INSPIRATION_ID = 'site-inspiration';
+const PROJECT_INSPIRATION_RUN_ID = 'novice-site-inspiration';
+
+function makeInspirationId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}-${Date.now().toString(36)}-${rand}`;
+}
+
+export function createInitialGlobalInspirationLibrary(now: Date = new Date()): GlobalInspirationLibrary {
+  const iso = now.toISOString();
+  return {
+    schemaVersion: 1,
+    topN: 10,
+    onlineDiscoveryMode: 'consented_online',
+    usableOnlyFilter: false,
+    learningPaused: false,
+    allowExplorationDirection: true,
+    candidates: buildLocalCuratedInspirationPool(iso),
+    querySnapshots: [],
+    crossProjectStyles: [],
+    globalPreferences: [],
+    updatedAt: iso,
+  };
+}
+
+export function createInitialProjectInspirationRecord(now: Date = new Date()): ProjectInspirationRecord {
+  return {
+    schemaVersion: 1,
+    fieldLocks: {
+      lockTitle: true,
+      lockBody: true,
+      lockPhotos: true,
+      lockPalette: false,
+    },
+    projectPreferences: [],
+    trials: [],
+    pinnedResources: [],
+    serendipityFragments: [],
+    updatedAt: now.toISOString(),
+  };
+}
+
+export interface GlobalInspirationView {
+  library: GlobalInspirationLibrary;
+  activeCategory: InspirationCategory;
+  popularLeaderboard: InspirationCandidate[];
+  myBookmarks: InspirationCandidate[];
+  pendingVerification: InspirationCandidate[];
+  latestQuerySnapshot: DiscoveryQuerySnapshot | null;
+  referenceImagePreviews: Record<string, string>;
+}
+
+export interface GlobalInspirationStoreOptions {
+  dataDir: string;
+  storeOptions?: AppStoreOptions;
+  isDisclosureAccepted?: () => Promise<boolean>;
+  pickReferenceImage?: () => Promise<string | null>;
+  fetchFn?: typeof fetch;
+  lookupFn?: (hostname: string) => Promise<string[]>;
+}
+
+export class GlobalInspirationStore {
+  private readonly dataDir: string;
+  private readonly app: AppStore;
+  private readonly isDisclosureAccepted: (() => Promise<boolean>) | undefined;
+  private readonly pickReferenceImage: (() => Promise<string | null>) | undefined;
+  private readonly fetchFn: typeof fetch | undefined;
+  private readonly lookupFn: ((hostname: string) => Promise<string[]>) | undefined;
+  private readonly gate = new SerialGate();
+
+  constructor(opts: GlobalInspirationStoreOptions) {
+    this.dataDir = opts.dataDir;
+    this.app = new AppStore(opts.dataDir, opts.storeOptions ?? {});
+    this.isDisclosureAccepted = opts.isDisclosureAccepted;
+    this.pickReferenceImage = opts.pickReferenceImage;
+    this.fetchFn = opts.fetchFn;
+    this.lookupFn = opts.lookupFn;
+  }
+
+  private sanitizeLibrary(raw: Record<string, unknown> | null, now: Date): GlobalInspirationLibrary {
+    if (!raw) return createInitialGlobalInspirationLibrary(now);
+    const parsed = GlobalInspirationLibrarySchema.safeParse(raw);
+    if (parsed.success) {
+      // 确保内置核准基线候选始终存在（不会覆盖用户已加的收藏态）
+      const builtins = buildLocalCuratedInspirationPool(parsed.data.updatedAt);
+      const existingIds = new Set(parsed.data.candidates.map((c) => c.id));
+      const missingBuiltins = builtins.filter((b) => !existingIds.has(b.id));
+      if (missingBuiltins.length === 0) return parsed.data;
+      return {
+        ...parsed.data,
+        candidates: [...missingBuiltins, ...parsed.data.candidates].slice(-400),
+      };
+    }
+    return createInitialGlobalInspirationLibrary(now);
+  }
+
+  async readLibrary(now: Date = new Date()): Promise<GlobalInspirationLibrary> {
+    const raw = await this.app.read(GLOBAL_INSPIRATION_RECORD_ID);
+    return this.sanitizeLibrary(raw, now);
+  }
+
+  private async updateLibrary(
+    mutator: (cur: GlobalInspirationLibrary) => GlobalInspirationLibrary,
+    note: string,
+    now: Date = new Date(),
+  ): Promise<GlobalInspirationLibrary> {
+    const saved = await this.app.update(
+      GLOBAL_INSPIRATION_RECORD_ID,
+      createInitialGlobalInspirationLibrary(now) as unknown as Record<string, unknown>,
+      (raw) => {
+        const cur = this.sanitizeLibrary(raw, now);
+        const next = GlobalInspirationLibrarySchema.parse(mutator(cur));
+        return next as unknown as Record<string, unknown>;
+      },
+      note,
+    );
+    return this.sanitizeLibrary(saved, now);
+  }
+
+  async readReferenceImageBuffer(candidate: InspirationCandidate): Promise<Buffer | null> {
+    if (!candidate.referenceAssetId || !candidate.referenceAssetExt) return null;
+    return readGlobalInspirationAssetBuffer(
+      this.dataDir,
+      candidate.referenceAssetId,
+      candidate.referenceAssetExt,
+    );
+  }
+
+  async getView(
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<GlobalInspirationView> {
+    const cat = InspirationCategorySchema.parse(category);
+    const lib = await this.readLibrary(now);
+    const ranked = rankInspirationLeaderboard(lib.candidates, {
+      category: cat,
+      topN: lib.topN,
+      usableOnly: lib.usableOnlyFilter,
+    });
+    const bookmarks = lib.candidates.filter((c) => c.bookmarked);
+    const pendingVerification = lib.candidates.filter(
+      (c) =>
+        c.extractionBucket === 'ambiguous' ||
+        c.fetchStatus === 'restricted_needs_supplement' ||
+        c.licenseAndCost.commercialRedistributionStatus === 'unverified',
+    );
+    const latestSnap =
+      [...lib.querySnapshots].reverse().find((s) => s.category === cat) ??
+      lib.querySnapshots[lib.querySnapshots.length - 1] ??
+      null;
+
+    const referenceImagePreviews: Record<string, string> = {};
+    for (const c of lib.candidates) {
+      if (c.referenceAssetId && c.referenceAssetExt) {
+        const buf = await this.readReferenceImageBuffer(c);
+        if (buf && buf.length <= MAX_REF_PREVIEW_BYTES) {
+          const mime =
+            c.referenceAssetExt === '.png'
+              ? 'image/png'
+              : c.referenceAssetExt === '.jpg'
+                ? 'image/jpeg'
+                : c.referenceAssetExt === '.webp'
+                  ? 'image/webp'
+                  : 'image/gif';
+          referenceImagePreviews[c.id] = `data:${mime};base64,${buf.toString('base64')}`;
+        }
+      }
+    }
+
+    return {
+      library: lib,
+      activeCategory: cat,
+      popularLeaderboard: ranked.ranked,
+      myBookmarks: bookmarks,
+      pendingVerification,
+      latestQuerySnapshot: latestSnap,
+      referenceImagePreviews,
+    };
+  }
+
+  async updateSettings(
+    patch: {
+      topN?: number;
+      onlineDiscoveryMode?: 'local_only' | 'consented_online';
+      usableOnlyFilter?: boolean;
+      learningPaused?: boolean;
+      allowExplorationDirection?: boolean;
+    },
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<GlobalInspirationView> {
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => ({
+          ...cur,
+          ...(patch.topN !== undefined
+            ? { topN: Math.max(1, Math.min(100, Math.floor(patch.topN))) }
+            : {}),
+          ...(patch.onlineDiscoveryMode !== undefined
+            ? { onlineDiscoveryMode: patch.onlineDiscoveryMode }
+            : {}),
+          ...(patch.usableOnlyFilter !== undefined
+            ? { usableOnlyFilter: Boolean(patch.usableOnlyFilter) }
+            : {}),
+          ...(patch.learningPaused !== undefined
+            ? { learningPaused: Boolean(patch.learningPaused) }
+            : {}),
+          ...(patch.allowExplorationDirection !== undefined
+            ? { allowExplorationDirection: Boolean(patch.allowExplorationDirection) }
+            : {}),
+          updatedAt: now.toISOString(),
+        }),
+        'inspiration_update_settings',
+        now,
+      );
+    });
+    return this.getView(category, now);
+  }
+
+  /**
+   * APP-12 / APP-13 / APP-14：触发分类发现。
+   * - 未同意联网说明或设为 `local_only` 时严格零网络请求，只用本地库；
+   * - 同一查询命中未过期缓存时直接复用，不反复请求；缓存已过期且离线时如实标明 `expired_cache`。
+   */
+  async discoverCategory(
+    opts: {
+      category: InspirationCategory;
+      topN?: number;
+      usableOnly?: boolean;
+      language?: string | null;
+      forceRefresh?: boolean;
+    },
+    now: Date = new Date(),
+  ): Promise<GlobalInspirationView> {
+    const cat = InspirationCategorySchema.parse(opts.category);
+    return this.gate.run(async () => {
+      const curLib = await this.readLibrary(now);
+      const effectiveTopN =
+        opts.topN !== undefined ? Math.max(1, Math.min(100, Math.floor(opts.topN))) : curLib.topN;
+      const effectiveUsableOnly =
+        opts.usableOnly !== undefined ? Boolean(opts.usableOnly) : curLib.usableOnlyFilter;
+      const lang = opts.language?.trim() || null;
+      const queryKey = `${cat}|usable:${effectiveUsableOnly ? '1' : '0'}|lang:${(lang ?? 'all').toLowerCase()}`;
+      const purpose = buildPurposeDiscoveryQuery(cat);
+      const iso = now.toISOString();
+
+      const disclosureOk = this.isDisclosureAccepted ? await this.isDisclosureAccepted() : false;
+      if (!disclosureOk || curLib.onlineDiscoveryMode === 'local_only') {
+        const localRanked = rankInspirationLeaderboard(curLib.candidates, {
+          category: cat,
+          topN: effectiveTopN,
+          usableOnly: effectiveUsableOnly,
+          language: lang,
+        });
+        const snap: DiscoveryQuerySnapshot = {
+          queryKey,
+          category: cat,
+          purposeKeywords: purpose.purposeKeywords,
+          requestedTopN: effectiveTopN,
+          usableOnly: effectiveUsableOnly,
+          languageFilter: lang,
+          completeness: 'local_only',
+          completenessPlainNote: !disclosureOk
+            ? '当前尚未确认外发联网说明，未发出任何外部请求，仅从本地灵感库检索。'
+            : '当前已设为「仅本地使用」，未发出任何网络请求。',
+          originKind: 'local_curated',
+          pagesFetched: 0,
+          totalMatchedCount: localRanked.totalMatchedUniqueRepos,
+          leaderboardIds: localRanked.ranked.map((c) => c.id),
+          fetchedAt: iso,
+          expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
+        };
+        await this.updateLibrary(
+          (c) => ({
+            ...c,
+            topN: effectiveTopN,
+            usableOnlyFilter: effectiveUsableOnly,
+            querySnapshots: [...c.querySnapshots.filter((s) => s.queryKey !== queryKey), snap].slice(-40),
+            updatedAt: iso,
+          }),
+          'inspiration_discover_local_only',
+          now,
+        );
+        return this.getView(cat, now);
+      }
+
+      const existingSnap = [...curLib.querySnapshots].reverse().find((s) => s.queryKey === queryKey);
+      const cacheFresh =
+        existingSnap &&
+        existingSnap.originKind !== 'local_curated' &&
+        Date.parse(existingSnap.expiresAt) > now.getTime();
+
+      if (cacheFresh && !opts.forceRefresh) {
+        const cachedRanked = rankInspirationLeaderboard(curLib.candidates, {
+          category: cat,
+          topN: effectiveTopN,
+          usableOnly: effectiveUsableOnly,
+          language: lang,
+        });
+        const reusedSnap: DiscoveryQuerySnapshot = {
+          ...existingSnap!,
+          requestedTopN: effectiveTopN,
+          completeness: cachedRanked.completeness,
+          completenessPlainNote: `复用本地有效查询缓存（上次核查 ${existingSnap!.fetchedAt}，未重复发起网络请求）。${cachedRanked.completenessPlainNote}`,
+          originKind: 'cached_github_rest',
+          leaderboardIds: cachedRanked.ranked.map((c) => c.id),
+        };
+        await this.updateLibrary(
+          (c) => ({
+            ...c,
+            topN: effectiveTopN,
+            usableOnlyFilter: effectiveUsableOnly,
+            querySnapshots: [...c.querySnapshots.filter((s) => s.queryKey !== queryKey), reusedSnap].slice(-40),
+            updatedAt: iso,
+          }),
+          'inspiration_discover_cache_hit',
+          now,
+        );
+        return this.getView(cat, now);
+      }
+
+      const live = await discoverPublicGitHubTopN({
+        category: cat,
+        topN: effectiveTopN,
+        usableOnly: effectiveUsableOnly,
+        language: lang,
+        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+        now,
+      });
+
+      // 若本次联网失败但之前有已过期的在线缓存，如实标注 expired_cache
+      const fellBackToExpiredCache =
+        (live.completeness === 'offline' || live.completeness === 'rate_limited') &&
+        live.candidates.length === 0 &&
+        Boolean(existingSnap && existingSnap.originKind !== 'local_curated');
+
+      await this.updateLibrary(
+        (c) => {
+          const map = new Map(c.candidates.map((item) => [item.id, item]));
+          for (const incoming of live.candidates) {
+            const prev = map.get(incoming.id);
+            map.set(
+              incoming.id,
+              prev
+                ? {
+                    ...incoming,
+                    bookmarked: prev.bookmarked,
+                    userNote: prev.userNote || incoming.userNote,
+                  }
+                : incoming,
+            );
+          }
+          const mergedList = [...map.values()].slice(-400);
+          const finalRanked = rankInspirationLeaderboard(mergedList, {
+            category: cat,
+            topN: effectiveTopN,
+            usableOnly: effectiveUsableOnly,
+            language: lang,
+          });
+          const snap: DiscoveryQuerySnapshot = {
+            queryKey,
+            category: cat,
+            purposeKeywords: purpose.purposeKeywords,
+            requestedTopN: effectiveTopN,
+            usableOnly: effectiveUsableOnly,
+            languageFilter: lang,
+            completeness: fellBackToExpiredCache ? 'expired_cache' : live.completeness,
+            completenessPlainNote: fellBackToExpiredCache
+              ? `当前离线或接口限流，展示的是已过期历史缓存结果（上次获取于 ${existingSnap!.fetchedAt}），仅供临时参考。`
+              : live.completenessPlainNote,
+            originKind: fellBackToExpiredCache ? 'cached_github_rest' : 'live_github_rest',
+            pagesFetched: live.pagesFetched,
+            totalMatchedCount: finalRanked.totalMatchedUniqueRepos,
+            leaderboardIds: finalRanked.ranked.map((x) => x.id),
+            fetchedAt: iso,
+            expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
+          };
+          return {
+            ...c,
+            topN: effectiveTopN,
+            usableOnlyFilter: effectiveUsableOnly,
+            candidates: mergedList,
+            querySnapshots: [...c.querySnapshots.filter((s) => s.queryKey !== queryKey), snap].slice(-40),
+            updatedAt: iso,
+          };
+        },
+        'inspiration_discover_online',
+        now,
+      );
+      return this.getView(cat, now);
+    });
+  }
+
+  /**
+   * 仅供测试或导入固定样本集（严格标记 `originKind: 'test_fixture'`，绝不冒充实时联网检索结果）。
+   */
+  async seedCandidatesForVerification(
+    items: readonly InspirationCandidate[],
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<GlobalInspirationView> {
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => {
+          const byId = new Map(cur.candidates.map((c) => [c.id, c]));
+          for (const it of items) {
+            byId.set(it.id, it);
+          }
+          return {
+            ...cur,
+            candidates: [...byId.values()].slice(-400),
+            updatedAt: now.toISOString(),
+          };
+        },
+        'inspiration_seed_candidates',
+        now,
+      );
+    });
+    return this.getView(category, now);
+  }
+
+  /**
+   * APP-15 / APP-16：粘贴未预置文章、纯文本、混合链接或读取单个公开链接。
+   * 链接访问受限时保留线索，支持后续调用 `supplementRestrictedBody` 补正文。
+   */
+  async importPastedMaterial(
+    opts: {
+      sourceTitle?: string;
+      rawText?: string;
+      publicLinkText?: string;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{
+    view: GlobalInspirationView;
+    addedIds: string[];
+    mergedDuplicateIds: string[];
+    explicitIds: string[];
+    ambiguousIds: string[];
+    extendedIds: string[];
+    restrictedCandidateId: string | null;
+  }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const iso = now.toISOString();
+
+    return this.gate.run(async () => {
+      const curLib = await this.readLibrary(now);
+      let restrictedCandidateId: string | null = null;
+      let effectiveRawText = opts.rawText?.trim() ?? '';
+      let effectiveTitle = opts.sourceTitle?.trim() || '用户导入灵感资料';
+      let effectiveOrigin = 'user-paste://manual';
+
+      const linkCandidate = opts.publicLinkText?.trim() || '';
+      if (linkCandidate) {
+        effectiveOrigin = linkCandidate;
+        const disclosureOk = this.isDisclosureAccepted ? await this.isDisclosureAccepted() : false;
+        if (!disclosureOk || curLib.onlineDiscoveryMode === 'local_only') {
+          const clueId = makeInspirationId('restricted');
+          restrictedCandidateId = clueId;
+          const clue: InspirationCandidate = {
+            id: clueId,
+            stableRepoId: null,
+            repoSubpath: '',
+            title: `${effectiveTitle}（待补正文）`,
+            author: '受限/离线线索',
+            category: cat,
+            resourceClass: 'design_principle',
+            adaptStatus: 'inspiration_only',
+            extractionBucket: 'ambiguous',
+            plainImprovementSummary: '当前处于仅本地模式或尚未确认联网说明，未自动抓取外部页面；已保留来源线索，可随时粘贴正文补充分析。',
+            targetSitePart: 'whole_site',
+            suitableFor: '手动粘贴正文或截图说明后提取设计建议。',
+            notSuitableFor: '未补充正文前不假装已读。',
+            stars: null,
+            language: null,
+            verifiedVersion: 'clue-v1',
+            availableUpdateVersion: null,
+            pendingUpdateBreakingNote: null,
+            licenseAndCost: {
+              codeLicense: 'unverified',
+              assetLicense: 'unverified',
+              commercialRedistributionStatus: 'unverified',
+              serviceCostStatus: 'unknown_cost',
+              exitAndMigrationCostNote: '仅保存线索记录。',
+            },
+            originKind: 'user_imported',
+            fetchStatus: 'restricted_needs_supplement',
+            restrictedBodyNote: '未联网抓取页面原文，请点击「补正文」粘贴关键内容。',
+            supplementedBodyText: null,
+            referenceAssetId: null,
+            referenceAssetExt: null,
+            referenceCropBox: null,
+            userNote: '',
+            bookmarked: true,
+            isPersonalBookmarkOnly: true,
+            principleRuleText: null,
+            suggestedStylePatch: null,
+            approvedToolAdapterId: null,
+            quarantinedCommands: [],
+            evidenceMentions: [
+              {
+                sourceTitle: effectiveTitle,
+                sourceOrigin: linkCandidate.slice(0, 280),
+                excerpt: '离线或未开启联网时保留的来源线索',
+                recordedAt: iso,
+              },
+            ],
+            reversibleScopeNote: '仅线索记录。',
+            checkedAt: iso,
+          };
+          await this.updateLibrary(
+            (c) => ({ ...c, candidates: [...c.candidates, clue].slice(-400), updatedAt: iso }),
+            'inspiration_save_offline_clue',
+            now,
+          );
+          if (!effectiveRawText) {
+            return {
+              view: await this.getView(cat, now),
+              addedIds: [clueId],
+              mergedDuplicateIds: [],
+              explicitIds: [],
+              ambiguousIds: [clueId],
+              extendedIds: [],
+              restrictedCandidateId,
+            };
+          }
+        } else {
+          const fetched = await fetchPublicInspirationPageSafely(linkCandidate, {
+            ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+            ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
+          });
+          if (fetched.ok) {
+            effectiveTitle = opts.sourceTitle?.trim() || fetched.title;
+            effectiveRawText = [effectiveRawText, fetched.extractedText].filter(Boolean).join('\n\n');
+            effectiveOrigin = fetched.finalOrigin;
+          } else {
+            const clueId = makeInspirationId('restricted');
+            restrictedCandidateId = clueId;
+            const clue: InspirationCandidate = {
+              id: clueId,
+              stableRepoId: null,
+              repoSubpath: '',
+              title: `${effectiveTitle}（访问受限，可补正文）`,
+              author: '受限外部页面',
+              category: cat,
+              resourceClass: 'design_principle',
+              adaptStatus: 'inspiration_only',
+              extractionBucket: 'ambiguous',
+              plainImprovementSummary: fetched.restrictedReason,
+              targetSitePart: 'whole_site',
+              suitableFor: '点击「补正文」粘贴你看到的文字或上传截图备注，即可继续提取建议。',
+              notSuitableFor: '绝不读取本机浏览器 Cookie，也绝不假装已读受限正文。',
+              stars: null,
+              language: null,
+              verifiedVersion: 'clue-v1',
+              availableUpdateVersion: null,
+              pendingUpdateBreakingNote: null,
+              licenseAndCost: {
+                codeLicense: 'unverified',
+                assetLicense: 'unverified',
+                commercialRedistributionStatus: 'unverified',
+                serviceCostStatus: 'unknown_cost',
+                exitAndMigrationCostNote: '仅保留来源线索。',
+              },
+              originKind: 'user_imported',
+              fetchStatus: 'restricted_needs_supplement',
+              restrictedBodyNote: fetched.restrictedReason,
+              supplementedBodyText: null,
+              referenceAssetId: null,
+              referenceAssetExt: null,
+              referenceCropBox: null,
+              userNote: '',
+              bookmarked: true,
+              isPersonalBookmarkOnly: true,
+              principleRuleText: null,
+              suggestedStylePatch: null,
+              approvedToolAdapterId: null,
+              quarantinedCommands: [],
+              evidenceMentions: [
+                {
+                  sourceTitle: effectiveTitle,
+                  sourceOrigin: fetched.finalOrigin.slice(0, 280),
+                  excerpt: fetched.restrictedReason.slice(0, 240),
+                  recordedAt: iso,
+                },
+              ],
+              reversibleScopeNote: '仅保留线索记录。',
+              checkedAt: iso,
+            };
+            await this.updateLibrary(
+              (c) => ({ ...c, candidates: [...c.candidates, clue].slice(-400), updatedAt: iso }),
+              'inspiration_save_restricted_clue',
+              now,
+            );
+            if (!effectiveRawText) {
+              return {
+                view: await this.getView(cat, now),
+                addedIds: [clueId],
+                mergedDuplicateIds: [],
+                explicitIds: [],
+                ambiguousIds: [clueId],
+                extendedIds: [],
+                restrictedCandidateId,
+              };
+            }
+          }
+        }
+      }
+
+      if (!effectiveRawText) {
+        throw new Error('请粘贴文章段落、链接或设计说明文字后再提取。');
+      }
+
+      let extractedSummary!: ReturnType<typeof extractCandidatesFromPastedMaterial>;
+      await this.updateLibrary(
+        (c) => {
+          extractedSummary = extractCandidatesFromPastedMaterial({
+            sourceTitle: effectiveTitle,
+            sourceOrigin: effectiveOrigin,
+            rawText: effectiveRawText,
+            category: cat,
+            existingCandidates: c.candidates,
+            now,
+          });
+          return {
+            ...c,
+            candidates: extractedSummary.mergedCandidates.slice(-400),
+            updatedAt: iso,
+          };
+        },
+        'inspiration_extract_material',
+        now,
+      );
+
+      return {
+        view: await this.getView(cat, now),
+        addedIds: extractedSummary.addedIds,
+        mergedDuplicateIds: extractedSummary.mergedDuplicateIds,
+        explicitIds: extractedSummary.explicitIds,
+        ambiguousIds: extractedSummary.ambiguousIds,
+        extendedIds: extractedSummary.extendedIds,
+        restrictedCandidateId,
+      };
+    });
+  }
+
+  /**
+   * APP-16：为受限链接线索补充正文文本，补正文后立即提取候选并合并重复来源。
+   */
+  async supplementRestrictedBody(
+    opts: { candidateId: string; bodyText: string },
+    now: Date = new Date(),
+  ): Promise<{
+    view: GlobalInspirationView;
+    addedIds: string[];
+    mergedDuplicateIds: string[];
+  }> {
+    const cleanBody = opts.bodyText.trim();
+    if (!cleanBody) throw new Error('补充的正文内容不能为空。');
+    const iso = now.toISOString();
+
+    return this.gate.run(async () => {
+      let targetCat: InspirationCategory = 'service_pricing';
+      let addedIds: string[] = [];
+      let mergedDuplicateIds: string[] = [];
+
+      await this.updateLibrary(
+        (cur) => {
+          const hit = cur.candidates.find((c) => c.id === opts.candidateId);
+          if (!hit) throw new Error(`找不到待补正文的线索：${opts.candidateId}`);
+          targetCat = hit.category;
+          const origin = hit.evidenceMentions[0]?.sourceOrigin ?? 'user-supplement://body';
+
+          const updatedClue: InspirationCandidate = {
+            ...hit,
+            fetchStatus: 'ok',
+            restrictedBodyNote: null,
+            supplementedBodyText: cleanBody.slice(0, 8000),
+            principleRuleText: cleanBody.slice(0, 900),
+            adaptStatus: 'can_trial',
+            plainImprovementSummary: `已补充正文并完成解析：${cleanBody.replace(/\s+/g, ' ').slice(0, 120)}`,
+            checkedAt: iso,
+          };
+
+          const baseList = cur.candidates.map((c) => (c.id === opts.candidateId ? updatedClue : c));
+          const extracted = extractCandidatesFromPastedMaterial({
+            sourceTitle: hit.title.replace(/（.*?）$/, ''),
+            sourceOrigin: origin,
+            rawText: cleanBody,
+            category: targetCat,
+            existingCandidates: baseList,
+            now,
+          });
+          addedIds = extracted.addedIds;
+          mergedDuplicateIds = extracted.mergedDuplicateIds;
+          return {
+            ...cur,
+            candidates: extracted.mergedCandidates.slice(-400),
+            updatedAt: iso,
+          };
+        },
+        'inspiration_supplement_restricted_body',
+        now,
+      );
+
+      return {
+        view: await this.getView(targetCat, now),
+        addedIds,
+        mergedDuplicateIds,
+      };
+    });
+  }
+
+  /**
+   * APP-17 / APP-20：导入个人参考截图（经主进程系统对话框或受控测试路径），可附带局部裁切框与备注。
+   * 个人收藏与截图不占热门榜名额（`isPersonalBookmarkOnly: true`）。
+   */
+  async importReferenceScreenshotFromDialog(
+    opts: {
+      title?: string;
+      userNote?: string;
+      cropBox?: ImageCropBox;
+      category?: InspirationCategory;
+    } = {},
+    now: Date = new Date(),
+  ): Promise<{ cancelled: boolean; candidate: InspirationCandidate | null; view: GlobalInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'gallery_portfolio');
+    if (!this.pickReferenceImage) {
+      throw new Error('当前环境未提供系统参考图选择对话框。');
+    }
+    const picked = await this.pickReferenceImage();
+    if (!picked) {
+      return { cancelled: true, candidate: null, view: await this.getView(cat, now) };
+    }
+    return this.importReferenceScreenshotFromPath(picked, opts, now);
+  }
+
+  async importReferenceScreenshotFromPath(
+    sourcePath: string,
+    opts: {
+      title?: string;
+      userNote?: string;
+      cropBox?: ImageCropBox;
+      category?: InspirationCategory;
+    } = {},
+    now: Date = new Date(),
+  ): Promise<{ cancelled: boolean; candidate: InspirationCandidate | null; view: GlobalInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'gallery_portfolio');
+    const readRes = await readExternalImageSafely(sourcePath);
+    const inspected = inspectImageBuffer(readRes.buffer);
+    const refAssetId = `refimg-${inspected.sha256.slice(0, 12)}-${Date.now().toString(36)}`;
+    await persistGlobalInspirationAssetFile({
+      dataDir: this.dataDir,
+      assetId: refAssetId,
+      ext: inspected.ext,
+      buffer: readRes.buffer,
+    });
+
+    const crop = opts.cropBox
+      ? ImageCropBoxSchema.parse(opts.cropBox)
+      : { xRatio: 0, yRatio: 0, widthRatio: 1, heightRatio: 0.5 };
+    const iso = now.toISOString();
+    const candId = makeInspirationId('refshot');
+    const card: InspirationCandidate = {
+      id: candId,
+      stableRepoId: null,
+      repoSubpath: '',
+      title: opts.title?.trim() || `参考截图：${readRes.originalFilename}`,
+      author: '本人收藏参考图',
+      category: cat,
+      resourceClass: 'design_principle',
+      adaptStatus: 'ready_to_apply',
+      extractionBucket: 'explicit',
+      plainImprovementSummary:
+        opts.userNote?.trim() ||
+        `已保存参考图（${inspected.width}×${inspected.height}），可圈选上半部分或任意局部，单独提取留白构图或配色试排。`,
+      targetSitePart: 'whole_site',
+      suitableFor: '用你自己的真实图文和价格试排局部留白或局部色调，不复制原图素材。',
+      notSuitableFor: '参考图原件本身不会进入你的公开网站导出包。',
+      stars: null,
+      language: null,
+      verifiedVersion: 'screenshot-v1',
+      availableUpdateVersion: null,
+      pendingUpdateBreakingNote: null,
+      licenseAndCost: {
+        codeLicense: 'personal-reference',
+        assetLicense: 'separate_or_restricted',
+        commercialRedistributionStatus: 'personal_reference_only',
+        serviceCostStatus: 'free_local',
+        exitAndMigrationCostNote: '仅提取抽象间距或色彩比例，不外发参考图文件。',
+      },
+      originKind: 'user_imported',
+      fetchStatus: 'ok',
+      restrictedBodyNote: null,
+      supplementedBodyText: null,
+      referenceAssetId: refAssetId,
+      referenceAssetExt: inspected.ext,
+      referenceCropBox: crop,
+      userNote: opts.userNote?.trim().slice(0, 500) || '',
+      bookmarked: true,
+      isPersonalBookmarkOnly: true,
+      principleRuleText: opts.userNote?.trim() || '从参考截图局部提取视觉节奏',
+      suggestedStylePatch: null,
+      approvedToolAdapterId: null,
+      quarantinedCommands: [],
+      evidenceMentions: [
+        {
+          sourceTitle: readRes.originalFilename,
+          sourceOrigin: `local-reference://${refAssetId}${inspected.ext}`,
+          excerpt: opts.userNote?.trim().slice(0, 200) || '本人上传的局部审美参考截图',
+          recordedAt: iso,
+        },
+      ],
+      reversibleScopeNote: '仅试排参数，随时可撤销。',
+      checkedAt: iso,
+    };
+
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => ({
+          ...cur,
+          candidates: [...cur.candidates, card].slice(-400),
+          updatedAt: iso,
+        }),
+        'inspiration_import_reference_screenshot',
+        now,
+      );
+    });
+    return {
+      cancelled: false,
+      candidate: card,
+      view: await this.getView(cat, now),
+    };
+  }
+
+  async toggleBookmark(
+    opts: { candidateId: string; bookmarked: boolean; userNote?: string; category?: InspirationCategory },
+    now: Date = new Date(),
+  ): Promise<GlobalInspirationView> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => {
+          const hit = cur.candidates.find((c) => c.id === opts.candidateId);
+          if (!hit) throw new Error(`找不到灵感条目：${opts.candidateId}`);
+          return {
+            ...cur,
+            candidates: cur.candidates.map((c) =>
+              c.id === opts.candidateId
+                ? {
+                    ...c,
+                    bookmarked: Boolean(opts.bookmarked),
+                    ...(opts.userNote !== undefined ? { userNote: opts.userNote.trim().slice(0, 500) } : {}),
+                  }
+                : c,
+            ),
+            updatedAt: now.toISOString(),
+          };
+        },
+        'inspiration_toggle_bookmark',
+        now,
+      );
+    });
+    return this.getView(cat, now);
+  }
+
+  /**
+   * APP-24：将已验证满意的抽象版式组合主动保存为跨项目「我的样式」。
+   * 严格剥离原项目的照片、站名、品牌介绍、价格与任何业务文字！
+   */
+  async saveCrossProjectStyle(
+    opts: {
+      name: string;
+      tags?: string[];
+      whyChosen?: string;
+      notSuitableFor?: string;
+      styleOverrides: SiteStyleOverrides;
+      preferredLayoutVariant?: LayoutVariant | null;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{ preset: CrossProjectStylePreset; view: GlobalInspirationView }> {
+    const name = opts.name.trim().slice(0, 80);
+    if (!name) throw new Error('请为「我的样式」填写一个便于识别的名称。');
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const iso = now.toISOString();
+
+    const preset: CrossProjectStylePreset = {
+      id: makeInspirationId('mystyle'),
+      name,
+      tags: (opts.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 10),
+      whyChosen: (opts.whyChosen ?? '保留已验证舒适的留白与字阶组合').trim().slice(0, 300),
+      notSuitableFor: (opts.notSuitableFor ?? '高密度复杂后台表单').trim().slice(0, 300),
+      // 仅保留抽象样式令牌，剔除特定项目历史 ID
+      styleOverrides: {
+        spacingScale: opts.styleOverrides.spacingScale,
+        headingHierarchy: opts.styleOverrides.headingHierarchy,
+        cardImageRatio: opts.styleOverrides.cardImageRatio,
+        motionIntensity: opts.styleOverrides.motionIntensity,
+        customPalette: opts.styleOverrides.customPalette
+          ? { ...opts.styleOverrides.customPalette }
+          : null,
+        appliedInspirationIds: [],
+      },
+      preferredLayoutVariant: opts.preferredLayoutVariant ?? null,
+      archived: false,
+      createdAt: iso,
+    };
+
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => ({
+          ...cur,
+          crossProjectStyles: [...cur.crossProjectStyles, preset].slice(-50),
+          updatedAt: iso,
+        }),
+        'inspiration_save_cross_project_style',
+        now,
+      );
+    });
+    return { preset, view: await this.getView(cat, now) };
+  }
+
+  async deleteCrossProjectStyle(
+    styleId: string,
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<GlobalInspirationView> {
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => ({
+          ...cur,
+          crossProjectStyles: cur.crossProjectStyles.filter((s) => s.id !== styleId),
+          updatedAt: now.toISOString(),
+        }),
+        'inspiration_delete_cross_project_style',
+        now,
+      );
+    });
+    return this.getView(category, now);
+  }
+
+  async recordGlobalPreference(rule: AestheticPreferenceRule, now: Date = new Date()): Promise<void> {
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => {
+          if (cur.learningPaused) return cur;
+          return {
+            ...cur,
+            globalPreferences: [...cur.globalPreferences, rule].slice(-100),
+            updatedAt: now.toISOString(),
+          };
+        },
+        'inspiration_add_global_pref',
+        now,
+      );
+    });
+  }
+
+  async clearGlobalPreferences(now: Date = new Date()): Promise<void> {
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => ({ ...cur, globalPreferences: [], updatedAt: now.toISOString() }),
+        'inspiration_clear_global_prefs',
+        now,
+      );
+    });
+  }
+
+  async executeGlobalMutation(rawInput: unknown, now: Date = new Date()): Promise<{
+    view: GlobalInspirationView;
+    cancelled?: boolean;
+    addedIds?: string[];
+    mergedDuplicateIds?: string[];
+    explicitIds?: string[];
+    ambiguousIds?: string[];
+    extendedIds?: string[];
+    restrictedCandidateId?: string | null;
+    savedPreset?: CrossProjectStylePreset;
+  }> {
+    if (!rawInput || typeof rawInput !== 'object') {
+      throw new Error('无效的灵感库操作指令。');
+    }
+    const obj = rawInput as Record<string, unknown>;
+    const action = typeof obj.action === 'string' ? obj.action : '';
+    const cat = InspirationCategorySchema.safeParse(obj.category).success
+      ? (obj.category as InspirationCategory)
+      : 'service_pricing';
+
+    switch (action) {
+      case 'update_settings': {
+        const view = await this.updateSettings(
+          {
+            ...(typeof obj.topN === 'number' ? { topN: obj.topN } : {}),
+            ...(obj.onlineDiscoveryMode === 'local_only' || obj.onlineDiscoveryMode === 'consented_online'
+              ? { onlineDiscoveryMode: obj.onlineDiscoveryMode }
+              : {}),
+            ...(typeof obj.usableOnlyFilter === 'boolean' ? { usableOnlyFilter: obj.usableOnlyFilter } : {}),
+            ...(typeof obj.learningPaused === 'boolean' ? { learningPaused: obj.learningPaused } : {}),
+            ...(typeof obj.allowExplorationDirection === 'boolean'
+              ? { allowExplorationDirection: obj.allowExplorationDirection }
+              : typeof obj.allowExploration === 'boolean'
+                ? { allowExplorationDirection: obj.allowExploration }
+                : {}),
+          },
+          cat,
+          now,
+        );
+        return { view };
+      }
+      case 'discover_category': {
+        const view = await this.discoverCategory(
+          {
+            category: cat,
+            ...(typeof obj.topN === 'number' ? { topN: obj.topN } : {}),
+            ...(typeof obj.usableOnly === 'boolean' ? { usableOnly: obj.usableOnly } : {}),
+            ...(typeof obj.language === 'string' ? { language: obj.language } : {}),
+            forceRefresh: obj.forceRefresh === true,
+          },
+          now,
+        );
+        return { view };
+      }
+      case 'import_material': {
+        const res = await this.importPastedMaterial(
+          {
+            category: cat,
+            ...(typeof obj.sourceTitle === 'string' ? { sourceTitle: obj.sourceTitle } : {}),
+            ...(typeof obj.rawText === 'string' ? { rawText: obj.rawText } : {}),
+            ...(typeof obj.publicLinkText === 'string' ? { publicLinkText: obj.publicLinkText } : {}),
+          },
+          now,
+        );
+        return res;
+      }
+      case 'supplement_restricted_body': {
+        const res = await this.supplementRestrictedBody(
+          {
+            candidateId: String(obj.candidateId ?? ''),
+            bodyText: String(obj.bodyText ?? ''),
+          },
+          now,
+        );
+        return res;
+      }
+      case 'pick_reference_screenshot': {
+        const cropBox =
+          obj.cropBox && typeof obj.cropBox === 'object'
+            ? ImageCropBoxSchema.parse(obj.cropBox)
+            : undefined;
+        const res = await this.importReferenceScreenshotFromDialog(
+          {
+            category: cat,
+            ...(typeof obj.sourceTitle === 'string' ? { title: obj.sourceTitle } : {}),
+            ...(typeof obj.userNote === 'string' ? { userNote: obj.userNote } : {}),
+            ...(cropBox ? { cropBox } : {}),
+          },
+          now,
+        );
+        return { view: res.view, cancelled: res.cancelled };
+      }
+      case 'toggle_bookmark': {
+        const view = await this.toggleBookmark(
+          {
+            candidateId: String(obj.candidateId ?? ''),
+            bookmarked: obj.bookmarked !== false,
+            ...(typeof obj.userNote === 'string' ? { userNote: obj.userNote } : {}),
+            category: cat,
+          },
+          now,
+        );
+        return { view };
+      }
+      case 'delete_cross_project_style': {
+        const view = await this.deleteCrossProjectStyle(String(obj.styleId ?? ''), cat, now);
+        return { view };
+      }
+      case 'clear_global_preferences': {
+        await this.clearGlobalPreferences(now);
+        return { view: await this.getView(cat, now) };
+      }
+      default:
+        throw new Error(`不支持的全局灵感库操作：${action}`);
+    }
+  }
+}
+
+// ───────────────────────── 项目级隔离审美偏好、试排沙盒与版本钉死存储 ─────────────────────────
+
+export interface ProjectInspirationView {
+  projectId: string;
+  activeCategory: InspirationCategory;
+  globalView: GlobalInspirationView;
+  projectRecord: ProjectInspirationRecord;
+  revision: number;
+  /** 严格按星数排序、绝不被个人偏好篡改的热门榜（APP-23） */
+  popularLeaderboard: InspirationCandidate[];
+  /** 分列「本人选择 / 系统推断 / 实测结果」的个性化推荐（APP-23） */
+  personalizedRecommendations: PersonalizedRecommendationItem[];
+}
+
+export interface ProjectInspirationStoreOptions {
+  projectId?: string;
+  projectRoot: string;
+  getRecordStore: () => Promise<RecordStore>;
+  globalStore: GlobalInspirationStore;
+  siteContentStore: SiteContentStore;
+  recordId?: string;
+}
+
+function buildTrialHtmlAndCssForAudit(rec: SiteContentRecord): Record<string, string> {
+  const bg = rec.styleOverrides.customPalette?.background ?? '#FFFFFF';
+  const surface = rec.styleOverrides.customPalette?.surface ?? '#F6F8FA';
+  const accent = rec.styleOverrides.customPalette?.accent ?? '#3D755D';
+  const text = rec.styleOverrides.customPalette?.text ?? '#1F2328';
+  const pad =
+    rec.styleOverrides.spacingScale === 'airy'
+      ? '32px'
+      : rec.styleOverrides.spacingScale === 'compact'
+        ? '12px'
+        : '20px';
+
+  const stylesCss = [
+    ':root {',
+    `  --site-bg: ${bg};`,
+    `  --site-surface: ${surface};`,
+    `  --site-accent: ${accent};`,
+    `  --site-text: ${text};`,
+    `  --site-pad: ${pad};`,
+    '}',
+    'body { margin: 0; background: var(--site-bg); color: var(--site-text); }',
+    '.container { width: 100%; max-width: 1080px; padding: var(--site-pad); box-sizing: border-box; }',
+  ].join('\n');
+
+  const assetById = new Map(rec.assets.map((a) => [a.id, a]));
+  const itemLines = rec.items
+    .filter((i) => i.visibility === 'public' && !i.hidden)
+    .map((it) => {
+      const firstAsset = it.assetIds[0] ? assetById.get(it.assetIds[0]) : undefined;
+      const imgHtml = firstAsset
+        ? `<img src="assets/published/${firstAsset.id}${firstAsset.ext}" alt="${firstAsset.altText.replace(/"/g, '&quot;')}" />`
+        : '';
+      return `  <article id="item-${it.id}"><h2>${it.title}</h2>${imgHtml}<p>${it.summary}</p></article>`;
+    });
+
+  const primaryCta = rec.primaryAction
+    ? `  <a class="btn-primary" data-cta-role="primary" href="#main">${rec.primaryAction.label}</a>`
+    : '  <a class="btn-primary" data-cta-role="primary" href="#content">查看主要内容</a>';
+
+  const indexHtml = [
+    '<!doctype html>',
+    '<html lang="zh-CN">',
+    '<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /></head>',
+    '<body>',
+    '<header class="container">',
+    `  <h1>${rec.brief.siteTitle || '未命名站点'}</h1>`,
+    primaryCta,
+    '</header>',
+    '<main id="content" class="container">',
+    ...itemLines,
+    '</main>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+
+  return {
+    'styles.css': stylesCss,
+    'index.html': indexHtml,
+  };
+}
+
+export class ProjectInspirationStore {
+  private readonly projectId: string;
+  private readonly projectRoot: string;
+  private readonly getRecordStore: () => Promise<RecordStore>;
+  private readonly globalStore: GlobalInspirationStore;
+  private readonly siteContentStore: SiteContentStore;
+  private readonly recordId: string;
+  private readonly gate = new SerialGate();
+
+  constructor(opts: ProjectInspirationStoreOptions) {
+    this.projectId = opts.projectId ?? path.basename(opts.projectRoot);
+    this.projectRoot = opts.projectRoot;
+    this.getRecordStore = opts.getRecordStore;
+    this.globalStore = opts.globalStore;
+    this.siteContentStore = opts.siteContentStore;
+    this.recordId = opts.recordId ?? DEFAULT_PROJECT_INSPIRATION_ID;
+  }
+
+  hasActiveOperations(): boolean {
+    return this.gate.hasActive();
+  }
+
+  private async loadOrCreateLocked(
+    now: Date,
+  ): Promise<{ store: RecordStore; stored: Stored<ProjectInspirationRecord> }> {
+    const store = await this.getRecordStore();
+    const repo = store.repo(PROJECT_INSPIRATION_COLLECTION);
+    const existing = await repo.get(this.recordId);
+    if (existing) return { store, stored: existing };
+
+    const initial = createInitialProjectInspirationRecord(now);
+    const committed = await repo.commit(
+      this.recordId,
+      {
+        runId: PROJECT_INSPIRATION_RUN_ID,
+        attemptId: RecordStore.newAttemptId(),
+        expectedRevision: 0,
+        note: 'project_inspiration_init',
+      },
+      initial,
+    );
+    if (committed.ok) {
+      return {
+        store,
+        stored: { id: this.recordId, value: committed.value, revision: committed.revision },
+      };
+    }
+    if (committed.reason === 'conflict') {
+      const raced = await repo.get(this.recordId);
+      if (raced) return { store, stored: raced };
+      throw new StateConflictError(
+        PROJECT_INSPIRATION_COLLECTION.name,
+        this.recordId,
+        committed.expected,
+        committed.actual,
+      );
+    }
+    throw new Error('初始化项目灵感记录失败：运行身份已过期。');
+  }
+
+  private async commitLocked(
+    store: RecordStore,
+    expectedRevision: number,
+    next: ProjectInspirationRecord,
+    note: string,
+  ): Promise<Stored<ProjectInspirationRecord>> {
+    const parsed = ProjectInspirationRecordSchema.parse(next);
+    const outcome = await store.repo(PROJECT_INSPIRATION_COLLECTION).commit(
+      this.recordId,
+      {
+        runId: PROJECT_INSPIRATION_RUN_ID,
+        attemptId: RecordStore.newAttemptId(),
+        expectedRevision,
+        note,
+      },
+      parsed,
+    );
+    if (!outcome.ok) {
+      if (outcome.reason === 'conflict') {
+        throw new StateConflictError(
+          PROJECT_INSPIRATION_COLLECTION.name,
+          this.recordId,
+          outcome.expected,
+          outcome.actual,
+        );
+      }
+      throw new Error('保存项目灵感记录失败：运行身份已过期。');
+    }
+    return {
+      id: this.recordId,
+      value: outcome.value,
+      revision: outcome.revision,
+    };
+  }
+
+  private async buildViewFromStored(
+    stored: Stored<ProjectInspirationRecord>,
+    category: InspirationCategory,
+    now: Date,
+  ): Promise<ProjectInspirationView> {
+    const [globalView, contentWs] = await Promise.all([
+      this.globalStore.getView(category, now),
+      this.siteContentStore.getWorkspace(now),
+    ]);
+    const effectivePrefs = [
+      ...globalView.library.globalPreferences,
+      ...stored.value.projectPreferences,
+    ];
+    const recommendations = buildPersonalizedRecommendations({
+      candidates: globalView.library.candidates,
+      preferences: effectivePrefs,
+      fieldLocks: stored.value.fieldLocks,
+      siteContent: contentWs.record,
+      allowExploration: globalView.library.allowExplorationDirection,
+    });
+
+    return {
+      projectId: this.projectId,
+      activeCategory: category,
+      globalView,
+      projectRecord: structuredClone(stored.value),
+      revision: stored.revision,
+      popularLeaderboard: globalView.popularLeaderboard,
+      personalizedRecommendations: recommendations,
+    };
+  }
+
+  async getView(
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<ProjectInspirationView> {
+    const cat = InspirationCategorySchema.parse(category);
+    return this.gate.run(async () => {
+      const { stored } = await this.loadOrCreateLocked(now);
+      return this.buildViewFromStored(stored, cat, now);
+    });
+  }
+
+  async setFieldLocks(
+    locks: Partial<FieldLockConfig>,
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<ProjectInspirationView> {
+    const cat = InspirationCategorySchema.parse(category);
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const next: ProjectInspirationRecord = {
+        ...stored.value,
+        fieldLocks: {
+          ...stored.value.fieldLocks,
+          ...(locks.lockTitle !== undefined ? { lockTitle: Boolean(locks.lockTitle) } : {}),
+          ...(locks.lockBody !== undefined ? { lockBody: Boolean(locks.lockBody) } : {}),
+          ...(locks.lockPhotos !== undefined ? { lockPhotos: Boolean(locks.lockPhotos) } : {}),
+          ...(locks.lockPalette !== undefined ? { lockPalette: Boolean(locks.lockPalette) } : {}),
+        },
+        updatedAt: now.toISOString(),
+      };
+      const saved = await this.commitLocked(store, stored.revision, next, 'project_inspiration_locks');
+      return this.buildViewFromStored(saved, cat, now);
+    });
+  }
+
+  /**
+   * APP-24：记录审美偏好（默认 `this_project` 仅对当前项目生效，绝不污染其他项目；
+   * 仅当用户显式指定 `all_projects` 且未暂停学习时才写入全局偏好）。
+   */
+  async savePreference(
+    opts: {
+      candidateId?: string | null;
+      dimension: AestheticDimension;
+      polarity: 'like' | 'exclude';
+      desiredValueHint?: string;
+      userQuote: string;
+      scope?: PreferenceScope;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<ProjectInspirationView> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const globalLib = await this.globalStore.readLibrary(now);
+    const scope: PreferenceScope = opts.scope ?? 'this_project';
+    if (globalLib.learningPaused && scope !== 'this_time') {
+      throw new Error('当前已开启「暂停偏好学习」，如需持久化记录新偏好请先恢复偏好记录开关。');
+    }
+
+    const rule: AestheticPreferenceRule = {
+      id: makeInspirationId('pref'),
+      candidateId: opts.candidateId?.trim() || null,
+      dimension: opts.dimension,
+      polarity: opts.polarity,
+      desiredValueHint: (opts.desiredValueHint ?? '').trim().slice(0, 120),
+      userQuote: opts.userQuote.trim().slice(0, 240) || `${opts.polarity === 'like' ? '喜欢' : '排除'} ${opts.dimension}`,
+      scope,
+      createdAt: now.toISOString(),
+    };
+
+    if (scope === 'all_projects') {
+      await this.globalStore.recordGlobalPreference(rule, now);
+    }
+
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          projectPreferences: [...stored.value.projectPreferences, rule].slice(-100),
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_add_pref',
+      );
+      return this.buildViewFromStored(saved, cat, now);
+    });
+  }
+
+  async deletePreference(
+    preferenceId: string,
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<ProjectInspirationView> {
+    const cat = InspirationCategorySchema.parse(category);
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          projectPreferences: stored.value.projectPreferences.filter((p) => p.id !== preferenceId),
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_delete_pref',
+      );
+      return this.buildViewFromStored(saved, cat, now);
+    });
+  }
+
+  async resetProjectPreferences(
+    opts: { alsoClearGlobal?: boolean; category?: InspirationCategory } = {},
+    now: Date = new Date(),
+  ): Promise<ProjectInspirationView> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    if (opts.alsoClearGlobal) {
+      await this.globalStore.clearGlobalPreferences(now);
+    }
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          projectPreferences: [],
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_reset_prefs',
+      );
+      return this.buildViewFromStored(saved, cat, now);
+    });
+  }
+
+  /** 消化链路 1（APP-19）：设计原则转受限版式试排 */
+  async runPrincipleDigest(
+    opts: {
+      candidateId?: string | null;
+      principleText?: string;
+      targetScope?: DigestTrialRecord['targetScope'];
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{ trial: DigestTrialRecord; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const [globalLib, contentWs] = await Promise.all([
+        this.globalStore.readLibrary(now),
+        this.siteContentStore.getWorkspace(now),
+      ]);
+      const cand = opts.candidateId
+        ? globalLib.candidates.find((c) => c.id === opts.candidateId) ?? null
+        : null;
+      const text =
+        opts.principleText?.trim() ||
+        cand?.principleRuleText ||
+        cand?.plainImprovementSummary ||
+        '';
+      if (!text) {
+        throw new Error('请先输入一条设计原则或选择一张包含设计说明的灵感卡。');
+      }
+
+      const trial = digestPrincipleToTrial({
+        trialId: makeInspirationId('trial-p1'),
+        sourceCandidateId: cand?.id ?? null,
+        principleText: text,
+        targetScope: opts.targetScope ?? cand?.targetSitePart ?? 'whole_site',
+        siteContent: contentWs.record,
+        fieldLocks: stored.value.fieldLocks,
+        now,
+      });
+
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          trials: [...stored.value.trials, trial].slice(-60),
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_trial_principle',
+      );
+      return {
+        trial,
+        view: await this.buildViewFromStored(saved, cat, now),
+      };
+    });
+  }
+
+  /** 消化链路 2（APP-20）：参考截图圈选局部 + 单一指定维度试排 */
+  async runImageRegionDigest(
+    opts: {
+      candidateId: string;
+      cropBox?: ImageCropBox;
+      selectedDimension: 'spacing' | 'palette';
+      targetScope?: DigestTrialRecord['targetScope'];
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{ trial: DigestTrialRecord; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'gallery_portfolio');
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const [globalLib, contentWs] = await Promise.all([
+        this.globalStore.readLibrary(now),
+        this.siteContentStore.getWorkspace(now),
+      ]);
+      const cand = globalLib.candidates.find((c) => c.id === opts.candidateId);
+      if (!cand) throw new Error(`找不到参考截图条目：${opts.candidateId}`);
+      const imgBuf = await this.globalStore.readReferenceImageBuffer(cand);
+      if (!imgBuf) {
+        throw new Error('该条目没有可用的本地参考图文件，请先上传参考截图。');
+      }
+      const crop = opts.cropBox
+        ? ImageCropBoxSchema.parse(opts.cropBox)
+        : cand.referenceCropBox ?? { xRatio: 0, yRatio: 0, widthRatio: 1, heightRatio: 0.5 };
+
+      const trial = digestReferenceImageRegionToTrial({
+        trialId: makeInspirationId('trial-p2'),
+        sourceCandidateId: cand.id,
+        imageBuffer: imgBuf,
+        cropBox: crop,
+        selectedDimension: opts.selectedDimension,
+        targetScope: opts.targetScope ?? 'whole_site',
+        siteContent: contentWs.record,
+        fieldLocks: stored.value.fieldLocks,
+        now,
+      });
+
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          trials: [...stored.value.trials, trial].slice(-60),
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_trial_image_region',
+      );
+      return {
+        trial,
+        view: await this.buildViewFromStored(saved, cat, now),
+      };
+    });
+  }
+
+  /** 消化链路 3（APP-21）：经已核准且版本固定的工具适配器在站点测试副本上执行真实检查，输出可定位行号结果 */
+  async runApprovedToolAudit(
+    opts: {
+      candidateId?: string | null;
+      category?: InspirationCategory;
+    } = {},
+    now: Date = new Date(),
+  ): Promise<{ trial: DigestTrialRecord; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'responsive_audit');
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const [globalLib, contentWs] = await Promise.all([
+        this.globalStore.readLibrary(now),
+        this.siteContentStore.getWorkspace(now),
+      ]);
+
+      if (opts.candidateId) {
+        const cand = globalLib.candidates.find((c) => c.id === opts.candidateId);
+        if (!cand) throw new Error(`找不到工具条目：${opts.candidateId}`);
+        if (cand.approvedToolAdapterId !== APPROVED_RESPONSIVE_AUDIT_TOOL_ID) {
+          throw new Error(
+            `工具「${cand.title}」处于「等待适配」或非白名单状态，AISS 禁止在项目内运行未经审查与版本固定的外部脚本。`,
+          );
+        }
+      }
+
+      // 优先读取项目真实已生成 HTML/CSS 的内存测试副本，并叠加上当前最新经营内容检查，绝不修改磁盘正式文件
+      const trialFiles: Record<string, string> = buildTrialHtmlAndCssForAudit(contentWs.record);
+      for (const diskRel of ['index.html', 'styles.css']) {
+        const diskAbs = path.join(this.projectRoot, diskRel);
+        const diskTxt = await fs.readFile(diskAbs, 'utf8').catch(() => null);
+        if (diskTxt && diskTxt.trim()) {
+          trialFiles[`disk-${diskRel}`] = diskTxt;
+        }
+      }
+
+      const findings = runApprovedResponsiveAuditTool(trialFiles);
+      const warnCount = findings.filter((f) => f.severity === 'warn').length;
+      const baseStyle = structuredClone(contentWs.record.styleOverrides);
+      const contrast = measureContrastRatio(
+        baseStyle.customPalette?.background ?? '#FFFFFF',
+        baseStyle.customPalette?.text ?? '#1F2328',
+      );
+      const iso = now.toISOString();
+
+      const trial: DigestTrialRecord = {
+        id: makeInspirationId('trial-p3'),
+        pipelineKind: 'approved_tool_check',
+        sourceCandidateIds: opts.candidateId ? [opts.candidateId] : ['local-tool-responsive-readability'],
+        targetScope: 'whole_site',
+        selectedDimension: null,
+        cropBox: null,
+        summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：扫描 ${Object.keys(trialFiles).length} 个副本文件，定位 ${findings.length} 项结果`,
+        preservedFactsNote: '只读测试副本体检，对正式站点文件与经营内容零修改。',
+        changedFactsNote:
+          warnCount > 0
+            ? `发现 ${warnCount} 项需要留意的窄屏或图说问题（已精确标注文件名与行号）`
+            : `全部 ${findings.length} 项检查均符合 320px 窄屏与可读对比度要求`,
+        tradeoffCostNote: '纯本地确定性适配器执行，零外部命令、零网络外发。',
+        beforeStyle: baseStyle,
+        afterStyle: baseStyle,
+        beforeLayoutVariant: contentWs.record.layoutVariant,
+        afterLayoutVariant: contentWs.record.layoutVariant,
+        mobileCheckPassed: warnCount === 0,
+        contrastRatioMeasured: contrast,
+        lockIntegrityPassed: true,
+        regressionBlockReason: null,
+        toolFindings: findings,
+        status: 'preview_ready',
+        createdAt: iso,
+        decidedAt: null,
+      };
+
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          trials: [...stored.value.trials, trial].slice(-60),
+          updatedAt: iso,
+        },
+        'project_inspiration_trial_tool_audit',
+      );
+      return {
+        trial,
+        view: await this.buildViewFromStored(saved, cat, now),
+      };
+    });
+  }
+
+  /** A2.1e「只改一点」：一次生成 3 个单变量对照小样 */
+  async generateJustChangeOneVariants(
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<{ trials: DigestTrialRecord[]; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(category);
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const contentWs = await this.siteContentStore.getWorkspace(now);
+      const trials = buildJustChangeOneTrials({
+        idPrefix: makeInspirationId('onevar'),
+        siteContent: contentWs.record,
+        fieldLocks: stored.value.fieldLocks,
+        now,
+      });
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          trials: [...stored.value.trials, ...trials].slice(-60),
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_just_change_one',
+      );
+      return {
+        trials,
+        view: await this.buildViewFromStored(saved, cat, now),
+      };
+    });
+  }
+
+  /** APP-22：局部混搭试排（支持组合一版的留白 + 另一版的色调/锁定原色 + 另一版的布局，校验锁定与小屏） */
+  async runMixAndMatchTrial(
+    opts: {
+      spacingCandidateId?: string | null;
+      paletteCandidateId?: string | null;
+      explicitCustomPalette?: SiteStyleOverrides['customPalette'];
+      layoutVariantOverride?: LayoutVariant;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{ trial: DigestTrialRecord; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const [globalLib, contentWs] = await Promise.all([
+        this.globalStore.readLibrary(now),
+        this.siteContentStore.getWorkspace(now),
+      ]);
+      const spacingCand = opts.spacingCandidateId
+        ? globalLib.candidates.find((c) => c.id === opts.spacingCandidateId) ?? null
+        : null;
+      const paletteCand = opts.paletteCandidateId
+        ? globalLib.candidates.find((c) => c.id === opts.paletteCandidateId) ?? null
+        : null;
+
+      const trial = buildMixAndMatchTrial({
+        trialId: makeInspirationId('mix'),
+        spacingFromCandidate: spacingCand,
+        paletteFromCandidate: paletteCand,
+        ...(opts.explicitCustomPalette !== undefined
+          ? { explicitCustomPalette: opts.explicitCustomPalette }
+          : {}),
+        ...(opts.layoutVariantOverride ? { layoutVariantOverride: opts.layoutVariantOverride } : {}),
+        siteContent: contentWs.record,
+        fieldLocks: stored.value.fieldLocks,
+        now,
+      });
+
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          trials: [...stored.value.trials, trial].slice(-60),
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_mix_and_match',
+      );
+      return {
+        trial,
+        view: await this.buildViewFromStored(saved, cat, now),
+      };
+    });
+  }
+
+  /**
+   * APP-19 / APP-20 / APP-22 / APP-26：确认应用试排结果到项目，二次核验锁定字段零篡改并固定所引用资源的版本号。
+   */
+  async applyTrialToSite(
+    trialId: string,
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<{ view: ProjectInspirationView; contentWorkspace: SiteContentWorkspaceView }> {
+    const cat = InspirationCategorySchema.parse(category);
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const cur = stored.value;
+      const trial = cur.trials.find((t) => t.id === trialId);
+      if (!trial) throw new Error(`找不到试排记录：${trialId}`);
+      if (trial.status === 'blocked_regression' || !trial.lockIntegrityPassed || !trial.mobileCheckPassed) {
+        throw new Error(
+          trial.regressionBlockReason ?? '该试排未通过锁定字段保护或手机端可读性检查，已退回试排，未污染正式版本。',
+        );
+      }
+
+      const beforeWs = await this.siteContentStore.getWorkspace(now);
+      const beforeRec = beforeWs.record;
+
+      // 应用前复核用色锁
+      if (
+        cur.fieldLocks.lockPalette &&
+        JSON.stringify(beforeRec.styleOverrides.customPalette) !==
+          JSON.stringify(trial.afterStyle.customPalette)
+      ) {
+        throw new Error('当前已开启「锁定用色」，禁止应用会改变配色的试排方案。');
+      }
+
+      const afterWs = await this.siteContentStore.setLayoutAndActions(
+        {
+          layoutVariant: trial.afterLayoutVariant,
+          styleOverrides: trial.afterStyle,
+        },
+        now,
+      );
+
+      // 二次校验锁定字段（标题、正文、照片列表）在应用前后 100% 字节一致
+      if (cur.fieldLocks.lockTitle && afterWs.record.brief.siteTitle !== beforeRec.brief.siteTitle) {
+        throw new Error('锁定校验异常：站点标题发生意外偏移。');
+      }
+      if (
+        cur.fieldLocks.lockBody &&
+        JSON.stringify(afterWs.record.items.map((i) => [i.id, i.title, i.summary, i.body])) !==
+          JSON.stringify(beforeRec.items.map((i) => [i.id, i.title, i.summary, i.body]))
+      ) {
+        throw new Error('锁定校验异常：条目正文发生意外偏移。');
+      }
+      if (
+        cur.fieldLocks.lockPhotos &&
+        JSON.stringify(afterWs.record.items.map((i) => i.assetIds)) !==
+          JSON.stringify(beforeRec.items.map((i) => i.assetIds))
+      ) {
+        throw new Error('锁定校验异常：照片关联顺序发生意外偏移。');
+      }
+
+      const globalLib = await this.globalStore.readLibrary(now);
+      const iso = now.toISOString();
+      const pinnedMap = new Map(cur.pinnedResources.map((p) => [p.candidateId, p]));
+      for (const cid of trial.sourceCandidateIds) {
+        const cand = globalLib.candidates.find((c) => c.id === cid);
+        if (cand) {
+          pinnedMap.set(cid, {
+            candidateId: cid,
+            pinnedVersion: cand.verifiedVersion,
+            pinnedStyleSnapshot: structuredClone(afterWs.record.styleOverrides),
+            pinnedCodeLicense: cand.licenseAndCost.codeLicense,
+            lastUpgradeAttemptVersion: null,
+            lastUpgradeStatus: 'none',
+            lastUpgradeFailureReason: null,
+            pinnedAt: iso,
+          });
+        }
+      }
+
+      const nextTrials = cur.trials.map((t) =>
+        t.id === trialId ? { ...t, status: 'applied' as const, decidedAt: iso } : t,
+      );
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...cur,
+          trials: nextTrials,
+          pinnedResources: [...pinnedMap.values()].slice(-40),
+          updatedAt: iso,
+        },
+        'project_inspiration_apply_trial',
+      );
+      return {
+        view: await this.buildViewFromStored(saved, cat, now),
+        contentWorkspace: afterWs,
+      };
+    });
+  }
+
+  /** APP-19 / APP-20 / APP-22 / APP-27：一键撤销已应用的灵感试排，精确还原应用前的版式与样式 */
+  async undoAppliedTrial(
+    trialId: string,
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<{ view: ProjectInspirationView; contentWorkspace: SiteContentWorkspaceView }> {
+    const cat = InspirationCategorySchema.parse(category);
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const cur = stored.value;
+      const trial = cur.trials.find((t) => t.id === trialId);
+      if (!trial) throw new Error(`找不到试排记录：${trialId}`);
+      if (trial.status !== 'applied') {
+        throw new Error('只有已应用的试排方案才能执行撤销还原。');
+      }
+
+      const restoredWs = await this.siteContentStore.setLayoutAndActions(
+        {
+          layoutVariant: trial.beforeLayoutVariant,
+          styleOverrides: trial.beforeStyle,
+        },
+        now,
+      );
+
+      const iso = now.toISOString();
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...cur,
+          trials: cur.trials.map((t) =>
+            t.id === trialId ? { ...t, status: 'undone' as const, decidedAt: iso } : t,
+          ),
+          updatedAt: iso,
+        },
+        'project_inspiration_undo_trial',
+      );
+      return {
+        view: await this.buildViewFromStored(saved, cat, now),
+        contentWorkspace: restoredWs,
+      };
+    });
+  }
+
+  /** A2.1e「保留意外收获」：从未采用的试排方案中单独保存喜欢的一个局部参数，供后续继续使用 */
+  async saveSerendipityFragment(
+    opts: {
+      trialId: string;
+      dimension: AestheticDimension;
+      label?: string;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{ fragment: SerendipityFragment; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const trial = stored.value.trials.find((t) => t.id === opts.trialId);
+      if (!trial) throw new Error(`找不到试排方案：${opts.trialId}`);
+
+      const patch: Partial<SiteStyleOverrides> = {};
+      if (opts.dimension === 'spacing') patch.spacingScale = trial.afterStyle.spacingScale;
+      else if (opts.dimension === 'typography') patch.headingHierarchy = trial.afterStyle.headingHierarchy;
+      else if (opts.dimension === 'palette') patch.customPalette = trial.afterStyle.customPalette;
+      else if (opts.dimension === 'motion') patch.motionIntensity = trial.afterStyle.motionIntensity;
+      else patch.cardImageRatio = trial.afterStyle.cardImageRatio;
+
+      const fragment: SerendipityFragment = {
+        id: makeInspirationId('spark'),
+        fromTrialId: trial.id,
+        dimension: opts.dimension,
+        label: opts.label?.trim().slice(0, 120) || `来自「${trial.summaryTitle}」的局部好点子`,
+        savedStylePatch: patch,
+        createdAt: now.toISOString(),
+      };
+
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...stored.value,
+          serendipityFragments: [...stored.value.serendipityFragments, fragment].slice(-40),
+          updatedAt: now.toISOString(),
+        },
+        'project_inspiration_save_fragment',
+      );
+      return {
+        fragment,
+        view: await this.buildViewFromStored(saved, cat, now),
+      };
+    });
+  }
+
+  /** APP-24：把当前项目已验证的抽象样式保存进跨项目「我的样式」（零照片、零站名、零价格残留） */
+  async promoteCurrentStyleToGlobal(
+    opts: {
+      name: string;
+      tags?: string[];
+      whyChosen?: string;
+      notSuitableFor?: string;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{ preset: CrossProjectStylePreset; view: ProjectInspirationView }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const contentWs = await this.siteContentStore.getWorkspace(now);
+    const savedGlobal = await this.globalStore.saveCrossProjectStyle(
+      {
+        name: opts.name,
+        tags: opts.tags,
+        whyChosen: opts.whyChosen,
+        notSuitableFor: opts.notSuitableFor,
+        styleOverrides: contentWs.record.styleOverrides,
+        preferredLayoutVariant: contentWs.record.layoutVariant,
+        category: cat,
+      },
+      now,
+    );
+    return {
+      preset: savedGlobal.preset,
+      view: await this.getView(cat, now),
+    };
+  }
+
+  /** APP-24：在新项目应用跨项目「我的样式」（仅带入抽象样式令牌，遵守本项目锁定开关） */
+  async applyCrossProjectStyleToProject(
+    styleId: string,
+    category: InspirationCategory = 'service_pricing',
+    now: Date = new Date(),
+  ): Promise<{ view: ProjectInspirationView; contentWorkspace: SiteContentWorkspaceView }> {
+    const cat = InspirationCategorySchema.parse(category);
+    const globalLib = await this.globalStore.readLibrary(now);
+    const preset = globalLib.crossProjectStyles.find((s) => s.id === styleId);
+    if (!preset) throw new Error(`找不到跨项目样式：${styleId}`);
+
+    return this.gate.runTracked(async () => {
+      const { stored } = await this.loadOrCreateLocked(now);
+      const curContent = (await this.siteContentStore.getWorkspace(now)).record;
+      const mergedStyle: SiteStyleOverrides = {
+        ...preset.styleOverrides,
+        // 若本项目锁定了用色，保留本项目现有配色
+        customPalette: stored.value.fieldLocks.lockPalette
+          ? curContent.styleOverrides.customPalette
+          : preset.styleOverrides.customPalette,
+      };
+      const contentWorkspace = await this.siteContentStore.setLayoutAndActions(
+        {
+          ...(preset.preferredLayoutVariant ? { layoutVariant: preset.preferredLayoutVariant } : {}),
+          styleOverrides: mergedStyle,
+        },
+        now,
+      );
+      return {
+        view: await this.buildViewFromStored(stored, cat, now),
+        contentWorkspace,
+      };
+    });
+  }
+
+  /**
+   * APP-26：试升级已固定版本的灵感资源；若新版本许可变更、对比度退化或不兼容，自动回滚并保留原可用样式。
+   */
+  async trialUpgradePinnedResource(
+    opts: {
+      candidateId: string;
+      newVersion: string;
+      newCodeLicense: string;
+      newStylePatch?: Partial<SiteStyleOverrides>;
+      simulateIncompatibleBreakingChange?: boolean;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{
+    upgraded: boolean;
+    failureReason: string | null;
+    binding: PinnedResourceBinding;
+    view: ProjectInspirationView;
+    contentWorkspace: SiteContentWorkspaceView;
+  }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    return this.gate.runTracked(async () => {
+      const { store, stored } = await this.loadOrCreateLocked(now);
+      const cur = stored.value;
+      const existing = cur.pinnedResources.find((p) => p.candidateId === opts.candidateId);
+      if (!existing) {
+        throw new Error(`当前项目尚未固定采用资源：${opts.candidateId}`);
+      }
+
+      const evaluated = evaluatePinnedResourceUpgrade({
+        binding: existing,
+        newVersion: opts.newVersion,
+        newCodeLicense: opts.newCodeLicense,
+        newStylePatch: opts.newStylePatch,
+        simulateIncompatibleBreakingChange: opts.simulateIncompatibleBreakingChange,
+      });
+
+      const contentWorkspace = await this.siteContentStore.setLayoutAndActions(
+        {
+          styleOverrides: evaluated.effectiveStyle,
+        },
+        now,
+      );
+
+      const saved = await this.commitLocked(
+        store,
+        stored.revision,
+        {
+          ...cur,
+          pinnedResources: cur.pinnedResources.map((p) =>
+            p.candidateId === opts.candidateId ? evaluated.updatedBinding : p,
+          ),
+          updatedAt: now.toISOString(),
+        },
+        evaluated.ok ? 'project_inspiration_upgrade_ok' : 'project_inspiration_upgrade_rollback',
+      );
+      return {
+        upgraded: evaluated.ok,
+        failureReason: evaluated.failureReason,
+        binding: evaluated.updatedBinding,
+        view: await this.buildViewFromStored(saved, cat, now),
+        contentWorkspace,
+      };
+    });
+  }
+
+  async executeProjectMutation(
+    rawInput: unknown,
+    now: Date = new Date(),
+  ): Promise<{
+    view: ProjectInspirationView;
+    trial?: DigestTrialRecord;
+    trials?: DigestTrialRecord[];
+    fragment?: SerendipityFragment;
+    savedPreset?: CrossProjectStylePreset;
+    upgradeOutcome?: { upgraded: boolean; failureReason: string | null };
+    contentWorkspace?: SiteContentWorkspaceView;
+  }> {
+    if (!rawInput || typeof rawInput !== 'object') {
+      throw new Error('无效的项目灵感操作指令。');
+    }
+    const obj = rawInput as Record<string, unknown>;
+    const action = typeof obj.action === 'string' ? obj.action : '';
+    const cat = InspirationCategorySchema.safeParse(obj.category).success
+      ? (obj.category as InspirationCategory)
+      : 'service_pricing';
+
+    switch (action) {
+      case 'set_field_locks': {
+        const view = await this.setFieldLocks(
+          {
+            ...(typeof obj.lockTitle === 'boolean' ? { lockTitle: obj.lockTitle } : {}),
+            ...(typeof obj.lockBody === 'boolean' ? { lockBody: obj.lockBody } : {}),
+            ...(typeof obj.lockPhotos === 'boolean' ? { lockPhotos: obj.lockPhotos } : {}),
+            ...(typeof obj.lockPalette === 'boolean' ? { lockPalette: obj.lockPalette } : {}),
+          },
+          cat,
+          now,
+        );
+        return { view };
+      }
+      case 'save_preference': {
+        const dimension: AestheticDimension =
+          obj.dimension === 'palette' ||
+          obj.dimension === 'typography' ||
+          obj.dimension === 'layout' ||
+          obj.dimension === 'motion'
+            ? obj.dimension
+            : 'spacing';
+        const polarity = obj.polarity === 'exclude' ? 'exclude' : 'like';
+        const scope: PreferenceScope =
+          obj.scope === 'this_time' || obj.scope === 'all_projects' ? obj.scope : 'this_project';
+        const view = await this.savePreference(
+          {
+            candidateId: typeof obj.candidateId === 'string' ? obj.candidateId : null,
+            dimension,
+            polarity,
+            desiredValueHint: typeof obj.desiredValueHint === 'string' ? obj.desiredValueHint : '',
+            userQuote: String(obj.userQuote ?? ''),
+            scope,
+            category: cat,
+          },
+          now,
+        );
+        return { view };
+      }
+      case 'delete_preference': {
+        const view = await this.deletePreference(String(obj.preferenceId ?? ''), cat, now);
+        return { view };
+      }
+      case 'reset_preferences': {
+        const view = await this.resetProjectPreferences(
+          { alsoClearGlobal: obj.alsoClearGlobal === true, category: cat },
+          now,
+        );
+        return { view };
+      }
+      case 'run_principle_digest': {
+        const res = await this.runPrincipleDigest(
+          {
+            candidateId: typeof obj.candidateId === 'string' ? obj.candidateId : null,
+            principleText: typeof obj.principleText === 'string' ? obj.principleText : undefined,
+            targetScope:
+              obj.targetScope === 'hero' ||
+              obj.targetScope === 'content_list' ||
+              obj.targetScope === 'pricing' ||
+              obj.targetScope === 'hotspot_showcase'
+                ? obj.targetScope
+                : 'whole_site',
+            category: cat,
+          },
+          now,
+        );
+        return { view: res.view, trial: res.trial };
+      }
+      case 'run_image_region_digest': {
+        const cropBox =
+          obj.cropBox && typeof obj.cropBox === 'object'
+            ? ImageCropBoxSchema.parse(obj.cropBox)
+            : undefined;
+        const selectedDimension = obj.selectedDimension === 'palette' ? 'palette' : 'spacing';
+        const res = await this.runImageRegionDigest(
+          {
+            candidateId: String(obj.candidateId ?? ''),
+            ...(cropBox ? { cropBox } : {}),
+            selectedDimension,
+            category: cat,
+          },
+          now,
+        );
+        return { view: res.view, trial: res.trial };
+      }
+      case 'run_approved_tool_audit': {
+        const res = await this.runApprovedToolAudit(
+          {
+            candidateId: typeof obj.candidateId === 'string' ? obj.candidateId : null,
+            category: cat,
+          },
+          now,
+        );
+        return { view: res.view, trial: res.trial };
+      }
+      case 'generate_just_change_one': {
+        const res = await this.generateJustChangeOneVariants(cat, now);
+        return { view: res.view, trials: res.trials };
+      }
+      case 'run_mix_and_match': {
+        const res = await this.runMixAndMatchTrial(
+          {
+            spacingCandidateId:
+              typeof obj.spacingCandidateId === 'string' ? obj.spacingCandidateId : null,
+            paletteCandidateId:
+              typeof obj.paletteCandidateId === 'string' ? obj.paletteCandidateId : null,
+            ...(obj.layoutVariantOverride === 'content_first' ||
+            obj.layoutVariantOverride === 'action_first'
+              ? { layoutVariantOverride: obj.layoutVariantOverride }
+              : {}),
+            category: cat,
+          },
+          now,
+        );
+        return { view: res.view, trial: res.trial };
+      }
+      case 'apply_trial': {
+        const res = await this.applyTrialToSite(String(obj.trialId ?? ''), cat, now);
+        return { view: res.view, contentWorkspace: res.contentWorkspace };
+      }
+      case 'undo_trial': {
+        const res = await this.undoAppliedTrial(String(obj.trialId ?? ''), cat, now);
+        return { view: res.view, contentWorkspace: res.contentWorkspace };
+      }
+      case 'save_serendipity_fragment': {
+        const dimension: AestheticDimension =
+          obj.dimension === 'palette' ||
+          obj.dimension === 'typography' ||
+          obj.dimension === 'layout' ||
+          obj.dimension === 'motion'
+            ? obj.dimension
+            : 'spacing';
+        const res = await this.saveSerendipityFragment(
+          {
+            trialId: String(obj.trialId ?? ''),
+            dimension,
+            ...(typeof obj.label === 'string' ? { label: obj.label } : {}),
+            category: cat,
+          },
+          now,
+        );
+        return { view: res.view, fragment: res.fragment };
+      }
+      case 'promote_style_to_global': {
+        const res = await this.promoteCurrentStyleToGlobal(
+          {
+            name: String(obj.styleName ?? ''),
+            ...(Array.isArray(obj.tags) ? { tags: obj.tags.map(String) } : {}),
+            ...(typeof obj.whyChosen === 'string' ? { whyChosen: obj.whyChosen } : {}),
+            ...(typeof obj.notSuitableFor === 'string' ? { notSuitableFor: obj.notSuitableFor } : {}),
+            category: cat,
+          },
+          now,
+        );
+        return { view: res.view, savedPreset: res.preset };
+      }
+      case 'apply_cross_project_style': {
+        const res = await this.applyCrossProjectStyleToProject(String(obj.styleId ?? ''), cat, now);
+        return { view: res.view, contentWorkspace: res.contentWorkspace };
+      }
+      case 'trial_upgrade_pinned_resource': {
+        const res = await this.trialUpgradePinnedResource(
+          {
+            candidateId: String(obj.candidateId ?? ''),
+            newVersion: String(obj.newVersion ?? '2.0.0'),
+            newCodeLicense: String(obj.newCodeLicense ?? 'MIT'),
+            simulateIncompatibleBreakingChange: obj.simulateIncompatibleBreakingChange === true,
+            category: cat,
+          },
+          now,
+        );
+        return {
+          view: res.view,
+          contentWorkspace: res.contentWorkspace,
+          upgradeOutcome: { upgraded: res.upgraded, failureReason: res.failureReason },
+        };
+      }
+      default:
+        throw new Error(`不支持的项目灵感操作：${action}`);
+    }
+  }
+}

@@ -16,6 +16,7 @@ import { DemoDiffCard, formatShortSha } from './DemoDiffCard.js';
 import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
 import { ContentManagerPanel } from './novice/ContentManagerPanel.js';
 import { DemoAnnotationSection } from './novice/DemoAnnotationSection.js';
+import { InspirationDrawer, type InspirationTargetPart } from './novice/InspirationDrawer.js';
 
 export type PreviewViewportMode = 'desktop' | 'mobile';
 
@@ -177,6 +178,8 @@ export function NoviceDemoPage({
   const [activeAction, setActiveAction] = useState<DemoActiveAction>('idle');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [inspOpen, setInspOpen] = useState(false);
+  const [inspTargetPart, setInspTargetPart] = useState<InspirationTargetPart>('whole_site');
   const [publishNotice, setPublishNotice] = useState<string | null>(null);
 
   const [viewport, setViewport] = useState<PreviewViewportMode>('desktop');
@@ -778,10 +781,51 @@ export function NoviceDemoPage({
           <ContentManagerPanel
             projectId={effectiveProjectId}
             defaultTab="items"
+            onOpenInspiration={() => {
+              setInspTargetPart('whole_site');
+              setInspOpen(true);
+            }}
             onContentChanged={() => {
               setNotice('经营资料已保存。点击上方「刷新站点内容预览」即可将最新图文与价格写入页面并更新预览。');
             }}
           />
+
+          <section
+            className="box row sb"
+            data-testid="demo-block-feel-bar"
+            style={{ background: 'var(--color-surface-subtle)', flexWrap: 'wrap', gap: '8px' }}
+          >
+            <div>
+              <strong>想给某个区块「换个感觉」？</strong>
+              <span className="muted" style={{ marginLeft: '8px' }}>
+                直接以所选部位为范围打开灵感试排，不动你的标题、正文和照片。
+              </span>
+            </div>
+            <div className="row" style={{ flexWrap: 'wrap' }}>
+              {(
+                [
+                  ['hero', '首屏换个感觉'],
+                  ['content_list', '图文列表换个感觉'],
+                  ['pricing', '价目区换个感觉'],
+                  ['whole_site', '整站换个感觉'],
+                ] as const
+              ).map(([part, btnText]) => (
+                <button
+                  key={part}
+                  type="button"
+                  className="secondary"
+                  data-testid={`demo-feel-btn-${part}`}
+                  disabled={busy}
+                  onClick={() => {
+                    setInspTargetPart(part);
+                    setInspOpen(true);
+                  }}
+                >
+                  {btnText}
+                </button>
+              ))}
+            </div>
+          </section>
 
           {/* 2. 受控回环预览与点选批注（Pin & Edit） */}
           {state.initialized && (
@@ -1017,6 +1061,16 @@ export function NoviceDemoPage({
           )}
         </div>
       )}
+
+      <InspirationDrawer
+        open={inspOpen}
+        projectId={effectiveProjectId}
+        initialTargetPart={inspTargetPart}
+        onClose={() => setInspOpen(false)}
+        onAppliedToProject={() => {
+          setNotice('已应用灵感试排效果。点击「刷新站点内容预览」即可在画布中查看更新后的页面。');
+        }}
+      />
     </main>
   );
 }
