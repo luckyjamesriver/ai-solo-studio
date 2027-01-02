@@ -154,14 +154,14 @@ export class ProviderProfileStore {
   }
 
   async listProfiles(): Promise<ProviderProfileView[]> {
-    const [profiles, secrets, vaultAvail] = await Promise.all([
+    const [profiles, secrets] = await Promise.all([
       this.readProfilesMap(),
       this.readSecretsMap(),
-      this.vault.isAvailable(),
     ]);
-    return Object.values(profiles)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map((p) => {
+    const entries = Object.values(profiles).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const anyNeedsVault = entries.some((p) => p.hasSecret || p.requiresKey);
+    const vaultAvail = anyNeedsVault ? await this.vault.isAvailable() : { ok: true };
+    return entries.map((p) => {
         const preset = findProviderPreset(p.presetId)!;
         const cipherPresent = !!secrets[p.id];
         const configured = p.hasSecret ? cipherPresent : !p.requiresKey;

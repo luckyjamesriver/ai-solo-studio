@@ -34,6 +34,7 @@ export interface NoviceSetupPageProps {
   notice?: string | null;
   onRefresh: () => Promise<void> | void;
   onStartWizard?: () => void;
+  onCreateBlankSite?: () => void;
   onSwitchToPro: () => void;
   onOpenAdvancedSettings: () => void;
   onSaveAndTestProvider: (input: {
@@ -165,6 +166,7 @@ export function NoviceSetupPage({
   notice = null,
   onRefresh,
   onStartWizard,
+  onCreateBlankSite,
   onSwitchToPro,
   onOpenAdvancedSettings,
   onSaveAndTestProvider,
@@ -291,16 +293,75 @@ export function NoviceSetupPage({
                   : '还需完成以下准备'}
             </strong>
           </div>
-          {onStartWizard && (
-            <button
-              type="button"
-              data-testid="novice-start-wizard"
-              onClick={onStartWizard}
-            >
-              下一步：开始填写建站需求
-            </button>
-          )}
+          <div className="row">
+            {onCreateBlankSite && (
+              <button
+                type="button"
+                className={isReady ? 'secondary' : ''}
+                data-testid="novice-create-blank-site"
+                onClick={onCreateBlankSite}
+              >
+                离线直接建一个新站
+              </button>
+            )}
+            {onStartWizard && (
+              <button
+                type="button"
+                className={!isReady && onCreateBlankSite ? 'secondary' : ''}
+                data-testid="novice-start-wizard"
+                onClick={onStartWizard}
+              >
+                下一步：开始填写建站需求
+              </button>
+            )}
+          </div>
         </div>
+        {summary?.capabilityMatrix && (
+          <div className="stack-tight" data-testid="novice-capability-matrix" style={{ marginTop: '10px' }}>
+            <strong>按使用阶段分开报告（无需先配齐全部服务）：</strong>
+            <div className="stack-tight">
+              <div className="item" data-testid="novice-cap-create">
+                <div className="grow">
+                  <strong>{summary.capabilityMatrix.createProject.whenNeededLabel} · {summary.capabilityMatrix.createProject.title}</strong>
+                  <div className="muted">{summary.capabilityMatrix.createProject.whatWorksNow}</div>
+                  {summary.capabilityMatrix.createProject.missingImpact && (
+                    <div className="error">{summary.capabilityMatrix.createProject.missingImpact}</div>
+                  )}
+                </div>
+                <span className={summary.capabilityMatrix.createProject.ready ? 'tag ok' : 'tag warn'}>
+                  {summary.capabilityMatrix.createProject.statusLabel}
+                </span>
+              </div>
+              <div className="item" data-testid="novice-cap-ai-text">
+                <div className="grow">
+                  <strong>{summary.capabilityMatrix.aiText.whenNeededLabel} · {summary.capabilityMatrix.aiText.title}</strong>
+                  <div className="muted">{summary.capabilityMatrix.aiText.whatWorksNow}</div>
+                </div>
+                <span className={summary.capabilityMatrix.aiText.ready ? 'tag ok' : 'tag'}>
+                  {summary.capabilityMatrix.aiText.statusLabel}
+                </span>
+              </div>
+              <div className="item" data-testid="novice-cap-ai-vision">
+                <div className="grow">
+                  <strong>{summary.capabilityMatrix.aiVision.whenNeededLabel} · {summary.capabilityMatrix.aiVision.title}</strong>
+                  <div className="muted">{summary.capabilityMatrix.aiVision.whatWorksNow}</div>
+                </div>
+                <span className={summary.capabilityMatrix.aiVision.ready ? 'tag ok' : 'tag'}>
+                  {summary.capabilityMatrix.aiVision.statusLabel}
+                </span>
+              </div>
+              <div className="item" data-testid="novice-cap-online-publish">
+                <div className="grow">
+                  <strong>{summary.capabilityMatrix.onlinePublish.whenNeededLabel} · {summary.capabilityMatrix.onlinePublish.title}</strong>
+                  <div className="muted">{summary.capabilityMatrix.onlinePublish.whatWorksNow}</div>
+                </div>
+                <span className={summary.capabilityMatrix.onlinePublish.ready ? 'tag ok' : 'tag'}>
+                  {summary.capabilityMatrix.onlinePublish.statusLabel}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
         {summary && summary.guidance.length > 0 && (
           <ul className="novice-guidance-list">
             {summary.guidance.map((tip) => (

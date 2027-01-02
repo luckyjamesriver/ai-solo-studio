@@ -98,6 +98,8 @@ export interface StartOptions {
   /** 任务 worktree 的绝对路径；执行体只能在此目录内工作 */
   cwd: string;
   prompt: string;
+  /** 可选只读图片附件（Data URL 内存注入，供内置只读思考/识图回合使用） */
+  images?: readonly { mimeType: string; base64Data: string }[];
   model?: string;
   timeoutMs?: number;
   /** 授予的能力；缺省为最小权限 */

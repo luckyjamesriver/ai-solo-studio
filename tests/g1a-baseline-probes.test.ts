@@ -759,12 +759,12 @@ describe('G1A 回归探针 4 · src/main/index.ts 与 scripts/smoke.mjs 静态�
     expect(ctlSrc).toContain('this.o.getVerifiedExecutors({ strict: true })');
   });
 
-  it('scripts/smoke.mjs EXPECTED_API 含 confirmScopeChange、N1A、N2A、N3A 与 N4A 新增接口（98 项严格字母序）并保留异常退出断言', async () => {
+  it('scripts/smoke.mjs EXPECTED_API 含 confirmScopeChange、N1A..N4A 与 V3 阶段 A 新增接口（107 项严格字母序）并保留异常退出断言', async () => {
     const smokeSrc = await fs.readFile(path.join(process.cwd(), 'scripts/smoke.mjs'), 'utf8');
     const match = smokeSrc.match(/const EXPECTED_API = (\[[^\]]+\]);/);
     expect(match).not.toBeNull();
     const apiList = JSON.parse(match![1]!.replace(/'/g, '"')) as string[];
-    expect(apiList).toHaveLength(98);
+    expect(apiList).toHaveLength(107);
     expect(apiList).toContain('confirmScopeChange');
     expect(apiList).toContain('getNoviceEnvSummary');
     expect(apiList).toContain('getBudgetGuard');
@@ -792,6 +792,15 @@ describe('G1A 回归探针 4 · src/main/index.ts 与 scripts/smoke.mjs 静态�
     expect(apiList).toContain('publishExportStaticZip');
     expect(apiList).toContain('publishDeployCloudflare');
     expect(apiList).toContain('publishRollback');
+    expect(apiList).toContain('createBlankProject');
+    expect(apiList).toContain('listResumeCards');
+    expect(apiList).toContain('saveProjectSession');
+    expect(apiList).toContain('siteGetWorkspace');
+    expect(apiList).toContain('siteMutateContent');
+    expect(apiList).toContain('inspirationGetGlobal');
+    expect(apiList).toContain('inspirationMutateGlobal');
+    expect(apiList).toContain('inspirationGetProject');
+    expect(apiList).toContain('inspirationMutateProject');
     expect(apiList).toEqual([...apiList].sort());
     expect(smokeSrc).toContain('r.code !== 0 || r.signal !== null');
   });

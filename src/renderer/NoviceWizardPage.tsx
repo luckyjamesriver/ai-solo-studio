@@ -15,6 +15,8 @@ import {
   type SiteType,
 } from './api.js';
 import { BusinessPlanCard } from './BusinessPlanCard.js';
+import { ContentManagerPanel } from './novice/ContentManagerPanel.js';
+import { InspirationDrawer } from './novice/InspirationDrawer.js';
 import {
   WizardStep1Panel,
   WizardStep2Panel,
@@ -69,6 +71,7 @@ export interface NoviceWizardPageProps {
   initialTemplates?: readonly NoviceTemplate[];
   onSelectProject: (projectId: string) => void;
   onChooseProject: () => void;
+  onCreateBlankProject?: () => void;
   onOpenProjectBoard?: (projectId: string) => void;
   onOpenDemoStudio?: (projectId: string) => void;
   onBackToSetup?: () => void;
@@ -165,6 +168,7 @@ export function NoviceWizardPage({
   initialTemplates,
   onSelectProject,
   onChooseProject,
+  onCreateBlankProject,
   onOpenProjectBoard,
   onOpenDemoStudio,
   onBackToSetup,
@@ -184,6 +188,7 @@ export function NoviceWizardPage({
   const [freezing, setFreezing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [inspirationOpen, setInspirationOpen] = useState(false);
 
   // Step 1 本地表单态
   const [siteName, setSiteName] = useState('');
@@ -642,8 +647,18 @@ export function NoviceWizardPage({
             需求向导草稿和冻结后的规格文档（<code>docs/requirements/spec.v1.0.json</code> 与 <code>.md</code>）都会安全保存在你选定的项目文件夹中。
           </p>
           <div className="row" style={{ marginTop: '12px' }}>
+            {onCreateBlankProject && (
+              <button
+                type="button"
+                data-testid="wizard-create-blank-project"
+                onClick={() => requestLeave(onCreateBlankProject)}
+              >
+                新建空白网站项目
+              </button>
+            )}
             <button
               type="button"
+              className={onCreateBlankProject ? 'secondary' : ''}
               data-testid="wizard-choose-project"
               onClick={() => requestLeave(onChooseProject)}
             >
@@ -653,6 +668,27 @@ export function NoviceWizardPage({
         </section>
       ) : (
         <>
+          <ContentManagerPanel
+            projectId={effectiveProjectId}
+            onOpenInspiration={() => setInspirationOpen(true)}
+            onBriefSynced={() => {
+              if (typeof window === 'undefined' || !window.studio || typeof studio().getRequirementDraft !== 'function') {
+                return;
+              }
+              const seq = ++draftSeqRef.current;
+              studio()
+                .getRequirementDraft(effectiveProjectId)
+                .then((loaded) => {
+                  if (!mountedRef.current || draftSeqRef.current !== seq) return;
+                  setView(loaded);
+                  syncFormFromDraft(loaded.draft);
+                })
+                .catch((e: Error) => {
+                  if (mountedRef.current && draftSeqRef.current === seq) setError(e.message);
+                });
+            }}
+          />
+
           <nav className="wizard-stepper" data-testid="wizard-stepper" aria-label="需求向导进度">
             {WIZARD_STEPS.map((item) => {
               const isCurrent = item.step === step;
@@ -856,6 +892,15 @@ export function NoviceWizardPage({
           )}
         </>
       )}
+
+      <InspirationDrawer
+        open={inspirationOpen}
+        projectId={effectiveProjectId}
+        onClose={() => setInspirationOpen(false)}
+        onAppliedToProject={() => {
+          setNotice('已将灵感试排参数写入本项目样式记录。');
+        }}
+      />
     </main>
   );
 }

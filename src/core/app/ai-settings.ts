@@ -1,3 +1,4 @@
+import { supportsVisionRecognition } from '../env/runtime-tiers.js';
 import type { ApiProviderPreset } from '../executor/api/catalog.js';
 import { isSubscriptionCliId, type SubscriptionCliId } from '../executor/cli/subscriptions.js';
 import type { StandaloneSandboxStatus } from '../executor/sandbox/index.js';
@@ -54,6 +55,17 @@ export interface ProjectAiRolesConfig {
   chief: ChiefRoleChoice;
   reviewer: ReviewerRoleChoice;
 }
+
+export interface ExplicitChiefSelection {
+  /** 用户是否已主动在当前项目或全局设置中持久化保存了首席通道（严格区分于未保存时的系统默认 'codex'） */
+  explicitlySaved: boolean;
+  source: 'project' | 'global' | 'none';
+  chief: ChiefRoleChoice;
+}
+
+export type AuthorizedVisionChannelDecision =
+  | { kind: 'api'; profileId: string }
+  | { kind: 'codex' };
 
 export interface EffectiveRolesResult {
   source: 'project' | 'global';
@@ -191,6 +203,44 @@ export class AiSettingsStore {
     return {
       chief: parseChief(raw.chief, true),
       reviewer: parseReviewer(raw.reviewer, true),
+    };
+  }
+
+  /**
+   * APP-47：查询用户是否真正主动保存过项目级或全局首席通道选择。
+   * 当持久化记录不存在时严格返回 `{ explicitlySaved: false, source: 'none', chief: 'unset' }`，
+   * 绝不把系统默认 `DEFAULT_GLOBAL_AI_ROLES.chief === 'codex'` 冒充为用户显式选择的图片外发通道。
+   */
+  async getExplicitChiefSelection(projectRoot?: string): Promise<ExplicitChiefSelection> {
+    if (projectRoot) {
+      const rawProj = await this.app.read(PROJECT_ROLES_RECORD_ID);
+      const projects = rawProj?.projects;
+      if (projects && typeof projects === 'object' && !Array.isArray(projects)) {
+        const hit = (projects as Record<string, unknown>)[projectRoot];
+        if (hit && typeof hit === 'object' && !Array.isArray(hit)) {
+          const entry = hit as Record<string, unknown>;
+          if (entry.mode === 'custom') {
+            return {
+              explicitlySaved: true,
+              source: 'project',
+              chief: isConcreteChannelId(entry.chief) ? entry.chief : 'unset',
+            };
+          }
+        }
+      }
+    }
+    const rawGlobal = await this.app.read(GLOBAL_ROLES_RECORD_ID);
+    if (!rawGlobal) {
+      return {
+        explicitlySaved: false,
+        source: 'none',
+        chief: 'unset',
+      };
+    }
+    return {
+      explicitlySaved: true,
+      source: 'global',
+      chief: isConcreteChannelId(rawGlobal.chief) ? rawGlobal.chief : 'unset',
     };
   }
 
@@ -652,4 +702,89 @@ export function buildVerifiedExecutorOptions(
   subscriptions: SubscriptionCliView[] = [],
 ): VerifiedAiChannel[] {
   return buildVerifiedAiChannels(codexAvailable, profiles, subscriptions).filter((c) => c.canExecute);
+}
+
+/**
+ * APP-47 / M08：图片多模态识图通道显式选择与可用性裁决（唯一事实源）：
+ * - 必须使用用户明确选择并已通过连接测试验证的通道；
+ * - 严禁在从未保存首席设置、首席为 unset、或已配置 API 不可用（`available === false`）时隐式回退默认 Codex 或其他未选通道；
+ * - 已选或唯一已测通的纯文本 API 继续返回 M08 纯文本不支持识图提示。
+ */
+export function resolveAuthorizedVisionChannel(opts: {
+  profiles: readonly ProviderProfileView[];
+  explicitChief: ExplicitChiefSelection;
+  codexAvailable: boolean;
+}): AuthorizedVisionChannelDecision {
+  const configuredProfiles = opts.profiles.filter((p) => p.configured !== false);
+
+  if (opts.explicitChief.explicitlySaved) {
+    const choice = opts.explicitChief.chief;
+    if (choice === 'unset') {
+      throw new Error(
+        '当前首席 AI 通道为「未设置」，无法发起图片识别。请先在「设置 → AI 与角色」明确选择并验证支持识图的多模态通道后再试。',
+      );
+    }
+    if (choice.startsWith('api:')) {
+      const profileId = choice.slice(4);
+      const hit = configuredProfiles.find((p) => p.id === profileId);
+      if (!hit) {
+        throw new Error(
+          '当前已选定的 API 识图通道不存在或已被移除，系统禁止隐式回退到其他未选通道；请在「设置 → AI 与角色」重新选择并保存。',
+        );
+      }
+      if (!hit.available) {
+        throw new Error(
+          `当前已选定的模型通道「${hit.label}（${hit.model}）」连接不可用或尚未通过连接测试，系统禁止隐式回退到默认 Codex 或其他通道；请先修复连接或主动切换其他可用识图通道。`,
+        );
+      }
+      if (!supportsVisionRecognition(hit.presetId, hit.model)) {
+        throw new Error(
+          `当前已连接的模型「${hit.label}（${hit.model}）」仅支持文字生成，不支持图片多模态识别（Vision）。请在「设置 → AI 与角色」连接支持识图的多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet）后再试，系统不会将照片发往纯文本接口或伪造识图结果。`,
+        );
+      }
+      return { kind: 'api', profileId: hit.id };
+    }
+    if (choice === 'codex') {
+      if (!opts.codexAvailable) {
+        throw new Error(
+          '你选定的 Codex（本机）通道当前未就绪或未登录，系统禁止隐式回退到其他未选通道；请先完成 Codex 登录或主动切换其他可用多模态模型。',
+        );
+      }
+      return { kind: 'codex' };
+    }
+    throw new Error(
+      '当前选定的本机订阅 CLI 通道不支持受控结构化图片识别，请在「设置 → AI 与角色」主动切换支持识图的多模态 API 模型或已就绪的 Codex 通道。',
+    );
+  }
+
+  // 用户尚未保存首席角色记录（explicitlySaved === false）：绝不隐式回退默认 Codex！
+  const unavailableApi = configuredProfiles.find((p) => !p.available);
+  if (unavailableApi) {
+    throw new Error(
+      `已配置的模型通道「${unavailableApi.label}（${unavailableApi.model}）」当前连接不可用或未通过连接测试，系统禁止隐式回退默认 Codex 或其他未选通道；请先在「设置 → AI 与角色」修复连接或明确选定可用识图通道并保存。`,
+    );
+  }
+
+  const visionReady = configuredProfiles.filter(
+    (p) => p.available && supportsVisionRecognition(p.presetId, p.model),
+  );
+  if (visionReady.length === 1) {
+    return { kind: 'api', profileId: visionReady[0]!.id };
+  }
+  if (visionReady.length > 1) {
+    throw new Error(
+      '检测到多个可用的多模态 API 通道，请先在「设置 → AI 与角色」明确选定要用于识图的首席通道并保存，系统不会自动猜测通道。',
+    );
+  }
+
+  const textOnly = configuredProfiles.find((p) => p.available);
+  if (textOnly) {
+    throw new Error(
+      `当前已连接的模型「${textOnly.label}（${textOnly.model}）」仅支持文字生成，不支持图片多模态识别（Vision）。请在「设置 → AI 与角色」连接支持识图的多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet）后再试，系统不会将照片发往纯文本接口或伪造识图结果。`,
+    );
+  }
+
+  throw new Error(
+    '当前尚未明确选择图片多模态识别（Vision）通道。请在「设置 → AI 与角色」连接并选定支持识图的多模态模型（或明确保存启用本机 Codex 作为首席通道）后再试，系统禁止在未保存通道选择时隐式调用默认通道。',
+  );
 }

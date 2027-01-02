@@ -104,8 +104,10 @@ export type {
 export type { ApiProtocol, ApiProviderPreset, BuiltinApiProviderId } from '../core/executor/api/catalog.js';
 export type { ProviderProfileView, SaveProviderProfileResult } from '../core/app/provider-profiles.js';
 export type {
+  CapabilityStageSummary,
   CheckState,
   ExternalCliPlatformSupport,
+  NoviceCapabilityMatrix,
   NoviceEnvSummary,
   PreviewPortProbeResult,
   PrimaryChannelSummary,
@@ -117,6 +119,13 @@ export type {
   TypeBSummary,
   TypeCSummary,
 } from '../core/env/runtime-tiers.js';
+export type {
+  ProjectLifecycleState,
+  ProjectResumeCardView,
+  ProjectResumeScreen,
+  ProjectSessionPatch,
+  ProjectSessionRecord,
+} from '../core/app/project-sessions.js';
 export type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
 export type { EntryMode, EntryModeState } from '../core/novice/entry-mode.js';
 export type {
@@ -255,6 +264,11 @@ import type { CloseProjectResult, OpenProjectSummary, WorkbenchView } from '../c
 import type { TaskView } from '../core/app/task-view.js';
 import type { NoviceEnvSummary } from '../core/env/runtime-tiers.js';
 import type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
+import type {
+  ProjectResumeCardView,
+  ProjectSessionPatch,
+  ProjectSessionRecord,
+} from '../core/app/project-sessions.js';
 import type { EntryMode } from '../core/novice/entry-mode.js';
 import type { NoviceTemplate } from '../core/novice/template-catalog.js';
 import type { RequirementDraftPatch } from '../core/novice/requirements-schema.js';
@@ -290,6 +304,32 @@ import type {
   PublishPreflightResult,
   PublishRollbackResult,
 } from '../core/novice/publish-store.js';
+import type {
+  SiteContentMutationOutcome,
+  SiteContentWorkspaceView,
+} from '../core/novice/content-store.js';
+import type {
+  GlobalInspirationView,
+  ProjectInspirationView,
+  TrialAuditFindingsPageResult,
+} from '../core/novice/inspiration-store.js';
+import type {
+  CrossProjectStylePreset,
+  DigestTrialRecord,
+  InspirationCategory,
+  SerendipityFragment,
+  ToolAuditFinding,
+} from '../core/novice/inspiration-schema.js';
+
+export type {
+  GlobalInspirationView,
+  InspirationCategory,
+  ProjectInspirationView,
+  SiteContentMutationOutcome,
+  SiteContentWorkspaceView,
+  ToolAuditFinding,
+  TrialAuditFindingsPageResult,
+};
 /** 计划表单：只有文字、模式与布尔值，没有任何路径 */
 export interface PlanInput { goal: string; criteria: string[]; mode: 'standard' | 'full_trust'; network: boolean }
 export interface RequirementEditInput { id?: string; text: string }
@@ -349,6 +389,41 @@ interface StudioApi {
   getRequirementDraft(projectId: string): Promise<RequirementDraftView>;
   saveRequirementDraft(projectId: string, patch: RequirementDraftPatch): Promise<RequirementDraftView>;
   freezeRequirementSpec(projectId: string): Promise<FreezeRequirementResult>;
+  siteGetWorkspace(projectId: string): Promise<SiteContentWorkspaceView>;
+  siteMutateContent(projectId: string, input: Record<string, unknown>): Promise<SiteContentMutationOutcome>;
+  inspirationGetGlobal(category?: InspirationCategory): Promise<GlobalInspirationView>;
+  inspirationMutateGlobal(input: Record<string, unknown>): Promise<{
+    view: GlobalInspirationView;
+    cancelled?: boolean;
+    addedIds?: string[];
+    mergedDuplicateIds?: string[];
+    explicitIds?: string[];
+    ambiguousIds?: string[];
+    extendedIds?: string[];
+    restrictedCandidateId?: string | null;
+    savedPreset?: CrossProjectStylePreset;
+  }>;
+  inspirationGetProject(projectId: string, category?: InspirationCategory): Promise<ProjectInspirationView>;
+  inspirationMutateProject(projectId: string, input: Record<string, unknown>): Promise<{
+    view?: ProjectInspirationView;
+    trial?: DigestTrialRecord;
+    trials?: DigestTrialRecord[];
+    auditFindingsPage?: TrialAuditFindingsPageResult;
+    fragment?: SerendipityFragment;
+    savedPreset?: CrossProjectStylePreset;
+    upgradeOutcome?: {
+      upgraded: boolean;
+      checkStatus:
+        | 'no_update_available'
+        | 'rechecked_unchanged'
+        | 'unverified_version'
+        | 'update_detected_pending'
+        | 'succeeded'
+        | 'rolled_back_on_failure';
+      failureReason: string | null;
+    };
+    contentWorkspace?: SiteContentWorkspaceView;
+  }>;
   demoGetState(projectId: string): Promise<NoviceDemoStateView>;
   demoBootstrap(projectId: string, input?: DemoBootstrapInput): Promise<NoviceDemoStateView>;
   demoStartPreview(projectId: string): Promise<DemoPreviewView>;
@@ -368,6 +443,9 @@ interface StudioApi {
   publishRollback(projectId: string, input: PublishRollbackInput): Promise<PublishRollbackResult>;
   getBudgetGuard(): Promise<BudgetGuardStatus>;
   saveBudgetGuard(input: BudgetGuardPatch): Promise<BudgetGuardStatus>;
+  createBlankProject(): Promise<OpenResult>;
+  listResumeCards(): Promise<ProjectResumeCardView[]>;
+  saveProjectSession(id: string, input: ProjectSessionPatch): Promise<ProjectSessionRecord>;
   chooseProject(): Promise<OpenResult>;
   recentProjects(): Promise<RecentProject[]>;
   openRecent(id: string): Promise<OpenResult>;

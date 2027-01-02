@@ -10,6 +10,7 @@ import { Disclosure, SettingsPage, type SettingsTab } from './SettingsPage.js';
 import { Sidebar, type SidebarActive } from './Sidebar.js';
 import { TaskPage } from './TaskPage.js';
 import { Workbench } from './Workbench.js';
+import { InspirationDrawer } from './novice/InspirationDrawer.js';
 import {
   studio,
   type BudgetGuardPatch,
@@ -20,6 +21,7 @@ import {
   type HealthReport,
   type NoviceEnvSummary,
   type OpenResult,
+  type ProjectResumeCardView,
   type ProjectStatus,
   type RecentProject,
   type TaskView,
@@ -58,10 +60,12 @@ export function App() {
   const [tasksByProject, setTasksByProject] = useState<Record<string, { tasks: TaskView[]; preferredMode: 'standard' | 'full_trust' }>>({});
   const [pendingInit, setPendingInit] = useState<{ name: string; path: string } | null>(null);
   const [recent, setRecent] = useState<RecentProject[]>([]);
+  const [resumeCards, setResumeCards] = useState<ProjectResumeCardView[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [disc, setDisc] = useState<DisclosureState | null>(null);
   const [showDisc, setShowDisc] = useState(false);
+  const [showGlobalInspiration, setShowGlobalInspiration] = useState(false);
   const [aiSettings, setAiSettings] = useState<GlobalAiSettingsView | null>(null);
   const [noviceEnv, setNoviceEnv] = useState<NoviceEnvSummary | null>(null);
   const [noviceRefreshing, setNoviceRefreshing] = useState(false);
@@ -76,6 +80,8 @@ export function App() {
   };
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef<Record<string, number>>({});
+  const projectStatusSeqRef = useRef<Record<string, number>>({});
+  const resumeCardsSeqRef = useRef(0);
   const aiSettingsSeqRef = useRef(0);
   const noviceEnvSeqRef = useRef(0);
   const budgetSeqRef = useRef(0);
@@ -181,6 +187,19 @@ export function App() {
       });
   }, [refreshWorkbench]);
 
+  const refreshResumeCards = useCallback(() => {
+    if (typeof studio().listResumeCards !== 'function') return;
+    const seq = ++resumeCardsSeqRef.current;
+    studio()
+      .listResumeCards()
+      .then((cards) => {
+        if (mountedRef.current && resumeCardsSeqRef.current === seq) {
+          setResumeCards(cards);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+
   const refreshRecent = useCallback(() => {
     studio()
       .recentProjects()
@@ -190,7 +209,8 @@ export function App() {
       .catch((e: Error) => {
         if (mountedRef.current) setError(e.message);
       });
-  }, []);
+    refreshResumeCards();
+  }, [refreshResumeCards]);
 
   const refreshProjectTasks = useCallback((projectId: string, alive?: () => boolean) => {
     const seq = (refreshSeqRef.current[projectId] ?? 0) + 1;
@@ -214,13 +234,19 @@ export function App() {
   }, []);
 
   const loadProjectData = useCallback((projectId: string) => {
+    const seq = (projectStatusSeqRef.current[projectId] ?? 0) + 1;
+    projectStatusSeqRef.current[projectId] = seq;
     studio()
       .projectStatus(projectId)
       .then((status) => {
-        if (mountedRef.current) setProjectsById((prev) => ({ ...prev, [projectId]: status }));
+        if (mountedRef.current && projectStatusSeqRef.current[projectId] === seq) {
+          setProjectsById((prev) => ({ ...prev, [projectId]: status }));
+        }
       })
       .catch((e: Error) => {
-        if (mountedRef.current) setError(e.message);
+        if (mountedRef.current && projectStatusSeqRef.current[projectId] === seq) {
+          setError(e.message);
+        }
       });
     refreshProjectTasks(projectId);
   }, [refreshProjectTasks]);
@@ -231,6 +257,7 @@ export function App() {
     refreshRecent();
     refreshWorkbench();
     refreshAiSettings();
+    void refreshNoviceEnv();
     if (typeof studio().getEntryMode === 'function') {
       const modeSeq = ++entryModeSeqRef.current;
       studio()
@@ -255,7 +282,7 @@ export function App() {
     return () => {
       mountedRef.current = false;
     };
-  }, [refreshEnv, refreshRecent, refreshWorkbench, refreshAiSettings]);
+  }, [refreshEnv, refreshRecent, refreshWorkbench, refreshAiSettings, refreshNoviceEnv]);
 
   const activeProjectId =
     screen.kind === 'project' || screen.kind === 'task'
@@ -301,7 +328,13 @@ export function App() {
 
   const handleOpenResult = (
     p: Promise<OpenResult>,
-    opts?: { openInWizard?: boolean; openInDemo?: boolean; openInPublish?: boolean },
+    opts?: {
+      openInWizard?: boolean;
+      openInDemo?: boolean;
+      openInPublish?: boolean;
+      wizardStep?: WizardStepNumber;
+      restoreEntryMode?: EntryMode;
+    },
   ) =>
     p.then((r) => {
       setError(null);
@@ -310,12 +343,22 @@ export function App() {
         userNavigatedRef.current = true;
         setPendingInit(null);
         setProjectsById((prev) => ({ ...prev, [r.status.id]: r.status }));
+        if (opts?.restoreEntryMode && opts.restoreEntryMode !== entryMode) {
+          setEntryMode(opts.restoreEntryMode);
+          if (typeof studio().setEntryMode === 'function') {
+            void studio().setEntryMode(opts.restoreEntryMode).catch(() => undefined);
+          }
+        }
         if (opts?.openInPublish) {
           setScreen({ kind: 'novice_publish', projectId: r.status.id });
         } else if (opts?.openInDemo) {
           setScreen({ kind: 'novice_demo', projectId: r.status.id });
         } else if (opts?.openInWizard) {
-          setScreen({ kind: 'novice_wizard', projectId: r.status.id });
+          setScreen({
+            kind: 'novice_wizard',
+            projectId: r.status.id,
+            ...(opts.wizardStep !== undefined ? { initialStep: opts.wizardStep } : {}),
+          });
         } else {
           setScreen({ kind: 'project', projectId: r.status.id, tab: 'tasks' });
         }
@@ -334,6 +377,57 @@ export function App() {
         setNotice('你没有同意创建版本记录，所以没有打开这个文件夹。你的文件没有任何改动。');
       }
     }).catch((e: Error) => setError(e.message));
+
+  const handleCreateBlankSite = () => {
+    if (typeof studio().createBlankProject !== 'function') return;
+    void handleOpenResult(studio().createBlankProject(), {
+      openInWizard: true,
+      wizardStep: 1,
+      restoreEntryMode: 'novice',
+    });
+  };
+
+  const handleContinueProjectCard = (card: ProjectResumeCardView) => {
+    if (!card.exists) {
+      void handleOpenResult(studio().chooseProject(), {
+        openInWizard: card.entryMode === 'novice' && card.lastScreen === 'novice_wizard',
+        openInDemo: card.entryMode === 'novice' && card.lastScreen === 'novice_demo',
+        openInPublish: card.entryMode === 'novice' && card.lastScreen === 'novice_publish',
+        restoreEntryMode: card.entryMode,
+      });
+      return;
+    }
+    void handleOpenResult(studio().openRecent(card.projectId), {
+      openInWizard: card.entryMode === 'novice' && card.lastScreen === 'novice_wizard',
+      openInDemo: card.entryMode === 'novice' && card.lastScreen === 'novice_demo',
+      openInPublish: card.entryMode === 'novice' && card.lastScreen === 'novice_publish',
+      wizardStep: card.lastWizardStep,
+      restoreEntryMode: card.entryMode,
+    });
+  };
+
+  useEffect(() => {
+    if (!activeProjectId || typeof studio().saveProjectSession !== 'function') return;
+    if (
+      screen.kind !== 'novice_wizard' &&
+      screen.kind !== 'novice_demo' &&
+      screen.kind !== 'novice_publish' &&
+      screen.kind !== 'project'
+    ) {
+      return;
+    }
+    const modeForSession: EntryMode = screen.kind === 'project' ? 'pro' : 'novice';
+    void studio()
+      .saveProjectSession(activeProjectId, {
+        entryMode: modeForSession,
+        lastScreen: screen.kind,
+        ...(screen.kind === 'novice_wizard' && screen.initialStep
+          ? { lastWizardStep: screen.initialStep }
+          : {}),
+      })
+      .then(() => refreshResumeCards())
+      .catch(() => undefined);
+  }, [activeProjectId, screen, refreshResumeCards]);
 
   const handleSaveAiRoles = async (chief: string, reviewer: string): Promise<GlobalAiSettingsView> => {
     const seq = ++aiSettingsSeqRef.current;
@@ -607,7 +701,10 @@ export function App() {
         onSelectNoviceSetup={() => requestLeave(() => {
           navigate({ kind: 'novice_setup' });
         })}
-        onSelectNoviceWizard={() => requestLeave(() => openNoviceWizard())}
+        onSelectNoviceWizard={() => {
+          if (screen.kind === 'novice_wizard') return;
+          requestLeave(() => openNoviceWizard());
+        }}
         onSelectNoviceDemo={() => requestLeave(() => openNoviceDemo())}
         onSelectNovicePublish={() => requestLeave(() => openNovicePublish())}
         onSelectProject={(id) => requestLeave(() => selectProject(id, 'tasks'))}
@@ -638,7 +735,10 @@ export function App() {
                 data-testid="entry-mode-novice"
                 aria-pressed={entryMode === 'novice'}
                 disabled={entryModeBusy}
-                onClick={() => requestLeave(() => void handleSwitchEntryMode('novice'))}
+                onClick={() => {
+                  if (entryMode === 'novice' && screen.kind === 'novice_wizard') return;
+                  requestLeave(() => void handleSwitchEntryMode('novice'));
+                }}
               >
                 新手模式
               </button>
@@ -659,11 +759,17 @@ export function App() {
         {screen.kind === 'onboarding' && (
           <EnvOnboarding
             env={env}
+            resumeCards={resumeCards}
+            capabilityMatrix={noviceEnv?.capabilityMatrix ?? null}
             notice={notice}
             error={error}
             onRefresh={() => refreshEnv()}
             onContinue={() => navigate({ kind: 'workbench' })}
             onEnterNoviceMode={() => navigate({ kind: 'novice_setup' })}
+            onCreateBlankSite={() => requestLeave(handleCreateBlankSite)}
+            onContinueProject={(card) => requestLeave(() => handleContinueProjectCard(card))}
+            onOpenExistingProject={() => requestLeave(() => handleOpenResult(studio().chooseProject()))}
+            onOpenInspirationLibrary={() => setShowGlobalInspiration(true)}
           />
         )}
 
@@ -677,6 +783,7 @@ export function App() {
             notice={notice}
             onRefresh={refreshNoviceAll}
             onStartWizard={() => openNoviceWizard()}
+            onCreateBlankSite={() => requestLeave(handleCreateBlankSite)}
             onSwitchToPro={() => {
               void handleSwitchEntryMode('pro');
             }}
@@ -700,6 +807,7 @@ export function App() {
             {...(screen.initialStep !== undefined ? { initialStep: screen.initialStep } : {})}
             onSelectProject={(pid) => navigate({ kind: 'novice_wizard', projectId: pid })}
             onChooseProject={() => handleOpenResult(studio().chooseProject(), { openInWizard: true })}
+            onCreateBlankProject={handleCreateBlankSite}
             onOpenProjectBoard={(pid) => selectProject(pid, 'tasks')}
             onOpenDemoStudio={(pid) => openNoviceDemo(pid)}
             onBackToSetup={() => navigate({ kind: 'novice_setup' })}
@@ -742,6 +850,8 @@ export function App() {
           <Workbench
             workbench={workbench}
             recent={recent}
+            resumeCards={resumeCards}
+            capabilityMatrix={noviceEnv?.capabilityMatrix ?? null}
             filterProjectId={filterProjectId}
             entryMode={entryMode}
             notice={notice}
@@ -751,12 +861,15 @@ export function App() {
             onAction={handleWorkbenchAction}
             onOpenProject={() => handleOpenResult(studio().chooseProject())}
             onOpenRecent={(id) => handleOpenResult(studio().openRecent(id))}
+            onCreateBlankSite={handleCreateBlankSite}
+            onContinueProject={handleContinueProjectCard}
             onNewTask={(pid) => selectProject(pid, 'tasks')}
             onInitConsent={(consent) => handleOpenResult(studio().initProject(consent))}
             onEnterNoviceMode={() => navigate({ kind: 'novice_setup' })}
             onOpenWizard={() => openNoviceWizard()}
             onOpenDemoStudio={() => openNoviceDemo()}
             onOpenPublishStudio={() => openNovicePublish()}
+            onOpenInspirationLibrary={() => setShowGlobalInspiration(true)}
           />
         )}
 
@@ -863,6 +976,12 @@ export function App() {
           onClose={() => setShowDisc(false)}
         />
       )}
+
+      <InspirationDrawer
+        open={showGlobalInspiration}
+        projectId={'projectId' in screen && screen.projectId ? screen.projectId : workbench.projects[0]?.id ?? null}
+        onClose={() => setShowGlobalInspiration(false)}
+      />
     </div>
   );
 }

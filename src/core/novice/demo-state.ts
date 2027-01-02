@@ -5,6 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { CheckResult, ProjectChecksOutcome } from '../checks/scripts.js';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
+import { MAX_SITE_TEXT_FILE_BYTES } from '../persistence/project-assets.js';
 
 export const HEX40_SHA_RE = /^[a-f0-9]{40}$/;
 export const DEMO_ENTITY_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
@@ -846,7 +847,7 @@ export function translateFailureToPlainLanguage(signal: RawFailureSignal): Plain
 
 // ───────────────────────── 轻量确定性静态检查（A11y + 敏感凭证防泄漏扫描） ─────────────────────────
 
-const MAX_STATIC_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_STATIC_SCAN_FILE_BYTES = MAX_SITE_TEXT_FILE_BYTES;
 const MAX_STATIC_SCAN_DEPTH = 5;
 const MAX_STATIC_SCAN_FILES = 200;
 const SKIP_SCAN_DIRS = new Set(['.git', '.studio', 'node_modules', '.worktrees', '.review', 'docs', 'tests', 'e2e']);
@@ -1465,6 +1466,9 @@ export const NoviceDemoRecordSchema = z
     specVersion: z.string().max(32).nullable(),
     appliedJsonSha256: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
     appliedMdSha256: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
+    appliedContentVersion: z.number().int().min(1).nullish(),
+    lastRenderedIndexHtml: z.string().max(500_000).nullish(),
+    generatedFileDigests: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
     templateId: z.string().max(64).nullable(),
     siteName: z.string().max(200),
     contactFormEnabled: z.boolean(),

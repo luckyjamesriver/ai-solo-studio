@@ -79,6 +79,24 @@ import {
   type PublishPreflightResult,
   type PublishRollbackResult,
 } from '../novice/publish-store.js';
+import {
+  SiteContentStore,
+  type ContentBudgetGuardLike,
+  type ModelTextGenerationInput,
+  type ModelVisionExtractionInput,
+  type SiteContentMutationOutcome,
+  type SiteContentWorkspaceView,
+} from '../novice/content-store.js';
+import {
+  GlobalInspirationStore,
+  ProjectInspirationStore,
+  type ProjectInspirationView,
+} from '../novice/inspiration-store.js';
+import {
+  InspirationCategorySchema,
+  type InspirationCategory,
+  type ToolAuditFinding,
+} from '../novice/inspiration-schema.js';
 
 export interface PlanInput {
   goal: string;
@@ -119,6 +137,24 @@ export interface ControllerOptions {
   pickReportFile?: () => Promise<string | null>;
   /** 系统文件保存对话框（导出静态发布 ZIP 包，仅主进程弹出；渲染进程拿不到路径） */
   pickZipSavePath?: (suggestedArchiveName: string) => Promise<string | null>;
+  /** 主进程系统多选图片对话框（零渲染层路径参数） */
+  pickImageFiles?: () => Promise<string[] | null>;
+  /** 主进程系统 CSV 文件选择框（零渲染层路径参数） */
+  pickCsvFile?: () => Promise<string | null>;
+  /** 主进程系统私有备份导出保存框（零渲染层路径参数） */
+  pickBackupSavePath?: (suggestedArchiveName: string) => Promise<string | null>;
+  /** 主进程系统私有备份恢复选择框（零渲染层路径参数） */
+  pickBackupOpenPath?: () => Promise<string | null>;
+  /** 本地月度预算熔断钩子 */
+  budgetGuard?: ContentBudgetGuardLike;
+  /** 可选已验证文字生成模型调用器（零明文密钥） */
+  invokeContentTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
+  /** 可选已验证多模态图片识别调用器（零明文密钥，需人工核对后方可入库） */
+  invokeContentVisionModel?: (input: ModelVisionExtractionInput) => Promise<{ modelLabel: string; rawJson: string }>;
+  /** M05 + M07：主进程真实 Chromium 四视口（320/390/768/1440）布局溢出与计算对比度核验器 */
+  inspectSiteInRealBrowser?: (projectRoot: string) => Promise<ToolAuditFinding[]>;
+  /** 应用级全局灵感库实例（用于与本项目隔离偏好及试排沙盒联动） */
+  globalInspirationStore?: GlobalInspirationStore;
   /** 外发告知强门禁（主进程传入 DisclosureStore.requireAccepted） */
   requireDisclosureAccepted?: () => Promise<void>;
   /** 应用级 Cloudflare Pages 加密凭证存储（userData） */
@@ -154,6 +190,12 @@ export interface ControllerOptions {
   getVerifiedExecutors?: (opts?: { strict?: boolean }) => Promise<VerifiedExecutorOption[]>;
   /** 保存前检查进度推送事件回调（主进程向渲染层推送实时步骤状态） */
   onSaveProgress?: (ev: SaveProgressEvent) => void;
+  /** 经营资料或站点名变更时同步至应用级首页恢复卡（零路径参数） */
+  onSiteSessionSynced?: (patch: {
+    siteName?: string;
+    stateKind?: 'blank' | 'processing' | 'error' | 'recovering' | 'needs_confirmation' | 'has_version';
+    latestDraftSummary?: string;
+  }) => Promise<void> | void;
 }
 
 const EDITABLE = ['draft', 'clarifying', 'planned', 'approved'];
@@ -166,6 +208,8 @@ export class TaskController {
   private runner: TaskRunner | undefined;
   private discussion: DiscussionService | undefined;
   private requirements: RequirementsStore | undefined;
+  private siteContent: SiteContentStore | undefined;
+  private projectInspiration: ProjectInspirationStore | undefined;
   private demo: DemoStore | undefined;
   private publish: PublishStore | undefined;
   private readonly active = new Set<string>();
@@ -238,6 +282,147 @@ export class TaskController {
     return this.reqStore().freezeSpec();
   }
 
+  private siteContentStore(): SiteContentStore {
+    this.siteContent ??= new SiteContentStore({
+      projectRoot: this.o.repo,
+      getRecordStore: () => this.openRecordStore(),
+      syncToRequirementsDraft: async (patch) => {
+        const hasBriefSync = Boolean(
+          patch.siteName || patch.whatWeDo || patch.whoReads || patch.desiredVisitorAction,
+        );
+        if (!hasBriefSync) return;
+        const curDraft = await this.reqStore().getOrCreateDraft();
+        const wasApproved = curDraft.draft.step6.status === 'approved';
+        const derivedMustHaves = [patch.whatWeDo, patch.desiredVisitorAction]
+          .map((s) => (s ?? '').trim())
+          .filter(Boolean);
+        const needsStep3Defaults =
+          curDraft.draft.step3.mustHaveFeatures.length === 0 && derivedMustHaves.length > 0;
+        const needsVisualStyleDefault = !curDraft.draft.step4.visualStyle.trim();
+        const needsTemplateDefault = curDraft.draft.step4.templateId === null;
+        await this.reqStore().saveDraftPatch({
+          ...(wasApproved
+            ? {
+                reopenForRevision: true,
+                revisionReason: patch.invalidateFrozenReason ?? '三问经营资料已更新，请重新确认方案卡',
+              }
+            : {}),
+          step1: {
+            ...(patch.siteName ? { siteName: patch.siteName } : {}),
+            ...(patch.whatWeDo
+              ? {
+                  oneLinePositioning: patch.whatWeDo,
+                  ...(curDraft.draft.step1.coreGoals.length === 0 ? { coreGoals: [patch.whatWeDo] } : {}),
+                }
+              : {}),
+            ...(patch.whoReads ? { targetVisitors: patch.whoReads } : {}),
+            ...(patch.desiredVisitorAction ? { successCriteria: patch.desiredVisitorAction } : {}),
+          },
+          ...(patch.desiredVisitorAction
+            ? {
+                step2: {
+                  coreUserJourney: patch.desiredVisitorAction,
+                },
+              }
+            : {}),
+          ...(needsStep3Defaults
+            ? {
+                step3: {
+                  mustHaveFeatures: derivedMustHaves,
+                },
+              }
+            : {}),
+          ...(needsVisualStyleDefault || needsTemplateDefault
+            ? {
+                step4: {
+                  ...(needsVisualStyleDefault
+                    ? { visualStyle: '清晰易读、手机与桌面自适应（可在灵感库或第 4 步随时调整）' }
+                    : {}),
+                  ...(needsTemplateDefault ? { templateId: 'astrowind-creative-studio' } : {}),
+                },
+              }
+            : {}),
+        });
+      },
+      getPublishedReleases: async () => {
+        const pub = await this.publishStore().getState();
+        return pub.releases.map((r) => ({
+          releaseTag: r.releaseTag,
+          channel: r.channel,
+          deploymentDomain: r.customDomain ?? r.deploymentDomain ?? null,
+          createdAt: r.createdAt,
+        }));
+      },
+      ...(this.o.pickImageFiles ? { pickImageFiles: this.o.pickImageFiles } : {}),
+      ...(this.o.pickCsvFile ? { pickCsvFile: this.o.pickCsvFile } : {}),
+      ...(this.o.pickBackupSavePath ? { pickBackupSavePath: this.o.pickBackupSavePath } : {}),
+      ...(this.o.pickBackupOpenPath ? { pickBackupOpenPath: this.o.pickBackupOpenPath } : {}),
+      ...(this.o.budgetGuard ? { budgetGuard: this.o.budgetGuard } : {}),
+      ...(this.o.requireDisclosureAccepted
+        ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
+        : {}),
+      ...(this.o.invokeContentTextModel ? { invokeTextModel: this.o.invokeContentTextModel } : {}),
+      ...(this.o.invokeContentVisionModel ? { invokeVisionModel: this.o.invokeContentVisionModel } : {}),
+    });
+    return this.siteContent;
+  }
+
+  /** V3 A2–A4：读取本项目结构化经营内容、原件素材预览、公开清单摘要与三档恢复对比预览。 */
+  async siteGetWorkspace(): Promise<SiteContentWorkspaceView> {
+    return this.siteContentStore().getWorkspace();
+  }
+
+  /** V3 A2–A4：执行零路径参数的经营内容、素材导入、CSV 校对、受控建议、推广草稿或备份恢复操作。 */
+  async siteMutateContent(input: unknown): Promise<SiteContentMutationOutcome> {
+    const out = await this.siteContentStore().executeMutation(input);
+    const title = out.workspace.record.brief.siteTitle.trim();
+    if (title && this.o.onSiteSessionSynced) {
+      await Promise.resolve(
+        this.o.onSiteSessionSynced({
+          siteName: title,
+          stateKind: 'needs_confirmation',
+          latestDraftSummary: `已整理 ${out.workspace.publicManifestSummary.publicItemCount} 项公开内容（v${out.workspace.record.contentVersion}）`,
+        }),
+      ).catch(() => undefined);
+    }
+    return out;
+  }
+
+  private projectInspirationStore(): ProjectInspirationStore {
+    this.projectInspiration ??= new ProjectInspirationStore({
+      projectRoot: this.o.repo,
+      getRecordStore: () => this.openRecordStore(),
+      globalStore:
+        this.o.globalInspirationStore ??
+        new GlobalInspirationStore({
+          dataDir: path.join(this.o.repo, '.studio', 'fallback-inspiration-global'),
+          ...(this.o.storeOptions ? { storeOptions: this.o.storeOptions } : {}),
+        }),
+      siteContentStore: this.siteContentStore(),
+      ...(this.o.budgetGuard ? { budgetGuard: this.o.budgetGuard } : {}),
+      ...(this.o.requireDisclosureAccepted
+        ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
+        : {}),
+      ...(this.o.invokeContentTextModel ? { invokeTextModel: this.o.invokeContentTextModel } : {}),
+      ...(this.o.inspectSiteInRealBrowser
+        ? { inspectSiteInRealBrowser: this.o.inspectSiteInRealBrowser }
+        : {}),
+    });
+    return this.projectInspiration;
+  }
+
+  /** V3 A2.1：读取本项目隔离审美偏好、锁定配置、热门榜与三分解释个性化推荐。 */
+  async inspirationGetProject(rawCategory?: unknown): Promise<ProjectInspirationView> {
+    const parsed = InspirationCategorySchema.safeParse(rawCategory);
+    const cat: InspirationCategory = parsed.success ? parsed.data : 'service_pricing';
+    return this.projectInspirationStore().getView(cat);
+  }
+
+  /** V3 A2.1：执行本项目审美偏好、三条消化管线、局部混搭、只改一点、版本试升级或一键撤销。 */
+  async inspirationMutateProject(input: unknown) {
+    return this.projectInspirationStore().executeProjectMutation(input);
+  }
+
   private demoStore(): DemoStore {
     this.demo ??= new DemoStore({
       projectRoot: this.o.repo,
@@ -259,6 +444,10 @@ export class TaskController {
         return null;
       },
       resolveRequirementFreezeState: () => this.reqStore().getFreezeSnapshot(),
+      peekSiteContent: () => this.siteContentStore().peekRecord(),
+      saveManualConflicts: async (conflicts) => {
+        await this.siteContentStore().setManualConflicts(conflicts);
+      },
     });
     return this.demo;
   }
@@ -328,6 +517,7 @@ export class TaskController {
         return null;
       },
       resolveRequirementFreezeState: () => this.reqStore().getFreezeSnapshot(),
+      peekSiteContent: () => this.siteContentStore().peekRecord(),
       ...(this.o.requireDisclosureAccepted
         ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
         : {}),
@@ -413,7 +603,7 @@ export class TaskController {
 
   /** 是否仍有任务在施工、讨论、Demo/发布流水线或保存/撤销/放弃等独占操作中（用于阻止关闭项目）。 */
   async hasRunningTasks(): Promise<boolean> {
-    if (this.requirements?.hasActiveOperations() || this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
+    if (this.requirements?.hasActiveOperations() || this.siteContent?.hasActiveOperations() || this.projectInspiration?.hasActiveOperations() || this.publish?.hasActiveOperations() || this.demo?.hasActiveOperations()) return true;
     if (await isProjectWriteLocked(this.o.repo)) return true;
     return this.hasActiveTaskOperations();
   }

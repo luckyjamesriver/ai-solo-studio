@@ -1,9 +1,19 @@
-import type { EntryMode, RecentProject, WorkbenchEntry, WorkbenchView } from './api.js';
+import type {
+  EntryMode,
+  NoviceCapabilityMatrix,
+  ProjectResumeCardView,
+  RecentProject,
+  WorkbenchEntry,
+  WorkbenchView,
+} from './api.js';
 import { COPY } from './copy.js';
+import { HomeStartResumeCard } from './novice/HomeStartResumeCard.js';
 
 interface WorkbenchProps {
   workbench: WorkbenchView;
   recent: RecentProject[];
+  resumeCards?: readonly ProjectResumeCardView[];
+  capabilityMatrix?: NoviceCapabilityMatrix | null;
   filterProjectId: string;
   entryMode?: EntryMode;
   notice: string | null;
@@ -13,6 +23,9 @@ interface WorkbenchProps {
   onAction: (entry: WorkbenchEntry) => void;
   onOpenProject: () => void;
   onOpenRecent: (id: string) => void;
+  onCreateBlankSite?: () => void;
+  onContinueProject?: (card: ProjectResumeCardView) => void;
+  onOpenInspirationLibrary?: () => void;
   onNewTask: (projectId: string) => void;
   onInitConsent: (consent: boolean) => void;
   onEnterNoviceMode?: () => void;
@@ -28,6 +41,8 @@ interface WorkbenchProps {
 export function Workbench({
   workbench,
   recent,
+  resumeCards = [],
+  capabilityMatrix = null,
   filterProjectId,
   entryMode = 'novice',
   notice,
@@ -37,6 +52,9 @@ export function Workbench({
   onAction,
   onOpenProject,
   onOpenRecent,
+  onCreateBlankSite,
+  onContinueProject,
+  onOpenInspirationLibrary,
   onNewTask,
   onInitConsent,
   onEnterNoviceMode,
@@ -111,6 +129,18 @@ export function Workbench({
 
       {error && <p role="alert" className="error" data-testid="app-error">{error}</p>}
       {notice && <p role="status" className="notice" data-testid="notice">{notice}</p>}
+
+      {entryMode === 'novice' && !pendingInit && onCreateBlankSite && onContinueProject && (
+        <HomeStartResumeCard
+          cards={resumeCards}
+          capabilityMatrix={capabilityMatrix}
+          onCreateBlankSite={onCreateBlankSite}
+          onContinueProject={onContinueProject}
+          onOpenExistingProject={onOpenProject}
+          {...(onEnterNoviceMode ? { onOpenSetupCapabilities: onEnterNoviceMode } : {})}
+          {...(onOpenInspirationLibrary ? { onOpenInspirationLibrary } : {})}
+        />
+      )}
 
       {entryMode === 'novice' && onOpenWizard && !pendingInit && (
         <section className="box novice-entry-card" data-testid="workbench-novice-entry">

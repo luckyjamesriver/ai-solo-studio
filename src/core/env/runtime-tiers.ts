@@ -89,8 +89,30 @@ export interface TypeCSummary {
   note: string;
 }
 
+export interface CapabilityStageSummary {
+  stage: 'create_project' | 'use_ai_text' | 'use_ai_vision' | 'online_publish';
+  title: string;
+  whenNeededLabel: '创建项目必需' | '使用 AI 才需要' | '上线才需要';
+  ready: boolean;
+  statusLabel: string;
+  whatWorksNow: string;
+  missingImpact: string | null;
+  recoverySteps: string[];
+}
+
+export interface NoviceCapabilityMatrix {
+  createProject: CapabilityStageSummary;
+  aiText: CapabilityStageSummary;
+  aiVision: CapabilityStageSummary;
+  onlinePublish: CapabilityStageSummary;
+}
+
 export interface NoviceEnvSummary {
   readyForNovice: boolean;
+  /** A1：无模型、断网状态下是否满足本地新建、编辑、预览与离线 ZIP 导出的必需条件 */
+  offlineProjectReady?: boolean;
+  /** A1：按“创建项目必需 / 文字生成 / 图片识别 / 外部发布”分开报告的能力矩阵 */
+  capabilityMatrix?: NoviceCapabilityMatrix;
   primaryChannel: PrimaryChannelSummary;
   tiers: {
     typeA: TypeASummary;
@@ -103,9 +125,35 @@ export interface NoviceEnvSummary {
 
 export interface ProviderProfileBrief {
   presetId: string;
+  model?: string;
   configured: boolean;
   available: boolean;
   executorReady: boolean;
+}
+
+/**
+ * 按已验证通道诚实判定是否支持图片识别（A2 / A1）：
+ * - DeepSeek 标准文本模型（deepseek-chat / deepseek-reasoner）不支持原生多模态识图，诚实返回 false；
+ * - 仅明确具备视觉输入能力的协议/模型返回 true，且结果仍须逐条人工校对。
+ */
+export function supportsVisionRecognition(presetId: string, model?: string): boolean {
+  const m = (model ?? '').trim().toLowerCase();
+  if (presetId === 'deepseek') return false;
+  if (/(?:text-only|text-embedding|embedding|rerank|whisper|tts|moderation|aqa|imagen|veo|bison|gecko)/i.test(m)) {
+    return false;
+  }
+  if (presetId === 'gemini') {
+    return !m || /^gemini-(?:1\.5|2(?:\.\d+)?|3(?:\.\d+)?|pro-vision|flash|pro)/i.test(m);
+  }
+  if (presetId === 'anthropic') {
+    return !m || /claude-(?:3|4|5|sonnet|opus|haiku)/i.test(m);
+  }
+  if (presetId === 'openai') {
+    return !m || /gpt-4o|gpt-4\.1|gpt-5|o1|o3|o4|omni|vision/i.test(m);
+  }
+  return /(?:^|[-_/:])(?:vl|vision|4v|omni|pixtral|llava|minicpm-v|qwen-vl|qwen2\.5-vl|glm-4v|gemini-(?:1\.5|2|3)|gpt-4o|gpt-5|claude-(?:3|4|5|sonnet|opus))(?:$|[-_/:.0-9])/i.test(
+    m,
+  );
 }
 
 export interface NoviceEnvSummaryInput {
@@ -125,6 +173,8 @@ export interface NoviceEnvSummaryInput {
   osRelease?: string;
   /** 可选：预览端口探测范围（默认 [4321, 4330]） */
   previewPortRange?: readonly [number, number];
+  /** 可选：是否已保存外部托管（如 Cloudflare Pages）凭证 */
+  onlinePublishConfigured?: boolean;
   /** 可选：磁盘探测函数注入（便于测试） */
   diskProbe?: (dir: string) => Promise<number | null>;
   /** 可选：预览端口探测函数注入（便于测试） */
@@ -494,6 +544,86 @@ export async function buildNoviceEnvSummary(input: NoviceEnvSummaryInput): Promi
   const hasReadyAiChannel = typeC.readyChannelCount > 0;
   const readyForNovice = typeA.state === 'pass' && hasReadyAiChannel;
 
+  const gitTool = typeATools.find((t) => t.id === 'git');
+  const nodeTool = typeATools.find((t) => t.id === 'node');
+  const offlineProjectReady =
+    gitTool?.state === 'pass' && diskStatus !== 'fail' && previewPorts.status !== 'fail';
+
+  const createMissingReasons: string[] = [];
+  const createRecoverySteps: string[] = [];
+  if (gitTool?.state !== 'pass') {
+    createMissingReasons.push('未检测到可用的 Git，无法建立项目版本保存点与安全撤回记录。');
+    createRecoverySteps.push(gitTool?.advice ?? '请先在本机安装 Git（如运行 xcode-select --install），再重新检测。');
+  }
+  if (diskStatus === 'fail') {
+    createMissingReasons.push(diskNote);
+    createRecoverySteps.push('请清理本机磁盘，至少保留 500 MB 可用空间后再创建项目。');
+  }
+  if (previewPorts.status === 'fail') {
+    createMissingReasons.push(previewPorts.note);
+    createRecoverySteps.push('请关闭占用本地预览端口的其他程序后重试。');
+  }
+  if (nodeTool?.state === 'fail') {
+    createRecoverySteps.push(nodeTool.advice ?? '安装 Node.js 以启用站点构建与自动化自检。');
+  }
+
+  const visionProfiles = (input.providerProfiles ?? []).filter(
+    (p) => p.configured && p.available && supportsVisionRecognition(p.presetId, p.model),
+  );
+  const hasVisionAi = visionProfiles.length > 0;
+  const hasTextAi = hasReadyAiChannel || (input.installedExternalClis ?? 0) > 0;
+  const onlinePublishReady = input.onlinePublishConfigured === true;
+
+  const capabilityMatrix: NoviceCapabilityMatrix = {
+    createProject: {
+      stage: 'create_project',
+      title: '本地新建、编辑、预览与离线导出',
+      whenNeededLabel: '创建项目必需',
+      ready: offlineProjectReady,
+      statusLabel: offlineProjectReady ? '离线立即可用' : '缺少必要本地环境',
+      whatWorksNow:
+        '无需联网、无需先配 AI：可直接创建新站、录入图文与价格、导入 CSV 表格与本地照片、切换双版结构、在手机/电脑画布预览、点选图片标记、编写推广草稿并导出纯静态 ZIP 包。',
+      missingImpact: createMissingReasons.length > 0 ? createMissingReasons.join(' ') : null,
+      recoverySteps: createRecoverySteps,
+    },
+    aiText: {
+      stage: 'use_ai_text',
+      title: '文字方案建议与局部文案改写',
+      whenNeededLabel: '使用 AI 才需要',
+      ready: hasTextAi,
+      statusLabel: hasTextAi ? '文字 AI 已就绪' : '按需配置（不配也可建站）',
+      whatWorksNow: hasTextAi
+        ? `已连通 ${typeC.readyChannelCount} 个云端模型通道，可在方案策划与局部文案改写时按需调用，每次调用受本地预算保护并可随时拒绝或撤销。`
+        : '当前未连接文字生成模型；你仍可完整使用手工编辑、CSV 表格导入与本地模板规则完成建站，需要 AI 改写文案时再连接密钥即可。',
+      missingImpact: hasTextAi ? null : '未配置时无法自动生成 AI 个性化文案建议（不影响手工建站、预览与离线导出）。',
+      recoverySteps: hasTextAi ? [] : ['需要 AI 辅助写文案时，在「设置 → AI 与角色」或新手引导页粘贴 API 密钥并验证连接。'],
+    },
+    aiVision: {
+      stage: 'use_ai_vision',
+      title: '参考图 / 价目表图片自动识别',
+      whenNeededLabel: '使用 AI 才需要',
+      ready: hasVisionAi,
+      statusLabel: hasVisionAi ? '识图通道可用（结果需逐条校对）' : '未启用自动识图（可用表格或手工录入）',
+      whatWorksNow: hasVisionAi
+        ? `已配置 ${visionProfiles.length} 个支持视觉输入的模型通道；图片识别结果仅作为待确认候选，必须逐行人工校对后才会写入正式内容。`
+        : '当前未配置支持视觉识图的模型（例如默认 DeepSeek 仅支持文字生成）；请使用 CSV 表格粘贴、手工新增或本地截图配色/留白采样（人工导入不会算作自动识图）。',
+      missingImpact: hasVisionAi ? null : '无法从照片自动提取菜单文字，但不影响手工录入、CSV 批量导入与本地截图局部采样。',
+      recoverySteps: hasVisionAi ? [] : ['如需自动识图，可在高级 AI 设置中接入支持多模态视觉的模型通道（如 Gemini / Claude / GPT 视觉模型）。'],
+    },
+    onlinePublish: {
+      stage: 'online_publish',
+      title: '公网边缘托管部署与域名探测',
+      whenNeededLabel: '上线才需要',
+      ready: onlinePublishReady,
+      statusLabel: onlinePublishReady ? '托管凭证已保存' : '上线时再配置（离线 ZIP 导出随时可用）',
+      whatWorksNow: onlinePublishReady
+        ? '已保存加密的 Cloudflare Pages 托管配置；通过验收与发布前体检后，经你本人确认即可部署至公网。'
+        : '建站、编辑、验收与导出纯静态 ZIP 网站包均无需托管账号；仅在准备正式发布到 Cloudflare Pages 公网域名时才需填写托管凭证。',
+      missingImpact: onlinePublishReady ? null : '未配置时不能一键上传至 Cloudflare Pages 公网，但可随时在本地导出完整静态网站 ZIP 包。',
+      recoverySteps: onlinePublishReady ? [] : ['网站验收完成后，在「准备发布」页面按指引填写 Cloudflare Pages 凭证或直接导出静态 ZIP 包。'],
+    },
+  };
+
   const guidance: string[] = [];
   if (typeA.state !== 'pass') {
     if (typeA.advice.length > 0) {
@@ -511,6 +641,8 @@ export async function buildNoviceEnvSummary(input: NoviceEnvSummaryInput): Promi
 
   return {
     readyForNovice,
+    offlineProjectReady,
+    capabilityMatrix,
     primaryChannel: typeC.primaryChannel,
     tiers: { typeA, typeB, typeC },
     guidance,

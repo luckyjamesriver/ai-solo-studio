@@ -5,9 +5,9 @@ import type { Socket } from 'node:net';
 import path from 'node:path';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
+import { resolveSitePurposeMaxBytes } from '../persistence/project-assets.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
-const MAX_PREVIEW_FILE_BYTES = 10 * 1024 * 1024;
 const STUDIO_INSPECTOR_PATH = '/__studio_inspector.js';
 const STUDIO_REV_PREFIX = '/__studio_rev/';
 
@@ -469,11 +469,12 @@ export class DemoPreviewServer {
         sendPlainError(res, 403, '目标历史快照不属于当前项目主分支历史，已拒绝访问。', {}, isHead);
         return;
       }
+      const revRelPath = effectiveRevSegs.join('/');
       const blob = await G.readRegularBlobBuffer(
         pinnedRoot,
         revSha,
-        effectiveRevSegs.join('/'),
-        MAX_PREVIEW_FILE_BYTES,
+        revRelPath,
+        resolveSitePurposeMaxBytes(revRelPath),
       ).catch(() => ({ kind: 'missing' as const }));
       if (blob.kind === 'missing') {
         sendPlainError(res, 404, '该历史快照版本不包含请求的静态页面（可能为初始化前基线）。', {}, isHead);
@@ -624,7 +625,8 @@ export class DemoPreviewServer {
         sendPlainError(res, 403, '请求期间目标文件身份发生变化，已拦截。', {}, isHead);
         return;
       }
-      if (fdStat.size > MAX_PREVIEW_FILE_BYTES) {
+      const maxPreviewBytes = resolveSitePurposeMaxBytes(effectiveSegments.join('/'));
+      if (fdStat.size > maxPreviewBytes) {
         sendPlainError(res, 413, '静态资源体积超出本地预览上限。', {}, isHead);
         return;
       }

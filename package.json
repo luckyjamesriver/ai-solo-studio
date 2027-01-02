@@ -18,6 +18,7 @@
     "build:core": "tsc -p tsconfig.build.json",
     "build:renderer": "vite build",
     "build": "npm run build:core && npm run build:renderer",
+    "build:app": "npm run build && node scripts/build-mac-app.mjs",
     "dev:renderer": "vite",
     "start": "npm run build && electron .",
     "smoke": "npm run build && node scripts/smoke.mjs",

@@ -14,9 +14,12 @@ import {
 } from './api.js';
 import { DemoDiffCard, formatShortSha } from './DemoDiffCard.js';
 import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
+import { ContentManagerPanel } from './novice/ContentManagerPanel.js';
 import { DemoAnnotationSection } from './novice/DemoAnnotationSection.js';
+import { InspirationDrawer, type InspirationTargetPart } from './novice/InspirationDrawer.js';
+import { VisualSiteEditorPanel } from './novice/VisualSiteEditorPanel.js';
 
-export type PreviewViewportMode = 'desktop' | 'mobile';
+export type PreviewViewportMode = 'desktop' | 'mobile' | 'mobile_320' | 'tablet_768';
 
 export type DemoActiveAction =
   | 'idle'
@@ -176,10 +179,13 @@ export function NoviceDemoPage({
   const [activeAction, setActiveAction] = useState<DemoActiveAction>('idle');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [inspOpen, setInspOpen] = useState(false);
+  const [inspTargetPart, setInspTargetPart] = useState<InspirationTargetPart>('whole_site');
   const [publishNotice, setPublishNotice] = useState<string | null>(null);
 
   const [viewport, setViewport] = useState<PreviewViewportMode>('desktop');
   const [previewReloadKey, setPreviewReloadKey] = useState(0);
+  const [iframeLoadedSeq, setIframeLoadedSeq] = useState(-1);
 
   // 点选批注模式（Pin & Edit）本地态
   const [pinMode, setPinMode] = useState(false);
@@ -561,6 +567,14 @@ export function NoviceDemoPage({
   const safePreviewUrl =
     state?.preview.active && isSafeLoopbackPreviewUrl(previewOrigin) ? previewOrigin : null;
   const unsafePreviewBlocked = Boolean(state?.preview.active && !safePreviewUrl);
+  const targetViewportPx =
+    viewport === 'mobile_320'
+      ? 320
+      : viewport === 'mobile'
+        ? 390
+        : viewport === 'tablet_768'
+          ? 768
+          : 1440;
 
   const nextAdvance = state ? resolveNextAdvanceStage(state.currentStage) : null;
   const pendingAnnotationCount =
@@ -694,6 +708,17 @@ export function NoviceDemoPage({
                     按最新冻结规格同步更新 Demo
                   </button>
                 )}
+                {state.initialized && state.currentStage && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    data-testid="demo-refresh-content-btn"
+                    disabled={busy}
+                    onClick={() => void handleBootstrapStage(state.currentStage!)}
+                  >
+                    刷新站点内容预览
+                  </button>
+                )}
                 {!state.initialized ? (
                   <button
                     type="button"
@@ -763,6 +788,63 @@ export function NoviceDemoPage({
             )}
           </section>
 
+          <ContentManagerPanel
+            projectId={effectiveProjectId}
+            defaultTab="items"
+            onOpenInspiration={() => {
+              setInspTargetPart('whole_site');
+              setInspOpen(true);
+            }}
+            onContentChanged={() => {
+              setNotice('经营资料已保存。点击上方「刷新站点内容预览」即可将最新图文与价格写入页面并更新预览。');
+            }}
+          />
+
+          <VisualSiteEditorPanel
+            projectId={effectiveProjectId}
+            refreshKey={`${state?.currentCommitSha ?? ''}:${previewReloadKey}`}
+            onChangedAndNeedsPreviewRefresh={() => {
+              setNotice('版式、按钮目标或图片定位标记已保存。点击上方「刷新站点内容预览」即可立即生成最新页面。');
+            }}
+          />
+
+          <section
+            className="box row sb"
+            data-testid="demo-block-feel-bar"
+            style={{ background: 'var(--color-surface-subtle)', flexWrap: 'wrap', gap: '8px' }}
+          >
+            <div>
+              <strong>想给某个区块「换个感觉」？</strong>
+              <span className="muted" style={{ marginLeft: '8px' }}>
+                直接以所选部位为范围打开灵感试排，不动你的标题、正文和照片。
+              </span>
+            </div>
+            <div className="row" style={{ flexWrap: 'wrap' }}>
+              {(
+                [
+                  ['hero', '首屏换个感觉'],
+                  ['content_list', '图文列表换个感觉'],
+                  ['pricing', '价目区换个感觉'],
+                  ['whole_site', '整站换个感觉'],
+                ] as const
+              ).map(([part, btnText]) => (
+                <button
+                  key={part}
+                  type="button"
+                  className="secondary"
+                  data-testid={`demo-feel-btn-${part}`}
+                  disabled={busy}
+                  onClick={() => {
+                    setInspTargetPart(part);
+                    setInspOpen(true);
+                  }}
+                >
+                  {btnText}
+                </button>
+              ))}
+            </div>
+          </section>
+
           {/* 2. 受控回环预览与点选批注（Pin & Edit） */}
           {state.initialized && (
             <section className="box stack-tight" data-testid="demo-preview-section">
@@ -808,16 +890,16 @@ export function NoviceDemoPage({
                 </div>
               </div>
 
-              <div className="row sb demo-preview-toolbar">
-                <div className="row" role="group" aria-label="切换预览视口宽度">
+              <div className="row sb demo-preview-toolbar" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                <div className="row" role="group" aria-label="切换预览视口宽度" style={{ flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    className={viewport === 'desktop' ? '' : 'secondary'}
-                    data-testid="demo-viewport-desktop"
-                    aria-pressed={viewport === 'desktop'}
-                    onClick={() => setViewport('desktop')}
+                    className={viewport === 'mobile_320' ? '' : 'secondary'}
+                    data-testid="demo-viewport-320"
+                    aria-pressed={viewport === 'mobile_320'}
+                    onClick={() => setViewport('mobile_320')}
                   >
-                    桌面端视口
+                    320px 窄屏
                   </button>
                   <button
                     type="button"
@@ -826,7 +908,25 @@ export function NoviceDemoPage({
                     aria-pressed={viewport === 'mobile'}
                     onClick={() => setViewport('mobile')}
                   >
-                    手机端视口
+                    手机端视口（390px）
+                  </button>
+                  <button
+                    type="button"
+                    className={viewport === 'tablet_768' ? '' : 'secondary'}
+                    data-testid="demo-viewport-768"
+                    aria-pressed={viewport === 'tablet_768'}
+                    onClick={() => setViewport('tablet_768')}
+                  >
+                    768px 平板
+                  </button>
+                  <button
+                    type="button"
+                    className={viewport === 'desktop' ? '' : 'secondary'}
+                    data-testid="demo-viewport-desktop"
+                    aria-pressed={viewport === 'desktop'}
+                    onClick={() => setViewport('desktop')}
+                  >
+                    桌面端视口（1440px）
                   </button>
                 </div>
 
@@ -865,10 +965,20 @@ export function NoviceDemoPage({
                 className="demo-preview-stage"
                 data-testid="demo-preview-stage"
                 data-viewport={viewport}
+                data-refresh-seq={previewReloadKey}
+                data-loaded-seq={iframeLoadedSeq}
               >
-                <div className={`demo-preview-frame is-${viewport}`}>
+                <div
+                  className={`demo-preview-frame ${viewport === 'desktop' ? 'is-desktop' : 'is-mobile'}`}
+                >
                   {safePreviewUrl ? (
-                    <div className="demo-iframe-shell">
+                    <div
+                      className="demo-iframe-shell"
+                      style={{
+                        width: `${targetViewportPx}px`,
+                        minWidth: `${targetViewportPx}px`,
+                      }}
+                    >
                       <iframe
                         ref={previewIframeRef}
                         key={`${safePreviewUrl}-${previewReloadKey}`}
@@ -877,6 +987,13 @@ export function NoviceDemoPage({
                         sandbox="allow-scripts allow-forms"
                         className="demo-preview-iframe"
                         data-testid="demo-preview-iframe"
+                        data-loaded-seq={iframeLoadedSeq}
+                        data-target-width={targetViewportPx}
+                        style={{
+                          width: `${targetViewportPx}px`,
+                          minWidth: `${targetViewportPx}px`,
+                        }}
+                        onLoad={() => setIframeLoadedSeq(previewReloadKey)}
                       />
 
                       {pinMode && (
@@ -997,6 +1114,16 @@ export function NoviceDemoPage({
           )}
         </div>
       )}
+
+      <InspirationDrawer
+        open={inspOpen}
+        projectId={effectiveProjectId}
+        initialTargetPart={inspTargetPart}
+        onClose={() => setInspOpen(false)}
+        onAppliedToProject={() => {
+          setNotice('已应用灵感试排效果。点击「刷新站点内容预览」即可在画布中查看更新后的页面。');
+        }}
+      />
     </main>
   );
 }

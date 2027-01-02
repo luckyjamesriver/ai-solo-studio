@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } from 'electron';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -6,7 +6,7 @@ import { setSupplementalPath } from '../core/env/host-env.js';
 import { resolveHostTools, resolveTool } from '../core/env/path.js';
 import { validateProjectPath } from '../core/env/project-path.js';
 import { runHealthCheck, type HealthReport } from '../core/env/health.js';
-import { buildNoviceEnvSummary, type NoviceEnvSummary } from '../core/env/runtime-tiers.js';
+import { buildNoviceEnvSummary, supportsVisionRecognition, type NoviceEnvSummary } from '../core/env/runtime-tiers.js';
 import * as G from '../core/git/git.js';
 import type { SandboxCommandRunner } from '../core/checks/scripts.js';
 import type { DetectResult } from '../core/executor/types.js';
@@ -22,16 +22,29 @@ import {
   type SubscriptionCliId,
 } from '../core/executor/cli/subscriptions.js';
 import { API_PROVIDER_CATALOG, findProviderPreset, normalizeApiEndpoint } from '../core/executor/api/catalog.js';
-import { fetchProviderModels } from '../core/executor/api/client.js';
+import { callProviderModel, fetchProviderModels, redactApiSecrets } from '../core/executor/api/client.js';
 import { ApiThinker } from '../core/thinking/api-thinker.js';
 import { SubscriptionCliThinker } from '../core/thinking/subscription-cli-thinker.js';
 import { ClaudeCliThinker, DEV_PERSONAL_ENV } from '../core/thinking/claude-cli.js';
 import { CodexThinker } from '../core/thinking/codex.js';
 import { RecentProjects } from '../core/app/recent.js';
+import { ProjectSessionStore, type ProjectSessionPatch } from '../core/app/project-sessions.js';
+import { inspectBlankProjectDirectory } from '../core/persistence/project-init.js';
 import { BudgetGuard } from '../core/app/budget-guard.js';
 import { EntryModeStore } from '../core/novice/entry-mode.js';
+import { GlobalInspirationStore } from '../core/novice/inspiration-store.js';
+import { measureContrastRatio } from '../core/novice/inspiration-engine.js';
+import {
+  InspirationCategorySchema,
+  type InspirationCategory,
+  type ToolAuditFinding,
+} from '../core/novice/inspiration-schema.js';
 import { listNoviceTemplates } from '../core/novice/template-catalog.js';
-import { stopAllDemoPreviewServers } from '../core/novice/demo-preview-server.js';
+import {
+  DemoPreviewServer,
+  globalDemoPreviewRegistry,
+  stopAllDemoPreviewServers,
+} from '../core/novice/demo-preview-server.js';
 import { CloudflarePagesConfigStore } from '../core/novice/cloudflare-pages.js';
 import { DisclosureStore, buildDisclosure } from '../core/app/disclosure.js';
 import { AppStore } from '../core/app/app-store.js';
@@ -46,6 +59,7 @@ import {
   AiSettingsStore,
   buildSameAiNotice,
   buildVerifiedAiChannels,
+  resolveAuthorizedVisionChannel,
   type AiChannelId,
   type GlobalAiSettingsView,
 } from '../core/app/ai-settings.js';
@@ -93,6 +107,7 @@ function showSaveDialogForMain(options: Electron.SaveDialogOptions, explicitPare
 
 const dataDir = () => app.getPath('userData');
 const recent = () => new RecentProjects(dataDir(), {}, STORE_OPTS);
+const projectSessions = () => new ProjectSessionStore(dataDir(), STORE_OPTS);
 const disclosureStore = () => new DisclosureStore(dataDir(), STORE_OPTS);
 const safeStorageVault: SecretVault = {
   async isAvailable() {
@@ -151,6 +166,49 @@ function getCloudflarePagesConfigStore(): CloudflarePagesConfigStore {
     cloudflareConfigSingleton = new CloudflarePagesConfigStore(dataDir(), safeStorageVault, STORE_OPTS);
   }
   return cloudflareConfigSingleton;
+}
+let globalInspirationSingleton: GlobalInspirationStore | null = null;
+function getGlobalInspirationStore(): GlobalInspirationStore {
+  if (!globalInspirationSingleton) {
+    globalInspirationSingleton = new GlobalInspirationStore({
+      dataDir: dataDir(),
+      storeOptions: STORE_OPTS,
+      isDisclosureAccepted: async () => (await disclosureStore().get()) !== null,
+      pickReferenceImage: async () => {
+        const r = await showOpenDialogForMain({
+          properties: ['openFile'],
+          title: '选择要存入「我的灵感库」的参考截图',
+          filters: [{ name: '参考截图（PNG / JPG / WebP / GIF）', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+        });
+        return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+      },
+      readApprovedClipboardLink: async () => {
+        const clipText = String(await Promise.resolve(clipboard.readText())).trim();
+        if (!/^https:\/\/[^\s]+$/i.test(clipText)) {
+          throw new Error(
+            '系统剪贴板当前没有单个以 https:// 开头的公开网址。请先复制公开网页地址，或直接在下方粘贴文章正文。',
+          );
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(clipText);
+        } catch {
+          throw new Error('系统剪贴板中的网址格式无效。');
+        }
+        const confirmRes = await dialog.showMessageBox({
+          type: 'question',
+          buttons: ['取消', '确认读取该公开网页'],
+          defaultId: 1,
+          cancelId: 0,
+          title: '确认读取公开灵感网页',
+          message: `是否由主进程尝试公开只读访问以下网址？\n\n域名：${parsed.hostname}\n地址：${parsed.href.slice(0, 180)}`,
+          detail: '系统绝不会携带你的浏览器 Cookie 或登录态；若该网页受限或需登录，将自动保存为待补正文线索。',
+        });
+        return confirmRes.response === 1 ? parsed.href : null;
+      },
+    });
+  }
+  return globalInspirationSingleton;
 }
 function resolveBundledBinDir(): string | undefined {
   if (app.isPackaged) {
@@ -409,6 +467,1035 @@ function controllerFor(projectId: unknown): TaskController {
   return openProjects.require(projectId).controller;
 }
 
+interface BrowserViewportProbeSample {
+  selector: string;
+  classification: 'evaluable' | 'readability_issue' | 'needs_manual_review';
+  issueKind?:
+    | 'transparent_business_text'
+    | 'unparsed_fg_color'
+    | 'unparsed_bg_color'
+    | 'svg_text_fill'
+    | 'complex_compositing'
+    | 'collapsed_or_offscreen_box';
+  rawColor?: string;
+  fgHex: string | null;
+  bgHex: string | null;
+  isLargeText: boolean;
+  cumulativeOpacity: number;
+  fgAlpha: number;
+  hasTranslucentFg: boolean;
+  hasTranslucentBg: boolean;
+  hasComplexBg: boolean;
+  hasComplexCompositing: boolean;
+}
+
+interface BrowserViewportProbeResult {
+  innerWidth: number;
+  clientWidth: number;
+  scrollWidth: number;
+  overflowCulprit: { selector: string; width: number; right: number } | null;
+  headingMissingOrClipped: boolean;
+  excludedTextCarrierCount: number;
+  totalTextCandidateCount: number;
+  uninspectedCandidateCount: number;
+  contrastSamples: BrowserViewportProbeSample[];
+}
+
+async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditFinding[]> {
+  let ephemeralServer: DemoPreviewServer | null = null;
+  let win: BrowserWindow | null = null;
+  let dbgAttached = false;
+  try {
+    let previewOrigin = globalDemoPreviewRegistry.getInfo(projectRoot).previewOrigin;
+    if (!previewOrigin) {
+      ephemeralServer = new DemoPreviewServer(projectRoot);
+      const started = await ephemeralServer.start();
+      previewOrigin = started.previewOrigin;
+    }
+    if (!previewOrigin || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(previewOrigin)) {
+      throw new Error('无法启动受控本机回环预览以执行真实浏览器排版核验。');
+    }
+    const allowedOriginUrl = new URL(previewOrigin);
+
+    win = new BrowserWindow({
+      show: false,
+      frame: false,
+      width: 1440,
+      height: 900,
+      useContentSize: true,
+      paintWhenInitiallyHidden: true,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+      },
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (ev, targetUrl) => {
+      try {
+        if (new URL(targetUrl).origin !== allowedOriginUrl.origin) {
+          ev.preventDefault();
+        }
+      } catch {
+        ev.preventDefault();
+      }
+    });
+
+    try {
+      win.webContents.debugger.attach('1.3');
+      dbgAttached = true;
+    } catch {
+      dbgAttached = false;
+    }
+    await win.loadURL(`${allowedOriginUrl.origin}/index.html`);
+
+    const findings: ToolAuditFinding[] = [];
+    const seenContrastKeys = new Set<string>();
+    const viewports = [320, 390, 768, 1440] as const;
+    let allViewportsPositivelyPassed = true;
+
+    for (const vp of viewports) {
+      if (dbgAttached) {
+        await win.webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
+          width: vp,
+          height: 900,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+      } else {
+        win.setContentSize(vp, 900);
+      }
+
+      const probe = (await win.webContents.executeJavaScript(`
+        (async () => {
+          await new Promise((r) => setTimeout(r, 32));
+          // R7-01：严格区分「已解析颜色（含 transparent、rgb/rgba、百分比 alpha、hex）」与「无法可靠解析的现代颜色（oklch/lab/lch/color 等）」，严禁将未知颜色静默默认为透明色！
+          function parseColorChannel(token) {
+            const s = String(token || '').trim();
+            if (!s) return NaN;
+            if (s.endsWith('%')) {
+              const pct = Number(s.slice(0, -1));
+              return Number.isFinite(pct) ? (pct / 100) * 255 : NaN;
+            }
+            return Number(s);
+          }
+          function parseAlphaChannel(token) {
+            if (token === undefined || token === null || token === '') return 1;
+            const s = String(token).trim();
+            if (s.endsWith('%')) {
+              const pct = Number(s.slice(0, -1));
+              return Number.isFinite(pct) ? Math.max(0, Math.min(1, pct / 100)) : NaN;
+            }
+            const num = Number(s);
+            return Number.isFinite(num) ? Math.max(0, Math.min(1, num)) : NaN;
+          }
+          function parseCssColor(str, emptyIsTransparent) {
+            if (str === undefined || str === null || String(str).trim() === '') {
+              if (emptyIsTransparent) return { parsed: true, rgba: [0, 0, 0, 0], raw: '' };
+              return { parsed: false, rgba: null, raw: '' };
+            }
+            const raw = String(str).trim();
+            const lower = raw.toLowerCase();
+            if (lower === 'transparent') {
+              return { parsed: true, rgba: [0, 0, 0, 0], raw };
+            }
+            const m = raw.match(
+              /^rgba?\\(\\s*([\\d.]+%?)[,\\s]+([\\d.]+%?)[,\\s]+([\\d.]+%?)(?:\\s*[,/]\\s*([\\d.]+%?))?\\s*\\)$/i,
+            );
+            if (m) {
+              const r = parseColorChannel(m[1]);
+              const g = parseColorChannel(m[2]);
+              const b = parseColorChannel(m[3]);
+              const a = parseAlphaChannel(m[4]);
+              if ([r, g, b, a].every(Number.isFinite)) {
+                return {
+                  parsed: true,
+                  rgba: [
+                    Math.max(0, Math.min(255, r)),
+                    Math.max(0, Math.min(255, g)),
+                    Math.max(0, Math.min(255, b)),
+                    a,
+                  ],
+                  raw,
+                };
+              }
+              return { parsed: false, rgba: null, raw };
+            }
+            const hm = raw.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+            if (hm) {
+              const h = hm[1];
+              if (h.length === 3 || h.length === 4) {
+                const r = parseInt(h[0] + h[0], 16);
+                const g = parseInt(h[1] + h[1], 16);
+                const b = parseInt(h[2] + h[2], 16);
+                const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+                return { parsed: true, rgba: [r, g, b, a], raw };
+              }
+              const r = parseInt(h.slice(0, 2), 16);
+              const g = parseInt(h.slice(2, 4), 16);
+              const b = parseInt(h.slice(4, 6), 16);
+              const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+              return { parsed: true, rgba: [r, g, b, a], raw };
+            }
+            return { parsed: false, rgba: null, raw };
+          }
+          function blend(topRgba, baseRgb) {
+            const a = topRgba[3];
+            if (a <= 0) return baseRgb;
+            if (a >= 1) return [topRgba[0], topRgba[1], topRgba[2]];
+            return [
+              topRgba[0] * a + baseRgb[0] * (1 - a),
+              topRgba[1] * a + baseRgb[1] * (1 - a),
+              topRgba[2] * a + baseRgb[2] * (1 - a),
+            ];
+          }
+          function toHex(rgb) {
+            return (
+              '#' +
+              rgb
+                .map((n) => Math.round(Math.max(0, Math.min(255, n))).toString(16).padStart(2, '0'))
+                .join('')
+                .toUpperCase()
+            );
+          }
+          function describeEl(el) {
+            if (!el || !el.tagName) return 'body';
+            const tag = String(el.tagName).toLowerCase();
+            if (el.id) return tag + '#' + String(el.id).slice(0, 48);
+            const cls = typeof el.className === 'string' && el.className.trim()
+              ? '.' + el.className.trim().split(/\\s+/)[0].slice(0, 48)
+              : '';
+            return tag + cls;
+          }
+          const NON_RENDERED_TAGS = new Set([
+            'SCRIPT',
+            'STYLE',
+            'NOSCRIPT',
+            'TEMPLATE',
+            'HEAD',
+            'TITLE',
+            'META',
+            'LINK',
+            'OPTION',
+            'OPTGROUP',
+          ]);
+          const NATIVE_DISABLEABLE_TAGS = new Set([
+            'BUTTON',
+            'INPUT',
+            'SELECT',
+            'TEXTAREA',
+            'OPTION',
+            'OPTGROUP',
+          ]);
+          const INTERACTIVE_ARIA_ROLES = new Set([
+            'button',
+            'menuitem',
+            'menuitemcheckbox',
+            'menuitemradio',
+            'tab',
+            'option',
+            'switch',
+            'checkbox',
+            'radio',
+            'combobox',
+            'listbox',
+            'slider',
+            'spinbutton',
+            'textbox',
+            'link',
+          ]);
+          function isNonRenderedNode(el) {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const tag = String(cur.tagName || '').toUpperCase();
+              if (NON_RENDERED_TAGS.has(tag)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          function isInsideClosedDetails(el) {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const parent = cur.parentElement;
+              if (
+                parent &&
+                String(parent.tagName || '').toUpperCase() === 'DETAILS' &&
+                !(typeof parent.hasAttribute === 'function' ? parent.hasAttribute('open') : Boolean(parent.open))
+              ) {
+                if (String(cur.tagName || '').toUpperCase() !== 'SUMMARY') {
+                  return true;
+                }
+              }
+              cur = parent;
+            }
+            return false;
+          }
+          function isDisabledByAncestorFieldset(controlEl) {
+            let cur = controlEl ? controlEl.parentElement : null;
+            let prev = controlEl;
+            while (cur && cur.nodeType === 1) {
+              if (
+                String(cur.tagName || '').toUpperCase() === 'FIELDSET' &&
+                ((typeof cur.hasAttribute === 'function' && cur.hasAttribute('disabled')) || cur.disabled === true)
+              ) {
+                // 按 HTML 规范：首个直接子 <legend> 内的表单控件不受 fieldset[disabled] 禁用影响
+                let firstLegend = null;
+                if (cur.children && cur.children.length > 0) {
+                  for (const ch of Array.from(cur.children)) {
+                    if (ch && String(ch.tagName || '').toUpperCase() === 'LEGEND') {
+                      firstLegend = ch;
+                      break;
+                    }
+                  }
+                }
+                if (firstLegend && (prev === firstLegend || isDescendantOf(controlEl, firstLegend))) {
+                  return false;
+                }
+                return true;
+              }
+              prev = cur;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          // R7-01：仅合法可禁用交互控件可归入「1. 合法排除」，绝不允许普通容器 <div disabled> / <section aria-disabled="true"> / <fieldset disabled><p> 使正文退出检查！
+          function isInsideRealDisabledControl(el) {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const tag = String(cur.tagName || '').toUpperCase();
+              const ariaDisabled =
+                typeof cur.getAttribute === 'function' && cur.getAttribute('aria-disabled') === 'true';
+              if (NATIVE_DISABLEABLE_TAGS.has(tag)) {
+                const nativeDisabled =
+                  (typeof cur.matches === 'function' && cur.matches(':disabled')) ||
+                  (typeof cur.hasAttribute === 'function' && cur.hasAttribute('disabled')) ||
+                  cur.disabled === true ||
+                  isDisabledByAncestorFieldset(cur);
+                if (nativeDisabled || ariaDisabled) {
+                  return true;
+                }
+              } else if (ariaDisabled) {
+                const role =
+                  typeof cur.getAttribute === 'function'
+                    ? String(cur.getAttribute('role') || '').trim().toLowerCase()
+                    : '';
+                const isAnchorLink =
+                  tag === 'A' &&
+                  typeof cur.hasAttribute === 'function' &&
+                  cur.hasAttribute('href');
+                if (isAnchorLink || INTERACTIVE_ARIA_ROLES.has(role)) {
+                  return true;
+                }
+              }
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          function isDescendantOf(node, ancestor) {
+            let cur = node ? node.parentElement : null;
+            while (cur) {
+              if (cur === ancestor) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          }
+          function getRenderChainInfo(el) {
+            let cur = el;
+            let hidden = false;
+            let resolvedVisibility = '';
+            let cumulativeOpacity = 1;
+            let hasComplexBg = false;
+            let hasTranslucentBg = false;
+            let hasUnparsedBg = false;
+            let unparsedBgRaw = '';
+            let hasComplexCompositing = false;
+            while (cur && cur.nodeType === 1) {
+              const st = window.getComputedStyle(cur);
+              const hiddenAttr =
+                typeof cur.hasAttribute === 'function' &&
+                cur.hasAttribute('hidden') &&
+                String(cur.getAttribute('hidden') || '').toLowerCase() !== 'until-found';
+              // R8-01：严格区分「整树不可恢复的隐藏（display:none / [hidden] / content-visibility:hidden）」与「允许子元素 visibility:visible 恢复的继承属性 visibility」
+              if (
+                hiddenAttr ||
+                st.display === 'none' ||
+                st.contentVisibility === 'hidden'
+              ) {
+                hidden = true;
+              }
+              const nodeVis = String(st.visibility || '').trim().toLowerCase();
+              if (!resolvedVisibility && nodeVis) {
+                resolvedVisibility = nodeVis;
+              }
+              const rawOp = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
+              const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
+              cumulativeOpacity *= op;
+              // 仅当当前节点自身参与绘制（非 visibility:hidden/collapse）时，其背景色/背景图才真正绘制到屏幕上
+              const nodeBoxPainted = nodeVis !== 'hidden' && nodeVis !== 'collapse';
+              if (nodeBoxPainted) {
+                if (st.backgroundImage && st.backgroundImage !== 'none') {
+                  hasComplexBg = true;
+                }
+                const bgParsed = parseCssColor(st.backgroundColor, true);
+                if (!bgParsed.parsed) {
+                  hasUnparsedBg = true;
+                  if (!unparsedBgRaw) unparsedBgRaw = bgParsed.raw;
+                } else if (bgParsed.rgba[3] > 0.001 && bgParsed.rgba[3] < 0.999) {
+                  hasTranslucentBg = true;
+                }
+              }
+              if (st.mixBlendMode && st.mixBlendMode !== 'normal') {
+                hasComplexCompositing = true;
+              }
+              if (st.filter && st.filter !== 'none') {
+                hasComplexCompositing = true;
+              }
+              if (st.backgroundClip === 'text' || st.webkitBackgroundClip === 'text') {
+                hasComplexCompositing = true;
+              }
+              cur = cur.parentElement;
+            }
+            if (resolvedVisibility === 'hidden' || resolvedVisibility === 'collapse') {
+              hidden = true;
+            }
+            return {
+              hidden,
+              cumulativeOpacity,
+              hasComplexBg,
+              hasTranslucentBg,
+              hasUnparsedBg,
+              unparsedBgRaw,
+              hasComplexCompositing,
+            };
+          }
+          function isBoxVisibleForOverflow(el) {
+            const info = getRenderChainInfo(el);
+            return !info.hidden && info.cumulativeOpacity > 0.001;
+          }
+          function effectiveBgInfo(el) {
+            const chain = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              chain.unshift(cur);
+              cur = cur.parentElement;
+            }
+            let rgb = [255, 255, 255];
+            let ancestorOpacity = 1;
+            let hasUnparsedBg = false;
+            let unparsedBgRaw = '';
+            for (const node of chain) {
+              const st = window.getComputedStyle(node);
+              const rawOp = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
+              const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
+              ancestorOpacity *= op;
+              // R8-01：visibility:hidden/collapse 的祖先盒不绘制自身背景，跳过其背景色避免误用未绘制深底掩盖白底白字
+              const nodeVis = String(st.visibility || '').trim().toLowerCase();
+              if (nodeVis === 'hidden' || nodeVis === 'collapse') {
+                continue;
+              }
+              const bgParsed = parseCssColor(st.backgroundColor, true);
+              if (!bgParsed.parsed) {
+                hasUnparsedBg = true;
+                if (!unparsedBgRaw) unparsedBgRaw = bgParsed.raw;
+              } else if (bgParsed.rgba[3] > 0) {
+                rgb = blend(
+                  [bgParsed.rgba[0], bgParsed.rgba[1], bgParsed.rgba[2], bgParsed.rgba[3] * ancestorOpacity],
+                  rgb,
+                );
+              }
+            }
+            return { rgb, hasUnparsedBg, unparsedBgRaw };
+          }
+
+          const innerWidth = window.innerWidth;
+          const docEl = document.documentElement;
+          const clientWidth = docEl ? docEl.clientWidth : innerWidth;
+          const scrollWidth = Math.max(
+            docEl ? docEl.scrollWidth : 0,
+            document.body ? document.body.scrollWidth : 0,
+          );
+
+          const baseMatches = Array.from(
+            document.querySelectorAll(
+              'body, h1, h2, h3, h4, h5, h6, p, li, a, button, span, strong, em, small, label, td, th, figcaption, blockquote, .price-badge, .primary-btn',
+            ),
+          );
+          const allBodyNodes =
+            document.body && typeof document.body.querySelectorAll === 'function'
+              ? Array.from(document.body.querySelectorAll('*'))
+              : [];
+          const uniqueElements = [];
+          const seenNodes = new Set();
+          for (const node of [...baseMatches, ...allBodyNodes]) {
+            if (node && !seenNodes.has(node)) {
+              seenNodes.add(node);
+              uniqueElements.push(node);
+            }
+          }
+
+          function getOwnDirectText(el) {
+            if (!el) return '';
+            if (el.childNodes && typeof el.childNodes.length === 'number' && el.childNodes.length > 0) {
+              let out = '';
+              for (const child of Array.from(el.childNodes)) {
+                if (child && child.nodeType === 3) {
+                  out += String(child.nodeValue || '');
+                }
+              }
+              return out.trim();
+            }
+            const queriedDesc =
+              typeof el.querySelectorAll === 'function' ? Array.from(el.querySelectorAll('*')) : [];
+            const knownDesc = uniqueElements.filter((n) => n !== el && isDescendantOf(n, el));
+            const descSet = new Set([...queriedDesc, ...knownDesc]);
+            if (descSet.size === 0) {
+              return String(el.textContent || '').trim();
+            }
+            const descArr = Array.from(descSet);
+            const topKids = descArr.filter(
+              (d) =>
+                d.parentElement === el ||
+                !descArr.some((other) => other !== d && isDescendantOf(d, other)),
+            );
+            const kidsText = topKids.map((k) => String(k.textContent || '')).join('').trim();
+            const fullText = String(el.textContent || '').trim();
+            return kidsText === fullText ? '' : fullText;
+          }
+
+          let overflowCulprit = null;
+          if (scrollWidth > clientWidth + 1 && document.body) {
+            for (const node of allBodyNodes) {
+              if (isNonRenderedNode(node) || !isBoxVisibleForOverflow(node)) continue;
+              const rect = node.getBoundingClientRect();
+              if (rect.width > 0 && rect.right > clientWidth + 1) {
+                overflowCulprit = {
+                  selector: describeEl(node),
+                  width: Math.round(rect.width),
+                  right: Math.round(rect.right),
+                };
+                break;
+              }
+            }
+          }
+
+          const allH1s =
+            typeof document.querySelectorAll === 'function'
+              ? Array.from(document.querySelectorAll('h1'))
+              : [];
+          const singleH1 = document.querySelector('h1');
+          const h1List = allH1s.length > 0 ? allH1s : singleH1 ? [singleH1] : [];
+          const h1 =
+            h1List.find((cand) => !getRenderChainInfo(cand).hidden && !isInsideClosedDetails(cand)) ||
+            h1List[0] ||
+            null;
+          const h1Info = h1 ? getRenderChainInfo(h1) : null;
+          const h1Rect = h1 ? h1.getBoundingClientRect() : null;
+          const h1SubtreeSet = new Set();
+          if (h1) {
+            h1SubtreeSet.add(h1);
+            if (typeof h1.querySelectorAll === 'function') {
+              for (const d of Array.from(h1.querySelectorAll('*'))) {
+                if (d) h1SubtreeSet.add(d);
+              }
+            }
+            for (const n of uniqueElements) {
+              if (n && isDescendantOf(n, h1)) {
+                h1SubtreeSet.add(n);
+              }
+            }
+          }
+          const h1TextCarriers = Array.from(h1SubtreeSet).filter(
+            (n) => !isNonRenderedNode(n) && getOwnDirectText(n).length > 0,
+          );
+          let hasVisibleHeadingCarrier = false;
+          let hasNearTransparentHeadingCarrier = false;
+          for (const tNode of h1TextCarriers) {
+            const tInfo = getRenderChainInfo(tNode);
+            if (tInfo.hidden) continue;
+            const tFgParsed = parseCssColor(window.getComputedStyle(tNode).color, false);
+            const tRect = typeof tNode.getBoundingClientRect === 'function' ? tNode.getBoundingClientRect() : h1Rect;
+            const rectOk =
+              !tRect ||
+              (tRect.width >= 4 &&
+                tRect.height >= 4 &&
+                tRect.right > 0 &&
+                tRect.left < innerWidth &&
+                (tRect.bottom === undefined || tRect.bottom > 0));
+            if (tFgParsed.parsed) {
+              const effAlpha = tInfo.cumulativeOpacity * tFgParsed.rgba[3];
+              if (effAlpha < 0.2) {
+                hasNearTransparentHeadingCarrier = true;
+              } else if (rectOk) {
+                hasVisibleHeadingCarrier = true;
+              }
+            } else {
+              // 不可解析颜色的 h1 交由统一文本载体循环标记 browser-unparsed-color 人工确认，但仍校验祖先透明度与几何位置
+              if (tInfo.cumulativeOpacity < 0.2) {
+                hasNearTransparentHeadingCarrier = true;
+              } else if (rectOk) {
+                hasVisibleHeadingCarrier = true;
+              }
+            }
+          }
+
+          const headingMissingOrClipped = Boolean(
+            !h1 ||
+              !h1Info ||
+              h1Info.hidden ||
+              isInsideClosedDetails(h1) ||
+              h1Info.cumulativeOpacity < 0.2 ||
+              !String(h1.textContent || '').trim() ||
+              !h1Rect ||
+              h1Rect.width < 20 ||
+              h1Rect.height < 10 ||
+              h1Rect.right <= 0 ||
+              h1Rect.left >= innerWidth ||
+              (h1Rect.bottom !== undefined && h1Rect.bottom <= 0) ||
+              h1TextCarriers.length === 0 ||
+              !hasVisibleHeadingCarrier ||
+              hasNearTransparentHeadingCarrier,
+          );
+
+          // R7-01：统一文字检查结果四分类——先分离「1. 合法排除」，其余所有直接文本载体严禁静默跳过！
+          const MAX_INSPECTED_TEXT_CARRIERS = 2000;
+          const activeTextCarriers = [];
+          let excludedTextCarrierCount = 0;
+          for (const el of uniqueElements) {
+            if (isNonRenderedNode(el)) {
+              if (getOwnDirectText(el).length > 0) excludedTextCarrierCount += 1;
+              continue;
+            }
+            if (getOwnDirectText(el).length === 0) continue;
+            const chainInfo = getRenderChainInfo(el);
+            if (
+              chainInfo.hidden ||
+              isInsideClosedDetails(el) ||
+              isInsideRealDisabledControl(el)
+            ) {
+              excludedTextCarrierCount += 1;
+              continue;
+            }
+            activeTextCarriers.push({ el, chainInfo });
+          }
+
+          const totalTextCandidateCount = activeTextCarriers.length;
+          const inspectedCarriers = activeTextCarriers.slice(0, MAX_INSPECTED_TEXT_CARRIERS);
+          const uninspectedCandidateCount = Math.max(0, totalTextCandidateCount - inspectedCarriers.length);
+
+          const contrastSamples = [];
+          for (const { el, chainInfo: info } of inspectedCarriers) {
+            const st = window.getComputedStyle(el);
+            const tag = String(el.tagName || '').toUpperCase();
+            const fontSize = parseFloat(st.fontSize || '16') || 16;
+            const fontWeight = parseInt(st.fontWeight || '400', 10) || 400;
+            const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+            const selector = describeEl(el);
+
+            // 4. 证据不足：SVG <text>/<tspan> 实际由 fill 绘制而非 CSS color
+            if (tag === 'TEXT' || tag === 'TSPAN') {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'svg_text_fill',
+                fgHex: null,
+                bgHex: null,
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: 1,
+                hasTranslucentFg: false,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing: true,
+              });
+              continue;
+            }
+
+            const fgParsed = parseCssColor(st.color, false);
+            const bgInfo = effectiveBgInfo(el);
+            const hasUnparsedBg = info.hasUnparsedBg || bgInfo.hasUnparsedBg;
+            const unparsedBgRaw = info.unparsedBgRaw || bgInfo.unparsedBgRaw;
+
+            // 4. 证据不足：前景色无法可靠解析（如 oklch / lab / lch / color(display-p3 ...)）
+            if (!fgParsed.parsed) {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'unparsed_fg_color',
+                rawColor: fgParsed.raw || '(empty)',
+                fgHex: null,
+                bgHex: hasUnparsedBg ? null : toHex(bgInfo.rgb),
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: 1,
+                hasTranslucentFg: false,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing: info.hasComplexCompositing,
+              });
+              continue;
+            }
+
+            // 4. 证据不足：背景色无法可靠解析（如祖先 background-color: oklch(...)），禁止回退为白底 #FFFFFF
+            if (hasUnparsedBg) {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'unparsed_bg_color',
+                rawColor: unparsedBgRaw || '(unparsed)',
+                fgHex: toHex([fgParsed.rgba[0], fgParsed.rgba[1], fgParsed.rgba[2]]),
+                bgHex: null,
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
+                hasTranslucentFg: fgParsed.rgba[3] < 0.999 || info.cumulativeOpacity < 0.999,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing: info.hasComplexCompositing,
+              });
+              continue;
+            }
+
+            const effectiveFgAlpha = fgParsed.rgba[3] * info.cumulativeOpacity;
+            const hasTextFillOverride = Boolean(
+              st.webkitTextFillColor &&
+                st.color &&
+                String(st.webkitTextFillColor).trim() !== '' &&
+                String(st.webkitTextFillColor).trim().toLowerCase() !== String(st.color).trim().toLowerCase(),
+            );
+            const hasComplexCompositing = info.hasComplexCompositing || hasTextFillOverride;
+
+            // 3. 已发现可读性问题：完全透明业务正文（color:transparent / rgba(...,0) / 祖先 opacity:0），严禁静默跳过！
+            if (effectiveFgAlpha <= 0.001) {
+              contrastSamples.push({
+                selector,
+                classification: 'readability_issue',
+                issueKind: 'transparent_business_text',
+                rawColor: fgParsed.raw,
+                fgHex: toHex(bgInfo.rgb),
+                bgHex: toHex(bgInfo.rgb),
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
+                hasTranslucentFg: true,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing,
+              });
+              continue;
+            }
+
+            const rect = el.getBoundingClientRect();
+            const boxCollapsedOrOffscreen = Boolean(
+              !rect ||
+                rect.width <= 0.5 ||
+                rect.height <= 0.5 ||
+                rect.right <= 0 ||
+                rect.left >= innerWidth ||
+                (rect.bottom !== undefined && rect.bottom <= 0),
+            );
+            // 4. 证据不足：非隐藏业务正文尺寸塌陷或移出视口外（如 font-size:0 / top:-9999px / left:-9999px），禁止静默跳过！
+            if (boxCollapsedOrOffscreen) {
+              contrastSamples.push({
+                selector,
+                classification: 'needs_manual_review',
+                issueKind: 'collapsed_or_offscreen_box',
+                fgHex: toHex([fgParsed.rgba[0], fgParsed.rgba[1], fgParsed.rgba[2]]),
+                bgHex: toHex(bgInfo.rgb),
+                isLargeText,
+                cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+                fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
+                hasTranslucentFg: fgParsed.rgba[3] < 0.999 || info.cumulativeOpacity < 0.999,
+                hasTranslucentBg: info.hasTranslucentBg,
+                hasComplexBg: info.hasComplexBg,
+                hasComplexCompositing,
+              });
+              continue;
+            }
+
+            const attenuatedFg = [fgParsed.rgba[0], fgParsed.rgba[1], fgParsed.rgba[2], effectiveFgAlpha];
+            const fgRgb = blend(attenuatedFg, bgInfo.rgb);
+            const hasTranslucentFg = fgParsed.rgba[3] < 0.999 || info.cumulativeOpacity < 0.999;
+            contrastSamples.push({
+              selector,
+              classification: 'evaluable',
+              fgHex: toHex(fgRgb),
+              bgHex: toHex(bgInfo.rgb),
+              isLargeText,
+              cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+              fgAlpha: Number(fgParsed.rgba[3].toFixed(4)),
+              hasTranslucentFg,
+              hasTranslucentBg: info.hasTranslucentBg,
+              hasComplexBg: info.hasComplexBg,
+              hasComplexCompositing,
+            });
+          }
+
+          return {
+            innerWidth,
+            clientWidth,
+            scrollWidth,
+            overflowCulprit,
+            headingMissingOrClipped,
+            excludedTextCarrierCount,
+            totalTextCandidateCount,
+            uninspectedCandidateCount,
+            contrastSamples,
+          };
+        })()
+      `)) as BrowserViewportProbeResult;
+
+      let viewportPassedCarrierCount = 0;
+      let viewportReadabilityIssueCount = 0;
+      let viewportNeedsManualReviewCount = probe.uninspectedCandidateCount;
+
+      if (probe.innerWidth !== vp) {
+        allViewportsPositivelyPassed = false;
+        findings.push({
+          ruleId: 'browser-viewport-mismatch',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `window @${vp}px`,
+          measuredValue: `期望内部视口 ${vp}px，实测 ${probe.innerWidth}px`,
+          plainExplanation: `真实浏览器在切换至 ${vp}px 档位时未能取得精确视口宽度，无法将该档位判为已通过。`,
+          plainFix: '请检查预览窗口尺寸限制或设备视口模拟状态后重新运行排版检查。',
+        });
+      }
+
+      if (probe.scrollWidth > probe.clientWidth + 1) {
+        allViewportsPositivelyPassed = false;
+        const culprit = probe.overflowCulprit;
+        findings.push({
+          ruleId: vp <= 390 ? 'mobile-320-overflow' : 'browser-responsive-overflow',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `${culprit ? culprit.selector : 'body'} @${vp}px`.slice(0, 160),
+          measuredValue: `视口 ${vp}px 下页面内容总宽 ${probe.scrollWidth}px（超出 ${probe.scrollWidth - probe.clientWidth}px）`,
+          plainExplanation: `真实 Chromium 在 ${vp}px 内部视口渲染时出现横向滚动溢出${culprit ? `（${culprit.selector} 实测右边界 ${culprit.right}px）` : ''}，访客浏览需要左右拖动。`,
+          plainFix: '请将该区域宽度改为 max-width: 100% 或在小屏断点下改为单列纵向换行排布。',
+        });
+      }
+
+      if (probe.headingMissingOrClipped) {
+        allViewportsPositivelyPassed = false;
+        findings.push({
+          ruleId: 'browser-usability-heading',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `h1 @${vp}px`,
+          measuredValue: `视口 ${vp}px 下主标题隐藏、不可见或被裁切`,
+          plainExplanation: `在 ${vp}px 视口下未检测到真实可见的页面主标题（h1），影响访客首屏识别。`,
+          plainFix: '请保留非空且可见（非 display:none / visibility:hidden / opacity:0）的 h1 主标题。',
+        });
+      }
+
+      if (probe.uninspectedCandidateCount > 0) {
+        allViewportsPositivelyPassed = false;
+        findings.push({
+          ruleId: 'browser-partial-coverage',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `body @${vp}px`,
+          measuredValue: `页面共有 ${probe.totalTextCandidateCount} 个待检文本节点，尚有 ${probe.uninspectedCandidateCount} 个未覆盖`,
+          plainExplanation: `在 ${vp}px 视口下页面文本节点超出单次确定性核验上限，存在未覆盖文本样本，不能宣称全页面确定性达标。`,
+          plainFix: '请精简单页超长元素或拆分独立详情页后重新执行可读性检查。',
+        });
+      }
+
+      for (const sample of probe.contrastSamples) {
+        if (sample.classification === 'readability_issue') {
+          viewportReadabilityIssueCount += 1;
+          const dedupeKey = `trans|${sample.selector}|${sample.cumulativeOpacity}|${sample.fgAlpha}`;
+          if (!seenContrastKeys.has(dedupeKey)) {
+            seenContrastKeys.add(dedupeKey);
+            findings.push({
+              ruleId: 'wcag-computed-contrast',
+              severity: 'warn',
+              file: 'styles.css',
+              line: 1,
+              selector: `${sample.selector} @${vp}px`.slice(0, 160),
+              measuredValue: `1:1（完全透明业务文本，累计不透明度 ${sample.cumulativeOpacity}，前景色 alpha=${sample.fgAlpha}，原始值 ${sample.rawColor ?? 'transparent'}）`,
+              plainExplanation: `真实浏览器在 ${vp}px 视口下检测到「${sample.selector}」的正文为完全透明状态（不可见），访客无法阅读该段业务文字。`,
+              plainFix: '请移除 color: transparent 或过低/为零的祖先 opacity，为正文设置清晰不透明颜色；若为刻意隐藏内容请使用 display: none 或折叠元素。',
+            });
+          }
+          continue;
+        }
+
+        if (sample.classification === 'needs_manual_review') {
+          viewportNeedsManualReviewCount += 1;
+          if (sample.issueKind === 'unparsed_fg_color' || sample.issueKind === 'unparsed_bg_color') {
+            const colorRole = sample.issueKind === 'unparsed_fg_color' ? '前景色' : '背景色';
+            const dedupeKey = `unparsed|${sample.issueKind}|${sample.selector}|${sample.rawColor ?? ''}`;
+            if (!seenContrastKeys.has(dedupeKey)) {
+              seenContrastKeys.add(dedupeKey);
+              findings.push({
+                ruleId: 'browser-unparsed-color',
+                severity: 'warn',
+                file: 'styles.css',
+                line: 1,
+                selector: `${sample.selector} @${vp}px`.slice(0, 160),
+                measuredValue: `无法可靠解析的${colorRole}格式：${sample.rawColor ?? 'unknown'}（需人工确认对比度）`,
+                plainExplanation: `元素「${sample.selector}」使用了当前静态换算未覆盖的现代色彩表达式（${sample.rawColor ?? 'unknown'}），无法自动证明对比度达标，禁止误报为确定性通过。`,
+                plainFix: '请改用标准 sRGB 十六进制或 rgb() 纯色以通过自动核验，或在真机预览中人工确认文字清晰可读。',
+              });
+            }
+          } else if (sample.issueKind === 'collapsed_or_offscreen_box') {
+            const dedupeKey = `offbox|${sample.selector}|${vp}`;
+            if (!seenContrastKeys.has(dedupeKey)) {
+              seenContrastKeys.add(dedupeKey);
+              findings.push({
+                ruleId: 'browser-partial-coverage',
+                severity: 'warn',
+                file: 'index.html',
+                line: 1,
+                selector: `${sample.selector} @${vp}px`.slice(0, 160),
+                measuredValue: `文本盒尺寸过小或位于 ${vp}px 可视区域之外，检查证据不足`,
+                plainExplanation: `元素「${sample.selector}」包含正文文本，但在 ${vp}px 视口下盒尺寸为零或被移出可视区，无法完成确定性可读核验。`,
+                plainFix: '请检查是否存在 font-size: 0、高度塌陷或负定位移出屏幕的文字样式，或在预览中人工确认。',
+              });
+            }
+          } else {
+            const dedupeKey = `comp|${sample.issueKind ?? 'other'}|${sample.selector}`;
+            if (!seenContrastKeys.has(dedupeKey)) {
+              seenContrastKeys.add(dedupeKey);
+              findings.push({
+                ruleId: 'browser-translucent-or-complex-contrast',
+                severity: 'warn',
+                file: 'styles.css',
+                line: 1,
+                selector: `${sample.selector} @${vp}px`.slice(0, 160),
+                measuredValue:
+                  sample.issueKind === 'svg_text_fill'
+                    ? '内联 SVG 文本使用 fill 绘制，需人工确认对比度'
+                    : '存在滤镜、混合模式或文本填充覆盖，需人工确认对比度',
+                plainExplanation: `元素「${sample.selector}」采用了特殊绘制或合成模式，无法仅凭单点 RGB 合成保证确定性可读，需人工复核。`,
+                plainFix: '请优先使用常规不透明纯色 HTML 文本并人工确认实际显示清晰度。',
+              });
+            }
+          }
+          continue;
+        }
+
+        // classification === 'evaluable'
+        const ratio =
+          sample.bgHex && sample.fgHex ? measureContrastRatio(sample.bgHex, sample.fgHex) : 1;
+        const minRequired = sample.isLargeText ? 3.0 : 4.5;
+        let sampleFailed = false;
+        if (ratio < minRequired) {
+          sampleFailed = true;
+          viewportReadabilityIssueCount += 1;
+          const dedupeKey = `low|${sample.selector}|${sample.fgHex}|${sample.bgHex}|${sample.cumulativeOpacity}`;
+          if (!seenContrastKeys.has(dedupeKey)) {
+            seenContrastKeys.add(dedupeKey);
+            findings.push({
+              ruleId: sample.selector === 'body' ? 'wcag-body-contrast' : 'wcag-computed-contrast',
+              severity: 'warn',
+              file: 'styles.css',
+              line: 1,
+              selector: `${sample.selector} @${vp}px`.slice(0, 160),
+              measuredValue: `${ratio}:1（累计不透明度 ${sample.cumulativeOpacity}，计算前景 ${sample.fgHex} / 背景 ${sample.bgHex}，最低要求 ${minRequired}:1）`,
+              plainExplanation: `真实浏览器在 ${vp}px 视口下计算出「${sample.selector}」的文字与背景对比度偏低（${ratio}:1），户外或弱光屏幕阅读吃力。`,
+              plainFix: '请加深文字颜色、移除过低的不透明度（opacity）或调亮卡片底色，确保正文对比度不低于 4.5:1（大号标题不低于 3.0:1）。',
+            });
+          }
+        }
+        if (
+          sample.hasTranslucentFg ||
+          sample.hasTranslucentBg ||
+          sample.hasComplexBg ||
+          sample.hasComplexCompositing
+        ) {
+          sampleFailed = true;
+          viewportNeedsManualReviewCount += 1;
+          const uncertKey = `uncert|${sample.selector}|${sample.cumulativeOpacity}|${sample.fgAlpha}|${sample.hasTranslucentBg ? 'tbg' : 'sbg'}|${sample.hasComplexBg ? 'cbg' : 'ncbg'}|${sample.hasComplexCompositing ? 'cc' : 'nc'}`;
+          if (!seenContrastKeys.has(uncertKey)) {
+            seenContrastKeys.add(uncertKey);
+            const reasonVal = sample.hasComplexBg
+              ? '叠加渐变或背景图片（background-image）'
+              : sample.hasComplexCompositing
+                ? '存在滤镜、混合模式或文本填充覆盖（mix-blend-mode/filter/text-fill-color）'
+                : sample.hasTranslucentBg
+                  ? '半透明背景色（rgba alpha < 1）'
+                  : `半透明前景或元素不透明度（opacity=${sample.cumulativeOpacity}, alpha=${sample.fgAlpha}）`;
+            findings.push({
+              ruleId: 'browser-translucent-or-complex-contrast',
+              severity: 'warn',
+              file: 'styles.css',
+              line: 1,
+              selector: `${sample.selector} @${vp}px`.slice(0, 160),
+              measuredValue: reasonVal,
+              plainExplanation: `元素「${sample.selector}」存在半透明前景/背景、渐变背景或复杂合成，单点合成不能保证所有区域确定性可读，禁止误报为确定性达标。`,
+              plainFix: '请为正文与标题使用不透明纯色前景与纯色底（alpha=1, opacity=1）并人工复核文字清晰度。',
+            });
+          }
+        }
+        if (!sampleFailed) {
+          viewportPassedCarrierCount += 1;
+        }
+      }
+
+      if (
+        viewportPassedCarrierCount === 0 &&
+        viewportReadabilityIssueCount === 0 &&
+        viewportNeedsManualReviewCount === 0
+      ) {
+        allViewportsPositivelyPassed = false;
+        findings.push({
+          ruleId: 'browser-no-readable-text',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `body @${vp}px`,
+          measuredValue: `视口 ${vp}px 下有效可见文本对比度样本数为 0（合法排除 ${probe.excludedTextCarrierCount} 个）`,
+          plainExplanation: `在 ${vp}px 视口下未提取到任何可见正文或标题样本，无法判为可读对比度已达标。`,
+          plainFix: '请检查页面正文与标题是否被隐藏、透明化或移出可视区域。',
+        });
+      }
+
+      if (
+        viewportPassedCarrierCount === 0 ||
+        viewportReadabilityIssueCount > 0 ||
+        viewportNeedsManualReviewCount > 0
+      ) {
+        allViewportsPositivelyPassed = false;
+      }
+    }
+
+    if (allViewportsPositivelyPassed && !findings.some((f) => f.severity === 'warn')) {
+      findings.push({
+        ruleId: 'browser-4vp-verified',
+        severity: 'info',
+        file: 'index.html',
+        line: 1,
+        selector: 'html @320/390/768/1440px',
+        measuredValue: '320 / 390 / 768 / 1440 四档真实视口零横向溢出、零覆盖缺口且全部待检文本对比度达标',
+        plainExplanation: '已通过真实 Chromium 渲染引擎在 320px、390px、768px、1440px 四档精确内部视口完成布局可用性与全量计算样式对比度核验。',
+        plainFix: '当前四档响应式排版与可读性表现良好，无需调整。',
+      });
+    }
+    return findings;
+  } finally {
+    if (dbgAttached && win && !win.isDestroyed()) {
+      try {
+        win.webContents.debugger.detach();
+      } catch {
+        // ignore detach error on teardown
+      }
+    }
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+    if (ephemeralServer) {
+      await ephemeralServer.stop().catch(() => undefined);
+    }
+  }
+}
+
 async function createController(dir: string): Promise<TaskController> {
   const found = await resolveHostTools(TOOLS);
   setSupplementalPath(found.supplementalDirs);
@@ -537,6 +1624,131 @@ async function createController(dir: string): Promise<TaskController> {
       });
       return r.canceled || !r.filePath ? null : r.filePath;
     },
+    pickImageFiles: async () => {
+      const r = await showOpenDialogForMain({
+        properties: ['openFile', 'multiSelections'],
+        title: '选择要导入项目素材库的图片',
+        filters: [{ name: '图片（PNG / JPG / WebP / GIF）', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      });
+      return r.canceled || r.filePaths.length === 0 ? null : r.filePaths;
+    },
+    pickCsvFile: async () => {
+      const r = await showOpenDialogForMain({
+        properties: ['openFile'],
+        title: '选择 CSV 表格文件（用于逐行校对导入）',
+        filters: [{ name: 'CSV 表格（.csv / .txt）', extensions: ['csv', 'txt'] }],
+      });
+      return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+    },
+    pickBackupSavePath: async (suggestedArchiveName: string) => {
+      const r = await showSaveDialogForMain({
+        title: '导出脱敏私有项目备份包（不含任何密钥与会话）',
+        defaultPath: suggestedArchiveName,
+        filters: [{ name: 'AISS 私有项目备份（.zip）', extensions: ['zip'] }],
+      });
+      return r.canceled || !r.filePath ? null : r.filePath;
+    },
+    pickBackupOpenPath: async () => {
+      const r = await showOpenDialogForMain({
+        properties: ['openFile'],
+        title: '选择要恢复到当前空白项目的 AISS 备份包',
+        filters: [{ name: 'AISS 私有项目备份（.zip）', extensions: ['zip'] }],
+      });
+      return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+    },
+    budgetGuard: getBudgetGuard(),
+    globalInspirationStore: getGlobalInspirationStore(),
+    inspectSiteInRealBrowser: (targetRoot) => inspectSiteInRealBrowser(targetRoot),
+    invokeContentTextModel: async ({ systemPrompt, userPrompt }) => {
+      const profiles = await providerProfileStore().listProfiles();
+      const ready = profiles.find((p) => p.available);
+      if (!ready) {
+        throw new Error('当前尚未连接可用的文字生成 AI 通道，请先使用「本地规则建议」或在「设置 → AI 与角色」连接模型密钥。');
+      }
+      const rawProfile = await providerProfileStore().getProfile(ready.id);
+      if (!rawProfile) {
+        throw new Error('所选 AI 服务商配置不可用。');
+      }
+      const secret = rawProfile.requiresKey ? await providerProfileStore().getSecret(ready.id) : null;
+      const res = await callProviderModel({
+        protocol: rawProfile.protocol,
+        endpoint: rawProfile.endpoint,
+        model: rawProfile.model,
+        secret,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+        maxTokens: 1024,
+        timeoutMs: 45_000,
+      });
+      if (!res.ok) {
+        throw new Error(redactApiSecrets(res.message, secret));
+      }
+      const firstBrace = res.text.indexOf('{');
+      const lastBrace = res.text.lastIndexOf('}');
+      if (firstBrace < 0 || lastBrace <= firstBrace) {
+        throw new Error('模型返回格式无法解析为结构化候选建议，原稿未做任何改动。');
+      }
+      return {
+        modelLabel: `${rawProfile.label}（${res.model || rawProfile.model}）`,
+        rawJson: redactApiSecrets(res.text.slice(firstBrace, lastBrace + 1), secret),
+      };
+    },
+    invokeContentVisionModel: async ({ systemPrompt, userPrompt, image }) => {
+      const [profiles, explicitChief, codexAvail] = await Promise.all([
+        providerProfileStore().listProfiles(),
+        aiSettingsStore().getExplicitChiefSelection(dir),
+        detectCodexAvailability(codexPath),
+      ]);
+      const decision = resolveAuthorizedVisionChannel({
+        profiles,
+        explicitChief,
+        codexAvailable: codexAvail.available,
+      });
+      if (decision.kind === 'codex') {
+        return new CodexThinker({ command: codexPath }).extractVisionJson({
+          systemPrompt,
+          userPrompt,
+          image,
+        });
+      }
+      const rawProfile = await providerProfileStore().getProfile(decision.profileId);
+      if (!rawProfile) {
+        throw new Error('所选 AI 服务商配置不可用。');
+      }
+      const secret = rawProfile.requiresKey ? await providerProfileStore().getSecret(decision.profileId) : null;
+      const res = await callProviderModel({
+        protocol: rawProfile.protocol,
+        endpoint: rawProfile.endpoint,
+        model: rawProfile.model,
+        secret,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt, images: [image] }],
+        maxTokens: 1500,
+        timeoutMs: 60_000,
+      });
+      if (!res.ok) {
+        const cleanMsg = redactApiSecrets(res.message, secret);
+        if (
+          res.status === 400 ||
+          res.status === 422 ||
+          /image|vision|multimodal|content.*array|deserialize/i.test(cleanMsg)
+        ) {
+          throw new Error(
+            `当前已连接的模型「${rawProfile.label}（${rawProfile.model}）」不支持图片多模态识别（${cleanMsg}）。请在「设置 → AI 与角色」连接支持识图的多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet）后再试。`,
+          );
+        }
+        throw new Error(cleanMsg);
+      }
+      const firstBrace = res.text.indexOf('{');
+      const lastBrace = res.text.lastIndexOf('}');
+      if (firstBrace < 0 || lastBrace <= firstBrace) {
+        throw new Error('多模态模型返回格式无法解析为结构化候选列表，原稿未做任何改动。');
+      }
+      return {
+        modelLabel: `${rawProfile.label}（${res.model || rawProfile.model}）`,
+        rawJson: redactApiSecrets(res.text.slice(firstBrace, lastBrace + 1), secret),
+      };
+    },
     requireDisclosureAccepted: () => disclosureStore().requireAccepted(),
     cloudflareConfigStore: getCloudflarePagesConfigStore(),
     prefs: new TaskPrefs(dataDir(), STORE_OPTS),
@@ -561,6 +1773,13 @@ async function createController(dir: string): Promise<TaskController> {
           ...(entry ? { projectId: entry.id } : {}),
         });
       }
+    },
+    onSiteSessionSynced: async (patch) => {
+      const entry = openProjects.findByPath(dir);
+      if (!entry) return;
+      await projectSessions()
+        .saveSessionPatch(entry.id, patch, entry.name)
+        .catch(() => undefined);
     },
   });
 }
@@ -809,11 +2028,12 @@ async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
     codex: null,
     verifiedCodexVersion: VERIFIED_CODEX_VERSION,
   });
-  const [profiles, subs] = await Promise.all([
+  const [profiles, subs, cfView] = await Promise.all([
     providerProfileStore().listProfiles().catch(() => null),
     subscriptionCliStore()
       .listViews((cliId) => probeSubscriptionCli(cliId, { onlyIfEnabled: true }))
       .catch(() => []),
+    getCloudflarePagesConfigStore().getView().catch(() => null),
   ]);
   const installedExternalClis = subs.filter((s) => s.enabled && s.installed).length;
   return buildNoviceEnvSummary({
@@ -822,6 +2042,7 @@ async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
     projectOpen: activeDir !== null,
     dataDir: dataDir(),
     installedExternalClis,
+    onlinePublishConfigured: Boolean(cfView?.configured && cfView?.available),
   });
 }
 
@@ -833,6 +2054,16 @@ ipcMain.handle('novice:listTemplates', () => listNoviceTemplates());
 ipcMain.handle('novice:getRequirementDraft', (_e, projectId: unknown) => controllerFor(projectId).getRequirementDraft());
 ipcMain.handle('novice:saveRequirementDraft', (_e, projectId: unknown, patch: unknown) => controllerFor(projectId).saveRequirementDraft(patch));
 ipcMain.handle('novice:freezeRequirementSpec', (_e, projectId: unknown) => controllerFor(projectId).freezeRequirementSpec());
+ipcMain.handle('novice:siteGetWorkspace', (_e, projectId: unknown) => controllerFor(projectId).siteGetWorkspace());
+ipcMain.handle('novice:siteMutateContent', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).siteMutateContent(input));
+ipcMain.handle('novice:inspirationGetGlobal', (_e, category: unknown) => {
+  const parsed = InspirationCategorySchema.safeParse(category);
+  const cat: InspirationCategory = parsed.success ? parsed.data : 'service_pricing';
+  return getGlobalInspirationStore().getView(cat);
+});
+ipcMain.handle('novice:inspirationMutateGlobal', (_e, input: unknown) => getGlobalInspirationStore().executeGlobalMutation(input));
+ipcMain.handle('novice:inspirationGetProject', (_e, projectId: unknown, category: unknown) => controllerFor(projectId).inspirationGetProject(category));
+ipcMain.handle('novice:inspirationMutateProject', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).inspirationMutateProject(input));
 ipcMain.handle('novice:demoGetState', (_e, projectId: unknown) => controllerFor(projectId).demoGetState());
 ipcMain.handle('novice:demoBootstrap', (_e, projectId: unknown, input: unknown) => controllerFor(projectId).demoBootstrap(input));
 ipcMain.handle('novice:demoStartPreview', (_e, projectId: unknown) => controllerFor(projectId).demoStartPreview());
@@ -908,6 +2139,77 @@ ipcMain.handle('acceptance:reworkConflict', (_e, projectId: unknown, id: unknown
 // 项目状态异常时的只读出口：在访达中显示当前项目。没有参数——位置永远是用户选定的项目，渲染进程不能指定。
 ipcMain.handle('project:reveal', () => {
   shell.showItemInFolder(requireProject());
+});
+ipcMain.handle('project:createBlank', async (_e): Promise<OpenResult> => {
+  const ownerWin = BrowserWindow.fromWebContents(_e.sender);
+  if (!ownerWin) return { kind: 'cancelled' };
+  const reqEpoch = windowState.beginPendingInitRequest(ownerWin);
+  if (reqEpoch === null) return { kind: 'cancelled' };
+  return openRequestContext.run({ ownerWin, reqEpoch }, async () => {
+    const r = await showOpenDialogForMain(
+      {
+        properties: ['openDirectory', 'createDirectory'],
+        title: '选择或新建一个空文件夹来存放新网站',
+      },
+      ownerWin,
+    );
+    if (r.canceled || !r.filePaths[0]) return { kind: 'cancelled' };
+    if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
+    const v = await validateProjectPath(r.filePaths[0]);
+    if (!v.ok) return { kind: 'rejected', reason: v.reason };
+    if (!(await resolveTool('git', {}))) {
+      return {
+        kind: 'rejected',
+        reason: '本机尚未安装 Git（用于自动保存每个修改版本并支持随时撤回）。安装 Git 后即可离线新建站点。',
+      };
+    }
+    const existingRoot = await G.repoRoot(v.path);
+    if (existingRoot) {
+      return {
+        kind: 'rejected',
+        reason:
+          existingRoot === v.path
+            ? '所选文件夹已经是一个现有项目。为保护既有项目不被覆盖，请新建一个空文件夹，或使用「打开已有项目」。原文件夹未做任何改动。'
+            : `这个文件夹位于另一个项目（${path.basename(existingRoot)}）的内部，请选择外部新建的空文件夹。原文件夹未做任何改动。`,
+      };
+    }
+    const blankCheck = await inspectBlankProjectDirectory(v.path);
+    if (!blankCheck.ok) {
+      return { kind: 'rejected', reason: blankCheck.reason };
+    }
+    if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
+    await G.initRepo(blankCheck.realPath);
+    if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
+    const opened = await registerOpenedRepo(blankCheck.realPath, { ownerWin, reqEpoch });
+    if (opened.kind === 'opened') {
+      await projectSessions()
+        .saveSessionPatch(
+          opened.status.id,
+          {
+            entryMode: 'novice',
+            lastScreen: 'novice_wizard',
+            lastWizardStep: 1,
+            siteName: opened.status.name,
+            stateKind: 'blank',
+            latestDraftSummary: '已创建空白站点，可离线填写建站想法与导入资料',
+          },
+          opened.status.name,
+        )
+        .catch(() => undefined);
+    }
+    return opened;
+  });
+});
+ipcMain.handle('project:listResumeCards', async () => {
+  const recList = await recent().list();
+  return projectSessions().buildResumeCards(recList);
+});
+ipcMain.handle('project:saveSession', async (_e, id: unknown, input: unknown) => {
+  if (typeof id !== 'string' || !id.trim()) throw new Error('无效的项目编号。');
+  const resolved = await recent().resolve(id);
+  const folderFallback = resolved.ok ? path.basename(resolved.path) : '未命名站点';
+  const patch = (input && typeof input === 'object' ? input : {}) as ProjectSessionPatch;
+  return projectSessions().saveSessionPatch(id, patch, folderFallback);
 });
 ipcMain.handle('project:choose', async (_e): Promise<OpenResult> => {
   const ownerWin = BrowserWindow.fromWebContents(_e.sender);
