@@ -803,6 +803,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           function getRenderChainInfo(el) {
             let cur = el;
             let hidden = false;
+            let resolvedVisibility = '';
             let cumulativeOpacity = 1;
             let hasComplexBg = false;
             let hasTranslucentBg = false;
@@ -815,19 +816,34 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
                 typeof cur.hasAttribute === 'function' &&
                 cur.hasAttribute('hidden') &&
                 String(cur.getAttribute('hidden') || '').toLowerCase() !== 'until-found';
+              // R8-01：严格区分「整树不可恢复的隐藏（display:none / [hidden] / content-visibility:hidden）」与「允许子元素 visibility:visible 恢复的继承属性 visibility」
               if (
                 hiddenAttr ||
                 st.display === 'none' ||
-                st.visibility === 'hidden' ||
-                st.visibility === 'collapse'
+                st.contentVisibility === 'hidden'
               ) {
                 hidden = true;
+              }
+              const nodeVis = String(st.visibility || '').trim().toLowerCase();
+              if (!resolvedVisibility && nodeVis) {
+                resolvedVisibility = nodeVis;
               }
               const rawOp = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
               const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
               cumulativeOpacity *= op;
-              if (st.backgroundImage && st.backgroundImage !== 'none') {
-                hasComplexBg = true;
+              // 仅当当前节点自身参与绘制（非 visibility:hidden/collapse）时，其背景色/背景图才真正绘制到屏幕上
+              const nodeBoxPainted = nodeVis !== 'hidden' && nodeVis !== 'collapse';
+              if (nodeBoxPainted) {
+                if (st.backgroundImage && st.backgroundImage !== 'none') {
+                  hasComplexBg = true;
+                }
+                const bgParsed = parseCssColor(st.backgroundColor, true);
+                if (!bgParsed.parsed) {
+                  hasUnparsedBg = true;
+                  if (!unparsedBgRaw) unparsedBgRaw = bgParsed.raw;
+                } else if (bgParsed.rgba[3] > 0.001 && bgParsed.rgba[3] < 0.999) {
+                  hasTranslucentBg = true;
+                }
               }
               if (st.mixBlendMode && st.mixBlendMode !== 'normal') {
                 hasComplexCompositing = true;
@@ -838,14 +854,10 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               if (st.backgroundClip === 'text' || st.webkitBackgroundClip === 'text') {
                 hasComplexCompositing = true;
               }
-              const bgParsed = parseCssColor(st.backgroundColor, true);
-              if (!bgParsed.parsed) {
-                hasUnparsedBg = true;
-                if (!unparsedBgRaw) unparsedBgRaw = bgParsed.raw;
-              } else if (bgParsed.rgba[3] > 0.001 && bgParsed.rgba[3] < 0.999) {
-                hasTranslucentBg = true;
-              }
               cur = cur.parentElement;
+            }
+            if (resolvedVisibility === 'hidden' || resolvedVisibility === 'collapse') {
+              hidden = true;
             }
             return {
               hidden,
@@ -877,6 +889,11 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               const rawOp = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
               const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
               ancestorOpacity *= op;
+              // R8-01：visibility:hidden/collapse 的祖先盒不绘制自身背景，跳过其背景色避免误用未绘制深底掩盖白底白字
+              const nodeVis = String(st.visibility || '').trim().toLowerCase();
+              if (nodeVis === 'hidden' || nodeVis === 'collapse') {
+                continue;
+              }
               const bgParsed = parseCssColor(st.backgroundColor, true);
               if (!bgParsed.parsed) {
                 hasUnparsedBg = true;

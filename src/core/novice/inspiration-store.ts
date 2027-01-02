@@ -2761,6 +2761,36 @@ export class ProjectInspirationStore {
     };
   }
 
+  private validatePageWarnOrderingAndCount(
+    pageFindings: ToolAuditFinding[],
+    pageIndex: number,
+    expectedPageCount: number,
+    totalWarnCount: number,
+  ): void {
+    const startIdx = pageIndex * MAX_INLINE_AUDIT_FINDINGS;
+    const endIdx = startIdx + expectedPageCount;
+    const expectedPageWarnCount = Math.max(0, Math.min(endIdx, totalWarnCount) - startIdx);
+    let actualPageWarnCount = 0;
+    let sawInfo = false;
+    for (const f of pageFindings) {
+      if (f.severity === 'warn') {
+        if (sawInfo) {
+          throw new Error(
+            `审查分页排序完整性异常（pageIndex=${pageIndex} 出现位于信息项之后的告警），拒绝返回损坏的分页数据。`,
+          );
+        }
+        actualPageWarnCount += 1;
+      } else {
+        sawInfo = true;
+      }
+    }
+    if (actualPageWarnCount !== expectedPageWarnCount) {
+      throw new Error(
+        `审查分页告警数与主记录不一致（pageIndex=${pageIndex}，期望 ${expectedPageWarnCount} 项告警，实际 ${actualPageWarnCount} 项），拒绝返回损坏或不完整的告警集合。`,
+      );
+    }
+  }
+
   private async loadAndValidateOverflowPage(
     overflowRepo: { get(id: string): Promise<{ value: ToolAuditOverflowPage } | null> },
     trialId: string,
@@ -2807,19 +2837,62 @@ export class ProjectInspirationStore {
         `审查溢出页记录不完整（pageIndex=${overflowPageNumber}，期望 ${expectedCount} 条，实际 ${page.findings.length} 条），拒绝返回不完整的告警集合。`,
       );
     }
-    if (header.pageIds.length === 1 && header.expectedUnretainedCount === 0) {
-      const pageWarnCount = page.findings.filter((f) => f.severity === 'warn').length;
-      if (header.inlineWarnCount + pageWarnCount !== header.totalWarnCount) {
-        throw new Error(
-          `审查溢出页告警数与主记录不一致（期望总告警 ${header.totalWarnCount} 项，实际 ${header.inlineWarnCount + pageWarnCount} 项），拒绝返回错误分页数据。`,
-        );
-      }
-    }
+    // R8-02：取消 pageIds.length === 1 特例，对任意 1..250 个溢出页统一按「告警在前、信息在后」合同逐页校验精确告警数与排序一致性
+    this.validatePageWarnOrderingAndCount(
+      page.findings,
+      overflowPageNumber,
+      expectedCount,
+      header.totalWarnCount,
+    );
     return structuredClone(page.findings);
   }
 
+  private async loadVerifiedAuditPages(
+    trial: DigestTrialRecord,
+    overflowRepo: { get(id: string): Promise<{ value: ToolAuditOverflowPage } | null> },
+  ): Promise<{
+    header: ReturnType<ProjectInspirationStore['validateTrialAuditHeader']>;
+    pages: ToolAuditFinding[][];
+    combined: ToolAuditFinding[];
+  }> {
+    const header = this.validateTrialAuditHeader(trial);
+    const inlineFindings = structuredClone(trial.toolFindings);
+    if (header.pageIds.length > 0) {
+      this.validatePageWarnOrderingAndCount(
+        inlineFindings,
+        0,
+        MAX_INLINE_AUDIT_FINDINGS,
+        header.totalWarnCount,
+      );
+    }
+    const pages: ToolAuditFinding[][] = [inlineFindings];
+    const combined: ToolAuditFinding[] = [...inlineFindings];
+    for (let p = 1; p <= header.pageIds.length; p++) {
+      const chunk = await this.loadAndValidateOverflowPage(overflowRepo, trial.id, header, p);
+      pages.push(chunk);
+      combined.push(...chunk);
+    }
+    if (combined.length !== header.expectedArchivedTotal) {
+      throw new Error(
+        `完整审查记录合并长度不一致（期望 ${header.expectedArchivedTotal} 条，实际 ${combined.length} 条），拒绝返回不完整的告警集合。`,
+      );
+    }
+    const combinedWarnCount = combined.filter((f) => f.severity === 'warn').length;
+    if (header.expectedUnretainedCount === 0 && combinedWarnCount !== header.totalWarnCount) {
+      throw new Error(
+        `完整审查告警数与主记录不一致（期望 ${header.totalWarnCount} 项，实际 ${combinedWarnCount} 项），拒绝返回不完整的告警集合。`,
+      );
+    }
+    if (header.expectedUnretainedCount > 0 && combinedWarnCount > header.totalWarnCount) {
+      throw new Error(
+        `已归档审查告警数（${combinedWarnCount}）大于登记总告警数（${header.totalWarnCount}），数据一致性校验失败。`,
+      );
+    }
+    return { header, pages, combined };
+  }
+
   /**
-   * R6-02 / R7-02：按需分页或全量读取指定工具审查试排的完整检查记录（全量与单页共用同一分页完整性校验，缺页/错页/末页不完整均明确抛错，严禁返回空数组并声明零缺失）。
+   * R6-02 / R7-02 / R8-02：按需分页或全量读取指定工具审查试排的完整检查记录（全量、第 0 页与任意第 1..250 溢出页严格共用同一完整归档与逐页告警一致性校验，缺页/错页/末页不完整/告警篡改在所有读取入口一致抛错，绝不返回空数组或谎报零缺失）。
    */
   async readFullTrialAuditFindings(
     trialId: string,
@@ -2836,17 +2909,14 @@ export class ProjectInspirationStore {
         throw new Error(`找不到工具审查试排记录：${trialId}`);
       }
 
-      const header = this.validateTrialAuditHeader(trial);
       const overflowRepo = store.repo(PROJECT_INSPIRATION_AUDIT_OVERFLOW_COLLECTION);
+      const verified = await this.loadVerifiedAuditPages(trial, overflowRepo);
+      const { header } = verified;
 
       if (opts.pageIndex !== undefined) {
         if (!Number.isInteger(opts.pageIndex) || opts.pageIndex < 0 || opts.pageIndex >= header.totalPages) {
           throw new Error(`请求的分页索引超出范围：${String(opts.pageIndex)}（有效范围 0..${header.totalPages - 1}）`);
         }
-        const pageFindings =
-          opts.pageIndex === 0
-            ? structuredClone(trial.toolFindings)
-            : await this.loadAndValidateOverflowPage(overflowRepo, trialId, header, opts.pageIndex);
         return {
           trialId,
           pageIndex: opts.pageIndex,
@@ -2856,31 +2926,10 @@ export class ProjectInspirationStore {
           inlineCount: header.inlineCount,
           overflowPageCount: header.pageIds.length,
           unretainedCount: header.expectedUnretainedCount,
-          findings: pageFindings,
+          findings: verified.pages[opts.pageIndex]!,
         };
       }
 
-      const combined: ToolAuditFinding[] = [...structuredClone(trial.toolFindings)];
-      for (let p = 1; p <= header.pageIds.length; p++) {
-        const chunk = await this.loadAndValidateOverflowPage(overflowRepo, trialId, header, p);
-        combined.push(...chunk);
-      }
-      if (combined.length !== header.expectedArchivedTotal) {
-        throw new Error(
-          `完整审查记录合并长度不一致（期望 ${header.expectedArchivedTotal} 条，实际 ${combined.length} 条），拒绝返回不完整的告警集合。`,
-        );
-      }
-      const combinedWarnCount = combined.filter((f) => f.severity === 'warn').length;
-      if (header.expectedUnretainedCount === 0 && combinedWarnCount !== header.totalWarnCount) {
-        throw new Error(
-          `完整审查告警数与主记录不一致（期望 ${header.totalWarnCount} 项，实际 ${combinedWarnCount} 项），拒绝返回不完整的告警集合。`,
-        );
-      }
-      if (header.expectedUnretainedCount > 0 && combinedWarnCount > header.totalWarnCount) {
-        throw new Error(
-          `已归档审查告警数（${combinedWarnCount}）大于登记总告警数（${header.totalWarnCount}），数据一致性校验失败。`,
-        );
-      }
       return {
         trialId,
         pageIndex: null,
@@ -2890,7 +2939,7 @@ export class ProjectInspirationStore {
         inlineCount: header.inlineCount,
         overflowPageCount: header.pageIds.length,
         unretainedCount: header.expectedUnretainedCount,
-        findings: combined,
+        findings: verified.combined,
       };
     });
   }

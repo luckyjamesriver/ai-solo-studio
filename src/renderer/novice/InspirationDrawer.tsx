@@ -1778,10 +1778,13 @@ export function InspirationDrawer({
                       activePageIndex === 0
                         ? tr.toolFindings
                         : pageState?.pages[activePageIndex] ?? [];
+                    const maxArchivableCount = 2000 * (1 + 250);
                     const archivedOverflowFindingsCount = Math.max(
                       0,
-                      totalFindingsCount - tr.toolFindings.length,
+                      Math.min(totalFindingsCount, maxArchivableCount) - tr.toolFindings.length,
                     );
+                    const unretainedCount =
+                      pageState?.unretainedCount ?? Math.max(0, totalFindingsCount - maxArchivableCount);
                     const topActionableWarns = tr.toolFindings
                       .filter((f) => f.severity === 'warn')
                       .slice(0, 3);
@@ -1806,10 +1809,10 @@ export function InspirationDrawer({
                             受控工具检查摘要（{tr.mobileCheckPassed ? '检查通过' : `发现 ${totalWarnCount} 项需关注问题`}）
                           </strong>
                           <div className="muted" data-testid={`trial-audit-counts-${tr.id}`}>
-                            全部记录：{totalFindingsCount} 条 ｜ 当前页展示：{activePageFindings.length} 条（内联摘要 {tr.toolFindings.length} 条） ｜ 归档分页：{overflowPageCount} 页（共 {archivedOverflowFindingsCount} 条）
+                            全部记录：{totalFindingsCount} 条 ｜ 当前页展示：{activePageFindings.length} 条（内联摘要 {tr.toolFindings.length} 条） ｜ 归档分页：{overflowPageCount} 页（共 {archivedOverflowFindingsCount} 条{unretainedCount > 0 ? `，另有 ${unretainedCount} 条超限未保留` : ''}）
                           </div>
                           <div className="muted">
-                            影响范围：{scopeLabelMap[tr.targetScope]}（涉及 {affectedFiles}）
+                            影响范围：{scopeLabelMap[tr.targetScope]}（{overflowPageCount > 0 ? '内联摘要涉及 ' : '涉及 '}{affectedFiles}）
                           </div>
                           {topActionableWarns.length > 0 ? (
                             <ul style={{ margin: '4px 0', paddingLeft: '18px' }}>

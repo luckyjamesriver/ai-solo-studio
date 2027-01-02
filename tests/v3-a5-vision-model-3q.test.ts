@@ -2723,7 +2723,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
         inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 }),
       ).rejects.toThrow(/记录不完整（pageIndex=1，期望 3 条，实际 2 条）/);
 
-      // (e) 缺页：物理移除溢出页后，全量、单页与只读 IPC 均明确报缺失异常，严禁返回 [] 且 unretainedCount=0
+      // (e) 缺页：物理移除溢出页后，全量、第 0 页、第 1 页与只读 IPC 均明确报缺失异常，严禁返回 [] 且 unretainedCount=0
       const overflowDir = path.join(repoDir, '.studio', 'records', 'site-inspiration-audit-overflow');
       for (const fname of await fs.readdir(overflowDir)) {
         if (fname.includes(overflowPageId)) {
@@ -2731,6 +2731,9 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
         }
       }
       await expect(inspStore.readFullTrialAuditFindings(r6Audit.trial.id)).rejects.toThrow(/审查溢出页缺失/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 0 }),
+      ).rejects.toThrow(/审查溢出页缺失/);
       await expect(
         inspStore.readFullTrialAuditFindings(r6Audit.trial.id, { pageIndex: 1 }),
       ).rejects.toThrow(/审查溢出页缺失/);
@@ -2741,6 +2744,68 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
           auditPageIndex: 1,
         }),
       ).rejects.toThrow(/审查溢出页缺失/);
+
+      // R8-02：多溢出页（4001 条静态溢出告警 + 2 条信息项 = 4003 条，共 2 个溢出页）统一完整性校验
+      const css4001 = [
+        ':root { --bg: #ffffff; --text: #111111; }',
+        ...Array.from({ length: 4001 }, (_, i) => `.w-${i} { min-width: ${600 + (i % 400)}px; }`),
+      ].join('\n');
+      await fs.writeFile(path.join(repoDir, 'styles.css'), css4001, 'utf8');
+      const r8MultiAudit = await inspStore.runApprovedToolAudit();
+      expect(r8MultiAudit.trial.totalAuditWarnCount).toBe(4001);
+      expect(r8MultiAudit.trial.totalAuditFindingsCount).toBe(4003);
+      expect(r8MultiAudit.trial.overflowAuditPageIds).toHaveLength(2);
+
+      const multiFull = await inspStore.readFullTrialAuditFindings(r8MultiAudit.trial.id);
+      const multiP0 = await inspStore.readFullTrialAuditFindings(r8MultiAudit.trial.id, { pageIndex: 0 });
+      const multiP1 = await inspStore.readFullTrialAuditFindings(r8MultiAudit.trial.id, { pageIndex: 1 });
+      const multiP2 = await inspStore.readFullTrialAuditFindings(r8MultiAudit.trial.id, { pageIndex: 2 });
+      const multiIpcP2 = await inspStore.executeProjectMutation({
+        action: 'read_trial_audit_findings',
+        trialId: r8MultiAudit.trial.id,
+        auditPageIndex: 2,
+      });
+      expect(multiFull.findings).toHaveLength(4003);
+      expect(multiFull.unretainedCount).toBe(0);
+      expect(multiP0.findings).toHaveLength(2000);
+      expect(multiP1.findings).toHaveLength(2000);
+      expect(multiP2.findings).toHaveLength(3);
+      expect(multiP2.findings[0]?.selector).toBe('.w-4000');
+      expect(multiIpcP2.auditFindingsPage?.findings).toEqual(multiP2.findings);
+      expect([...multiP0.findings, ...multiP1.findings, ...multiP2.findings]).toEqual(multiFull.findings);
+
+      // 篡改第 2 个溢出页首条 .w-4000 的 severity: 'warn' -> 'info'（保持总条数与页头元数据均合法），全量、单页（page 0/1/2）与只读 IPC 必须全部一致抛错！
+      const multiPage2Id = r8MultiAudit.trial.overflowAuditPageIds![1]!;
+      const multiP2Stored = (await overflowRepoForR7.get(multiPage2Id))!;
+      const tamperedP2 = structuredClone(multiP2Stored.value);
+      tamperedP2.findings[0] = { ...tamperedP2.findings[0]!, severity: 'info' };
+      const tamperCommit = await overflowRepoForR7.commit(
+        multiPage2Id,
+        {
+          runId: 'novice-site-inspiration',
+          attemptId: RecordStore.newAttemptId(),
+          expectedRevision: multiP2Stored.revision,
+          note: 'r8_02_tamper_multi_overflow_warn_to_info',
+        },
+        tamperedP2,
+      );
+      expect(tamperCommit.ok).toBe(true);
+      await expect(inspStore.readFullTrialAuditFindings(r8MultiAudit.trial.id)).rejects.toThrow(
+        /告警数与主记录不一致/,
+      );
+      await expect(
+        inspStore.readFullTrialAuditFindings(r8MultiAudit.trial.id, { pageIndex: 2 }),
+      ).rejects.toThrow(/告警数与主记录不一致/);
+      await expect(
+        inspStore.readFullTrialAuditFindings(r8MultiAudit.trial.id, { pageIndex: 0 }),
+      ).rejects.toThrow(/告警数与主记录不一致/);
+      await expect(
+        inspStore.executeProjectMutation({
+          action: 'read_trial_audit_findings',
+          trialId: r8MultiAudit.trial.id,
+          auditPageIndex: 2,
+        }),
+      ).rejects.toThrow(/告警数与主记录不一致/);
 
       // R6-03：缺少 baseSiteRevision 的历史试排记录在文案变更后禁止直接应用，提示重新生成试排预览
       const { trial: histTrial } = await inspStore.runPrincipleDigest({
@@ -3103,6 +3168,46 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       });
       expect(probe2001.totalTextCandidateCount).toBe(2001);
       expect(probe2001.uninspectedCandidateCount).toBe(1);
+
+      // (7) R8-01：visibility:hidden 祖先下显式恢复 visibility:visible 的正文不得被错误排除；且祖先未绘制背景不得掩盖白底白字；祖先 display:none 与继承 visibility:hidden 仍合法排除
+      const probeVisVisibleWhite = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        const hiddenWrap = mkNode('div', {
+          parent: body,
+          style: { visibility: 'hidden', backgroundColor: 'rgb(0, 0, 0)' },
+        });
+        mkNode('p', {
+          parent: hiddenWrap,
+          text: '营业时间及退款说明',
+          style: { visibility: 'visible', color: 'rgb(255, 255, 255)' },
+        });
+      });
+      expect(probeVisVisibleWhite.totalTextCandidateCount).toBe(2);
+      const visWhiteSample = probeVisVisibleWhite.contrastSamples.find((s) => s.selector === 'p') as
+        | { fgHex: string | null; bgHex: string | null; classification: string }
+        | undefined;
+      expect(visWhiteSample?.classification).toBe('evaluable');
+      expect(visWhiteSample?.fgHex).toBe('#FFFFFF');
+      // 祖先 visibility:hidden 的黑色背景未绘制，实际底色仍为 #FFFFFF（白底白字 1:1 必然触发对比度告警）
+      expect(visWhiteSample?.bgHex).toBe('#FFFFFF');
+
+      const probeVisInheritedAndDisplayNone = await runExtractedProbe((body) => {
+        mkNode('h1', { parent: body, text: '门店服务与价格' });
+        const hiddenWrap = mkNode('div', { parent: body, style: { visibility: 'hidden' } });
+        mkNode('p', {
+          parent: hiddenWrap,
+          text: '继承隐藏正文',
+          style: { visibility: 'hidden', color: 'rgb(255, 255, 255)' },
+        });
+        const displayNoneWrap = mkNode('div', { parent: body, style: { display: 'none' } });
+        mkNode('p', {
+          parent: displayNoneWrap,
+          text: 'display none 不可恢复',
+          style: { visibility: 'visible', color: 'rgb(255, 255, 255)' },
+        });
+      });
+      expect(probeVisInheritedAndDisplayNone.totalTextCandidateCount).toBe(1);
+      expect(probeVisInheritedAndDisplayNone.excludedTextCarrierCount).toBe(2);
     }
   });
 });

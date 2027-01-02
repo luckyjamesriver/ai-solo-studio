@@ -1939,6 +1939,30 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         has4vpVerified: boolean;
       };
     };
+    let realChromiumR8Counterexamples: {
+      visibilityHiddenAncestorVisibleWhiteChild: {
+        mobileCheckPassed: boolean;
+        hasContrastWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      visibilityHiddenDarkBgVisibleWhiteChild: {
+        mobileCheckPassed: boolean;
+        hasContrastWarn: boolean;
+        has4vpVerified: boolean;
+      };
+      visibilityHiddenAncestorVisibleHealthyChild: {
+        mobileCheckPassed: boolean;
+        has4vpVerified: boolean;
+      };
+      visibilityHiddenInheritedChild: {
+        mobileCheckPassed: boolean;
+        has4vpVerified: boolean;
+      };
+      displayNoneAncestorVisibleChild: {
+        mobileCheckPassed: boolean;
+        has4vpVerified: boolean;
+      };
+    };
     let realUiR7PaginationProof: {
       overflowTrialId: string;
       summaryCountsText: string;
@@ -1949,6 +1973,9 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       siteContentRevisionUnchanged: boolean;
       inspirationUpdatedAtUnchanged: boolean;
       inspirationTrialsCountUnchanged: boolean;
+      multiOverflowTrialId: string;
+      multiOverflowTotalCount: number;
+      multiOverflowPage3ShowsW4000: boolean;
     };
     try {
       const runBrowserAuditCase = async (htmlBody: string) => {
@@ -2011,6 +2038,23 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         '<main style="padding:20px"><h1>正常可见主标题</h1><div style="opacity:0.5"><p>祖先半透明度正文</p></div></main>',
       );
 
+      // R8-01 真实打包 Chromium 回归：visibility:hidden 祖先下恢复 visibility:visible 的白底白字/未绘制黑底白字必拦截，正常对比度可见与继承隐藏/display:none 正常分流
+      const caseVisWhite = await runBrowserAuditCase(
+        '<main style="padding:20px;background-color:#ffffff"><h1 style="color:#111111">正常可见主标题</h1><div style="visibility:hidden"><p style="visibility:visible;color:#ffffff">营业时间及退款说明</p></div></main>',
+      );
+      const caseVisDarkUnpaintedBg = await runBrowserAuditCase(
+        '<main style="padding:20px;background-color:#ffffff"><h1 style="color:#111111">正常可见主标题</h1><div style="visibility:hidden;background-color:#000000"><p style="visibility:visible;color:#ffffff">未绘制黑底上的白字</p></div></main>',
+      );
+      const caseVisHealthy = await runBrowserAuditCase(
+        '<main style="padding:20px;background-color:#ffffff"><h1 style="color:#111111">正常可见主标题</h1><div style="visibility:hidden"><p style="visibility:visible;color:#111111">正常对比度可见说明</p></div></main>',
+      );
+      const caseVisInheritedHidden = await runBrowserAuditCase(
+        '<main style="padding:20px;background-color:#ffffff"><h1 style="color:#111111">正常可见主标题</h1><div style="visibility:hidden"><p style="color:#ffffff">继承隐藏正文</p></div></main>',
+      );
+      const caseDisplayNoneHidden = await runBrowserAuditCase(
+        '<main style="padding:20px;background-color:#ffffff"><h1 style="color:#111111">正常可见主标题</h1><div style="display:none"><p style="visibility:visible;color:#ffffff">display none 不可恢复</p></div></main>',
+      );
+
       realChromiumR6Counterexamples = {
         h1InnerTransparentSpan: {
           mobileCheckPassed: caseSpan.mobileCheckPassed,
@@ -2059,6 +2103,31 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           mobileCheckPassed: caseAncHalfOp.mobileCheckPassed,
           hasTranslucentWarn: caseAncHalfOp.ruleIds.includes('browser-translucent-or-complex-contrast'),
           has4vpVerified: caseAncHalfOp.ruleIds.includes('browser-4vp-verified'),
+        },
+      };
+
+      realChromiumR8Counterexamples = {
+        visibilityHiddenAncestorVisibleWhiteChild: {
+          mobileCheckPassed: caseVisWhite.mobileCheckPassed,
+          hasContrastWarn: caseVisWhite.ruleIds.includes('wcag-computed-contrast'),
+          has4vpVerified: caseVisWhite.ruleIds.includes('browser-4vp-verified'),
+        },
+        visibilityHiddenDarkBgVisibleWhiteChild: {
+          mobileCheckPassed: caseVisDarkUnpaintedBg.mobileCheckPassed,
+          hasContrastWarn: caseVisDarkUnpaintedBg.ruleIds.includes('wcag-computed-contrast'),
+          has4vpVerified: caseVisDarkUnpaintedBg.ruleIds.includes('browser-4vp-verified'),
+        },
+        visibilityHiddenAncestorVisibleHealthyChild: {
+          mobileCheckPassed: caseVisHealthy.mobileCheckPassed,
+          has4vpVerified: caseVisHealthy.ruleIds.includes('browser-4vp-verified'),
+        },
+        visibilityHiddenInheritedChild: {
+          mobileCheckPassed: caseVisInheritedHidden.mobileCheckPassed,
+          has4vpVerified: caseVisInheritedHidden.ruleIds.includes('browser-4vp-verified'),
+        },
+        displayNoneAncestorVisibleChild: {
+          mobileCheckPassed: caseDisplayNoneHidden.mobileCheckPassed,
+          has4vpVerified: caseDisplayNoneHidden.ruleIds.includes('browser-4vp-verified'),
         },
       };
 
@@ -2132,6 +2201,42 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         };
       }, pidA);
 
+      // R8-02 补充多溢出页（4001 条静态告警 -> 共 4004 条、2 个溢出页）真实打包 UI 翻页查看第 3 页 .w-4000
+      const css4001Ui = [
+        ':root { --bg: #ffffff; --text: #111111; }',
+        ...Array.from({ length: 4001 }, (_, i) => `.w-${i} { min-width: ${600 + (i % 400)}px; }`),
+      ].join('\n');
+      fs.writeFileSync(projAStylesPath, css4001Ui, 'utf8');
+      const multiOverflowAuditMeta = await session.page.evaluate(async (pid) => {
+        const s = window.studio as StudioApi;
+        const out = await s.inspirationMutateProject(pid, {
+          action: 'run_approved_tool_audit',
+          category: 'editorial_notes',
+        });
+        return {
+          trialId: out.trial!.id,
+          totalFindingsCount: out.trial!.totalAuditFindingsCount ?? 0,
+        };
+      }, pidA);
+      expect(multiOverflowAuditMeta.totalFindingsCount).toBe(4004);
+
+      await session.page.getByTestId('content-open-inspiration-btn').click();
+      await session.page.getByTestId('inspiration-drawer-dialog').waitFor();
+      await session.page.getByTestId('insp-tab-trials').click();
+      await session.page.getByTestId('insp-panel-trials').waitFor();
+      const multiDetailsLoc = session.page.getByTestId(
+        `trial-audit-details-${multiOverflowAuditMeta.trialId}`,
+      );
+      await multiDetailsLoc.waitFor();
+      await multiDetailsLoc.locator('summary').first().click();
+      await session.page.getByTestId(`trial-audit-page-btn-${multiOverflowAuditMeta.trialId}-2`).click();
+      const multiPageListLoc = session.page.getByTestId(
+        `trial-audit-page-list-${multiOverflowAuditMeta.trialId}`,
+      );
+      await multiPageListLoc.getByText('.w-4000').waitFor();
+      const multiPage3Text = (await multiPageListLoc.textContent()) ?? '';
+      await session.page.getByTestId('inspiration-drawer-close').click();
+
       realUiR7PaginationProof = {
         overflowTrialId: overflowAuditMeta.trialId,
         summaryCountsText,
@@ -2145,6 +2250,9 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           afterPageState.inspUpdatedAtAfter === overflowAuditMeta.inspUpdatedAtBefore,
         inspirationTrialsCountUnchanged:
           afterPageState.inspTrialsCountAfter === overflowAuditMeta.inspTrialsCountBefore,
+        multiOverflowTrialId: multiOverflowAuditMeta.trialId,
+        multiOverflowTotalCount: multiOverflowAuditMeta.totalFindingsCount,
+        multiOverflowPage3ShowsW4000: multiPage3Text.includes('.w-4000'),
       };
     } finally {
       fs.writeFileSync(projAIndexPath, origProjAIndexHtml, 'utf8');
@@ -2196,6 +2304,28 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       hasTranslucentWarn: true,
       has4vpVerified: false,
     });
+    expect(realChromiumR8Counterexamples.visibilityHiddenAncestorVisibleWhiteChild).toEqual({
+      mobileCheckPassed: false,
+      hasContrastWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR8Counterexamples.visibilityHiddenDarkBgVisibleWhiteChild).toEqual({
+      mobileCheckPassed: false,
+      hasContrastWarn: true,
+      has4vpVerified: false,
+    });
+    expect(realChromiumR8Counterexamples.visibilityHiddenAncestorVisibleHealthyChild).toEqual({
+      mobileCheckPassed: true,
+      has4vpVerified: true,
+    });
+    expect(realChromiumR8Counterexamples.visibilityHiddenInheritedChild).toEqual({
+      mobileCheckPassed: true,
+      has4vpVerified: true,
+    });
+    expect(realChromiumR8Counterexamples.displayNoneAncestorVisibleChild).toEqual({
+      mobileCheckPassed: true,
+      has4vpVerified: true,
+    });
     expect(realUiR7PaginationProof.summaryCountsText).toContain('全部记录：2004 条');
     expect(realUiR7PaginationProof.summaryCountsText).toContain('归档分页：1 页（共 4 条）');
     expect(realUiR7PaginationProof.detailsClosedByDefault).toBe(true);
@@ -2205,6 +2335,8 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(realUiR7PaginationProof.siteContentRevisionUnchanged).toBe(true);
     expect(realUiR7PaginationProof.inspirationUpdatedAtUnchanged).toBe(true);
     expect(realUiR7PaginationProof.inspirationTrialsCountUnchanged).toBe(true);
+    expect(realUiR7PaginationProof.multiOverflowTotalCount).toBe(4004);
+    expect(realUiR7PaginationProof.multiOverflowPage3ShowsW4000).toBe(true);
 
     // 打开完全无关的新项目 B，确认偏好记录零跨项目残留
     await stubOpenDialogPaths(session.app, [projB]);
@@ -2223,6 +2355,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       digestAndIsolationResults,
       realChromiumR6Counterexamples,
       realChromiumR7Counterexamples,
+      realChromiumR8Counterexamples,
       realUiR7PaginationProof,
       projBPreferencesCount,
     });
