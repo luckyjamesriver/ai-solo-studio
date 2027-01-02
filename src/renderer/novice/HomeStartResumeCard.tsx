@@ -53,7 +53,7 @@ export function HomeStartResumeCard({
                 disabled={busy}
                 onClick={() => onContinueProject(latestCard)}
               >
-                继续上次：{latestCard.siteName}
+                继续上次站点
               </button>
               <button
                 type="button"
@@ -190,16 +190,20 @@ export function HomeStartResumeCard({
           <span className="muted">其他最近项目：</span>
           <div className="row" style={{ flexWrap: 'wrap' }}>
             {cards.slice(1, 5).map((card) => (
-              <button
-                key={card.projectId}
-                type="button"
-                className="secondary"
-                data-testid={`home-resume-card-${card.projectId}`}
-                disabled={busy || !card.exists}
-                onClick={() => onContinueProject(card)}
-              >
-                {card.siteName}（{card.stateBadge}）
-              </button>
+              <div key={card.projectId} className="row" style={{ gap: '6px' }}>
+                <span className="muted">
+                  {card.siteName}（{card.stateBadge}）
+                </span>
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid={`home-resume-card-${card.projectId}`}
+                  disabled={busy || !card.exists}
+                  onClick={() => onContinueProject(card)}
+                >
+                  继续此站点
+                </button>
+              </div>
             ))}
           </div>
         </div>
