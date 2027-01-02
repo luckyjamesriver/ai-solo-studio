@@ -6,7 +6,17 @@ import path from 'node:path';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
 import { withProjectWriteLock } from '../git/project-lock.js';
-import { writeWorktreeBinaryFile, writeWorktreeTextFile } from '../persistence/worktree-fs.js';
+import {
+  materializePublishedAssetFile,
+  readStoredOriginalAssetBuffer,
+} from '../persistence/project-assets.js';
+import {
+  removeWorktreeFileIfPresent,
+  writeWorktreeBinaryFile,
+  writeWorktreeTextFile,
+} from '../persistence/worktree-fs.js';
+import type { ManualEditConflict, SiteContentRecord } from './content-schema.js';
+import { renderV3SiteArtifacts } from './site-renderer.js';
 import {
   FrozenSpecDocumentSchema,
   getDemoStageHonesty,
@@ -986,7 +996,8 @@ for (const { tag, attrs } of elements) {
     assertCondition(ids.has(href.slice(1)), '页面存在指向不存在区块的死链接：' + href);
   }
 }
-checkForm(${stage !== 'demo_3_candidate' || contactEnabled});
+const isV3Layout = rootTag.attrs.has('data-v3-layout');
+checkForm(isV3Layout ? ${contactEnabled} : ${stage !== 'demo_3_candidate' || contactEnabled});
 if (form) {
   const usable = e => e && e.start >= form.openEnd && e.end <= form.close &&
     (!e.attrs.has('form') || e.attrs.get('form') === 'studio-contact-form') &&
@@ -1001,6 +1012,24 @@ if (form) {
       (el.tag === 'input' && type === 'submit'));
   }), '缺少可用的留言提交按钮');
   assertCondition(byId('form-feedback'), '缺少留言反馈节点');
+}
+if (isV3Layout && fs.existsSync(path.join(root, 'details'))) {
+  for (const dEntry of fs.readdirSync(path.join(root, 'details'))) {
+    if (!dEntry.endsWith('.html')) continue;
+    const dHtml = fs.readFileSync(path.join(root, 'details', dEntry), 'utf8');
+    const dScan = (${scanSiteHtml.toString()})(dHtml);
+    const dRoot = dScan.elements.find(e => e.tag === 'html');
+    assertCondition(dRoot?.attrs.get('lang'), '详情页缺少 <html lang>：' + dEntry);
+    for (const { tag, attrs } of dScan.elements) {
+      if (tag === 'img') {
+        assertCondition(attrs.has('alt') && String(attrs.get('alt') || '').trim().length > 0, '详情页存在无说明图片：' + dEntry);
+        const src = attrs.get('src') || '';
+        if (src.startsWith('../assets/')) {
+          assertCondition(fs.existsSync(path.join(root, src.slice(3))), '详情页引用了不存在的静态图片：' + src);
+        }
+      }
+    }
+  }
 }
 
 console.log('展示站自动化结构与合规自检全部通过（阶段：' + ${JSON.stringify(stage)} + '）。');
@@ -1127,6 +1156,10 @@ export interface ScaffoldSiteOptions {
   /** 首次初始化且主项目存在同名已提交文件时，是否已获用户明确确认允许覆盖（绝不绕过未保存脏文件阻断） */
   confirmOverwriteExisting?: boolean;
   confirmedConflictSignature?: string;
+  /** V3 A2/A3 结构化经营内容记录（enabled === true 时启用双版式、类型化动作、比例定位热点与独立详情页渲染） */
+  siteContent?: SiteContentRecord | null;
+  /** 上一次自动生成的首页 HTML（用于 APP-34 三方人工修改冲突比对） */
+  previousRenderedIndexHtml?: string | null;
 }
 
 export interface ScaffoldSiteResult {
@@ -1142,6 +1175,9 @@ export interface ScaffoldSiteResult {
   committed: boolean;
   changedFiles: string[];
   writtenFiles: string[];
+  appliedContentVersion?: number | null;
+  renderedIndexHtml?: string;
+  detectedManualConflicts?: ManualEditConflict[];
 }
 
 /**
@@ -1212,43 +1248,93 @@ export async function scaffoldNoviceSite(
       : null;
 
     const siteName = loaded.spec.chapters.ch0_overview.siteName.trim();
-    const freshHtml = renderIndexHtml(loaded.spec, loaded.template, opts.stage);
-    // 仅对可逐字节还原的旧默认页面重新渲染。其余页面继续保留手工定制。
-    const previous = opts.previousSpec;
-    const old = previous && await loadVerifiedFrozenSpec(realRoot, previous.version, {
-      expectedSpecJsonSha256: previous.digest,
-    });
-    const defaultHtml = previous && old && renderIndexHtml(old.spec, old.template, previous.stage);
-    const nextHtml = existingHtml === null || existingHtml === defaultHtml ? freshHtml
-      : upgradeExistingHtmlStage(existingHtml, defaultHtml ?? freshHtml, freshHtml,
-          previous?.stage !== opts.stage ||
-          old?.spec.chapters.ch4_coreUserJourney.contactFormEnabled !== contact.contactFormEnabled);
-    const freshCss = renderStylesCss(loaded.template);
-    const defaultCss = old && renderStylesCss(old.template);
-    const nextCss = existingCss === null || existingCss === defaultCss ? freshCss
-      : defaultCss && defaultCss !== freshCss
-        ? mergeSlots(existingCss, paletteSlots(existingCss), paletteSlots(defaultCss), paletteSlots(freshCss))
-        : existingCss;
+    const useV3Content = Boolean(opts.siteContent && opts.siteContent.enabled);
+    const privacyNote =
+      loaded.spec.chapters.ch9_privacyAndCompliance?.privacyAndDataNote?.trim() ||
+      '本站仅在访客主动提交咨询时处理所填联系信息，不采集无关隐私数据。';
+
+    const v3Rendered = useV3Content
+      ? renderV3SiteArtifacts({
+          record: opts.siteContent!,
+          fallbackSiteName: siteName,
+          fallbackPositioning: loaded.spec.chapters.ch2_positioningAndSuccess.oneLinePositioning.trim(),
+          privacyNote,
+          template: loaded.template,
+          stage: opts.stage,
+          specContactFormEnabled: contact.contactFormEnabled,
+          specContactFormDelivery: contact.contactFormDelivery.trim(),
+          baseStylesCss: renderStylesCss(loaded.template),
+          previousRenderedIndexHtml: opts.previousRenderedIndexHtml ?? null,
+          currentDiskIndexHtml: existingHtml,
+        })
+      : null;
+
+    let nextHtml: string;
+    let nextCss: string;
+    let nextAppJs: string;
+
+    if (v3Rendered) {
+      nextHtml = v3Rendered.indexHtml;
+      nextCss = v3Rendered.stylesCss;
+      const cleanedExistingApp = (existingApp ?? '').replace(
+        /\n?\/\* __AISS_V3_INTERACTIVE_START__ \*\/[\s\S]*?\/\* __AISS_V3_INTERACTIVE_END__ \*\/\n?/g,
+        '',
+      );
+      const baseAppJs = mergeSiteApp(cleanedExistingApp, {
+        stage: opts.stage,
+        contactEnabled: contact.contactFormEnabled,
+        delivery: opts.stage === 'demo_3_candidate' ? contact.contactFormDelivery.trim() : '仅本地演示',
+      });
+      nextAppJs = `${baseAppJs}\n${v3Rendered.v3InteractiveScript}`;
+    } else {
+      const freshHtml = renderIndexHtml(loaded.spec, loaded.template, opts.stage);
+      // 仅对可逐字节还原的旧默认页面重新渲染。其余页面继续保留手工定制。
+      const previous = opts.previousSpec;
+      const old = previous && await loadVerifiedFrozenSpec(realRoot, previous.version, {
+        expectedSpecJsonSha256: previous.digest,
+      });
+      const defaultHtml = previous && old && renderIndexHtml(old.spec, old.template, previous.stage);
+      nextHtml = existingHtml === null || existingHtml === defaultHtml ? freshHtml
+        : upgradeExistingHtmlStage(existingHtml, defaultHtml ?? freshHtml, freshHtml,
+            previous?.stage !== opts.stage ||
+            old?.spec.chapters.ch4_coreUserJourney.contactFormEnabled !== contact.contactFormEnabled);
+      const freshCss = renderStylesCss(loaded.template);
+      const defaultCss = old && renderStylesCss(old.template);
+      nextCss = existingCss === null || existingCss === defaultCss ? freshCss
+        : defaultCss && defaultCss !== freshCss
+          ? mergeSlots(existingCss, paletteSlots(existingCss), paletteSlots(defaultCss), paletteSlots(freshCss))
+          : existingCss;
+      nextAppJs = mergeSiteApp(existingApp ?? '', {
+        stage: opts.stage, contactEnabled: contact.contactFormEnabled,
+        delivery: opts.stage === 'demo_3_candidate' ? contact.contactFormDelivery.trim() : '仅本地演示',
+      });
+    }
+
     const buildScript = renderBuildSiteScript();
     const testScript = renderTestSiteScript(opts.stage, loaded.template, contact.contactFormEnabled);
 
-    const filesToWrite: readonly [string, string | Buffer][] = [
+    const filesToWrite: [string, string | Buffer][] = [
       ['.gitignore', mergeGitignoreContent(existingGitignore)],
       ['LICENSE', renderLicenseFile(loaded.template)],
       ['package.json', renderPackageJson(siteName, existingPackage)],
       ['index.html', nextHtml],
       ['styles.css', nextCss],
-      ['app.js', mergeSiteApp(existingApp ?? '', {
-        stage: opts.stage, contactEnabled: contact.contactFormEnabled,
-        delivery: opts.stage === 'demo_3_candidate' ? contact.contactFormDelivery.trim() : '仅本地演示',
-      })],
+      ['app.js', nextAppJs],
       ['scripts/build-site.mjs', buildScript],
       ['scripts/test-site.mjs', testScript],
     ];
+    if (v3Rendered) {
+      for (const [detailRel, detailHtml] of Object.entries(v3Rendered.detailPages)) {
+        filesToWrite.push([detailRel, detailHtml]);
+      }
+    }
 
+    const previouslyTracked = await G.listTrackedPathsAtCommit(realRoot, beforeSha).catch(() => [] as string[]);
     const branch = await G.currentBranch(realRoot);
     const trialPath = G.trialWorktreePath(realRoot, 'novice-scaffold');
     let commitRes: G.CommitPathsResult;
+    const materializedAssetRels: string[] = [];
+    const removedStaleV3Rels: string[] = [];
     try {
       await G.createTrialWorktree(realRoot, trialPath, beforeSha);
       const realTrial = await fsp.realpath(trialPath);
@@ -1262,12 +1348,57 @@ export async function scaffoldNoviceSite(
         await writeWorktreeBinaryFile(targetAbs, typeof content === 'string' ? Buffer.from(content) : content, { allowedRoots: [realTrial] });
       }
 
-      const uniqueStagePaths = [...new Set([...MANAGED_SCAFFOLD_REL_PATHS, ...specDirtyPaths])];
+      if (v3Rendered) {
+        for (const asset of v3Rendered.publicAssetsToMaterialize) {
+          const origBuf = await readStoredOriginalAssetBuffer(realRoot, asset.id, asset.ext);
+          if (!origBuf) {
+            throw new Error(`找不到已登记公开照片的原件文件（${asset.originalFilename} / ${asset.id}），请重新核对素材库。`);
+          }
+          const mat = await materializePublishedAssetFile({
+            targetRoot: realTrial,
+            assetId: asset.id,
+            ext: asset.ext,
+            format: asset.format,
+            originalBuffer: origBuf,
+          });
+          materializedAssetRels.push(mat.publicRelPath);
+        }
+
+        const activeV3OwnedSet = new Set<string>([
+          ...Object.keys(v3Rendered.detailPages),
+          ...materializedAssetRels,
+        ]);
+        for (const prevRel of previouslyTracked) {
+          if (
+            (prevRel.startsWith('details/') || prevRel.startsWith('assets/published/')) &&
+            !activeV3OwnedSet.has(prevRel)
+          ) {
+            await removeWorktreeFileIfPresent(path.join(realTrial, prevRel), {
+              allowedRoots: [realTrial],
+            });
+            removedStaleV3Rels.push(prevRel);
+          }
+        }
+      }
+
+      const uniqueStagePaths = [
+        ...new Set([
+          ...MANAGED_SCAFFOLD_REL_PATHS,
+          ...specDirtyPaths,
+          ...(v3Rendered ? Object.keys(v3Rendered.detailPages) : []),
+          ...materializedAssetRels,
+          ...removedStaleV3Rels,
+        ]),
+      ];
+      const effectiveTitleName =
+        v3Rendered && opts.siteContent?.brief.siteTitle.trim()
+          ? opts.siteContent.brief.siteTitle.trim()
+          : siteName;
       const honesty = getDemoStageHonesty(opts.stage);
       commitRes = await G.commitPaths(
         realTrial,
         uniqueStagePaths,
-        `studio(novice-demo): 生成 ${honesty.title}（${siteName}）`,
+        `studio(novice-demo): 生成 ${honesty.title}（${effectiveTitleName}）`,
       );
     } finally {
       // removeTrialWorktree 每次都会执行 worktree prune，包括移除失败时。
@@ -1304,7 +1435,10 @@ export async function scaffoldNoviceSite(
       afterCommitSha: finalAfterSha,
       committed: commitRes.committed,
       changedFiles: commitRes.changedFiles,
-      writtenFiles: filesToWrite.map(([rel]) => rel),
+      writtenFiles: [...filesToWrite.map(([rel]) => rel), ...materializedAssetRels],
+      appliedContentVersion: v3Rendered ? opts.siteContent!.contentVersion : null,
+      renderedIndexHtml: nextHtml,
+      ...(v3Rendered ? { detectedManualConflicts: v3Rendered.detectedConflicts } : {}),
     };
   });
 }

@@ -53,6 +53,7 @@ import {
   type VisualAnnotation,
 } from './demo-state.js';
 import type { RequirementFreezeSnapshot } from './requirements-store.js';
+import type { ManualEditConflict, SiteContentRecord } from './content-schema.js';
 import {
   DemoSpecNotFrozenError,
   hasVerifiedFrozenSpec,
@@ -98,6 +99,8 @@ export interface NoviceDemoStateView {
   initialized: boolean;
   specFrozen: boolean;
   specSyncRequired?: boolean;
+  contentSyncRequired?: boolean;
+  appliedContentVersion?: number | null;
   recoverableAnnotationIds?: string[];
   linkedAnnotationIds?: string[];
   unknownTaskAnnotationIds?: string[];
@@ -147,6 +150,10 @@ export interface DemoStoreOptions {
   checkProjectBlockingReason?: () => Promise<string | null>;
   /** 读取六步需求向导当前冻结状态与最新批准版本号（如 v1.0 / v1.1） */
   resolveRequirementFreezeState?: () => Promise<RequirementFreezeSnapshot>;
+  /** 只读查询结构化经营内容版本（用于 V3 双版式生成及内容/照片修改后自动使旧验收失效） */
+  peekSiteContent?: () => Promise<SiteContentRecord | null>;
+  /** 写回重生成时检测到的三方手工编辑冲突清单（APP-34） */
+  saveManualConflicts?: (conflicts: ManualEditConflict[]) => Promise<void>;
   previewRegistry?: DemoPreviewRegistry;
   recordId?: string;
 }
@@ -184,6 +191,10 @@ export class DemoStore {
   private readonly resolveRequirementFreezeState:
     | (() => Promise<RequirementFreezeSnapshot>)
     | undefined;
+  private readonly peekSiteContent: (() => Promise<SiteContentRecord | null>) | undefined;
+  private readonly saveManualConflicts:
+    | ((conflicts: ManualEditConflict[]) => Promise<void>)
+    | undefined;
   private readonly previewRegistry: DemoPreviewRegistry;
   private readonly recordId: string;
   private readonly gate = new SerialGate();
@@ -201,6 +212,8 @@ export class DemoStore {
     this.getSandboxRunner = opts.getSandboxRunner;
     this.checkProjectBlockingReason = opts.checkProjectBlockingReason;
     this.resolveRequirementFreezeState = opts.resolveRequirementFreezeState;
+    this.peekSiteContent = opts.peekSiteContent;
+    this.saveManualConflicts = opts.saveManualConflicts;
     this.previewRegistry = opts.previewRegistry ?? globalDemoPreviewRegistry;
     this.recordId = opts.recordId ?? DEFAULT_NOVICE_DEMO_RECORD_ID;
   }
@@ -478,9 +491,17 @@ export class DemoStore {
     );
   }
 
+  private needsContentSync(rec: NoviceDemoRecord, siteContent: SiteContentRecord | null | undefined): boolean {
+    if (!rec.initialized || !siteContent || !siteContent.enabled) return false;
+    return (rec.appliedContentVersion ?? null) !== siteContent.contentVersion;
+  }
+
   private async toStateView(stored: Stored<NoviceDemoRecord>, snapshot?: Map<string, Task | null>): Promise<NoviceDemoStateView> {
     const rec = stored.value;
-    const freezeSnap = await this.queryFreezeSnapshot();
+    const [freezeSnap, latestContent] = await Promise.all([
+      this.queryFreezeSnapshot(),
+      this.peekSiteContent ? this.peekSiteContent().catch(() => null) : Promise.resolve(null),
+    ]);
     const specFrozen = freezeSnap.reopenedDraft
       ? false
       : await hasVerifiedFrozenSpec(
@@ -494,15 +515,21 @@ export class DemoStore {
         );
     const honestyMeta = rec.currentStage ? getDemoStageHonesty(rec.currentStage) : null;
     const previewInfo = this.previewRegistry.getInfo(this.projectRoot);
-    const enforcedAcceptance = buildDualTrackAcceptance(
+    const contentSyncRequired = this.needsContentSync(rec, latestContent);
+    const rawAcceptance = buildDualTrackAcceptance(
       rec.acceptance.machineTrack,
       rec.acceptance.userTrack,
     );
+    const enforcedAcceptance = contentSyncRequired
+      ? { ...rawAcceptance, publishUnlocked: false }
+      : rawAcceptance;
 
     return {
       initialized: rec.initialized,
       specFrozen,
       specSyncRequired: this.needsSync(rec, freezeSnap),
+      contentSyncRequired,
+      appliedContentVersion: rec.appliedContentVersion ?? null,
       ...this.annotationLinks(rec, snapshot ?? await this.annotationTasks(rec)),
       currentStage: rec.currentStage,
       honestyMeta,
@@ -575,6 +602,7 @@ export class DemoStore {
         const targetStage = parsedInput.stage ?? resolveNextDemoStage(current.currentStage);
         const targetSpecVersion = freezeSnap.approvedVersion ?? current.specVersion;
         const specChanged = this.needsSync(current, freezeSnap);
+        const latestContent = this.peekSiteContent ? await this.peekSiteContent() : null;
 
         const scaffolded = await scaffoldNoviceSite({
           projectRoot: this.projectRoot,
@@ -594,7 +622,13 @@ export class DemoStore {
           ...(parsedInput.confirmOverwriteExisting !== undefined
             ? { confirmOverwriteExisting: parsedInput.confirmOverwriteExisting }
             : {}),
+          siteContent: latestContent,
+          previousRenderedIndexHtml: current.lastRenderedIndexHtml ?? null,
         });
+
+        if (scaffolded.detectedManualConflicts && this.saveManualConflicts) {
+          await this.saveManualConflicts(scaffolded.detectedManualConflicts);
+        }
 
         const approvedDigest = await managedPackageDigest(this.projectRoot);
         const iso = now.toISOString();
@@ -643,6 +677,8 @@ export class DemoStore {
           specVersion: scaffolded.specVersion,
           appliedJsonSha256: freezeSnap.expectedSpecJsonSha256 ?? null,
           appliedMdSha256: freezeSnap.expectedSpecMdSha256 ?? null,
+          appliedContentVersion: scaffolded.appliedContentVersion ?? null,
+          lastRenderedIndexHtml: scaffolded.renderedIndexHtml ?? null,
           templateId: scaffolded.template.id,
           siteName: scaffolded.siteName,
           contactFormEnabled: scaffolded.contactFormEnabled,
@@ -902,6 +938,22 @@ export class DemoStore {
 
         if (this.needsSync(cur, await this.queryFreezeSnapshot())) {
           throw new Error('请先按最新冻结规格同步更新 Demo，再重新验收。');
+        }
+        const latestContent = this.peekSiteContent ? await this.peekSiteContent() : null;
+        if (this.needsContentSync(cur, latestContent)) {
+          throw new Error('经营内容或图片素材已发生变更，旧验收不再有效；请先刷新站点预览生成最新版本后再重新验收。');
+        }
+        const pendingHotspotReviews =
+          latestContent?.enabled
+            ? latestContent.assets.reduce(
+                (sum, a) => sum + a.hotspots.filter((h) => h.needsReviewAfterReplace).length,
+                0,
+              )
+            : 0;
+        if (pendingHotspotReviews > 0) {
+          throw new Error(
+            `存在 ${pendingHotspotReviews} 个图片替换后尚未复核确认的部位定位点，请先在图片定位编辑器中复核位置并确认后再验收。`,
+          );
         }
         const [headSha, workspaceClean] = await Promise.all([
           G.headSha(this.projectRoot),

@@ -17,8 +17,9 @@ import { DualTrackAcceptanceCard } from './DualTrackAcceptanceCard.js';
 import { ContentManagerPanel } from './novice/ContentManagerPanel.js';
 import { DemoAnnotationSection } from './novice/DemoAnnotationSection.js';
 import { InspirationDrawer, type InspirationTargetPart } from './novice/InspirationDrawer.js';
+import { VisualSiteEditorPanel } from './novice/VisualSiteEditorPanel.js';
 
-export type PreviewViewportMode = 'desktop' | 'mobile';
+export type PreviewViewportMode = 'desktop' | 'mobile' | 'mobile_320' | 'tablet_768';
 
 export type DemoActiveAction =
   | 'idle'
@@ -790,6 +791,13 @@ export function NoviceDemoPage({
             }}
           />
 
+          <VisualSiteEditorPanel
+            projectId={effectiveProjectId}
+            onChangedAndNeedsPreviewRefresh={() => {
+              setNotice('版式、按钮目标或图片定位标记已保存。点击上方「刷新站点内容预览」即可立即生成最新页面。');
+            }}
+          />
+
           <section
             className="box row sb"
             data-testid="demo-block-feel-bar"
@@ -872,16 +880,16 @@ export function NoviceDemoPage({
                 </div>
               </div>
 
-              <div className="row sb demo-preview-toolbar">
-                <div className="row" role="group" aria-label="切换预览视口宽度">
+              <div className="row sb demo-preview-toolbar" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                <div className="row" role="group" aria-label="切换预览视口宽度" style={{ flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    className={viewport === 'desktop' ? '' : 'secondary'}
-                    data-testid="demo-viewport-desktop"
-                    aria-pressed={viewport === 'desktop'}
-                    onClick={() => setViewport('desktop')}
+                    className={viewport === 'mobile_320' ? '' : 'secondary'}
+                    data-testid="demo-viewport-320"
+                    aria-pressed={viewport === 'mobile_320'}
+                    onClick={() => setViewport('mobile_320')}
                   >
-                    桌面端视口
+                    320px 窄屏
                   </button>
                   <button
                     type="button"
@@ -890,7 +898,25 @@ export function NoviceDemoPage({
                     aria-pressed={viewport === 'mobile'}
                     onClick={() => setViewport('mobile')}
                   >
-                    手机端视口
+                    手机端视口（390px）
+                  </button>
+                  <button
+                    type="button"
+                    className={viewport === 'tablet_768' ? '' : 'secondary'}
+                    data-testid="demo-viewport-768"
+                    aria-pressed={viewport === 'tablet_768'}
+                    onClick={() => setViewport('tablet_768')}
+                  >
+                    768px 平板
+                  </button>
+                  <button
+                    type="button"
+                    className={viewport === 'desktop' ? '' : 'secondary'}
+                    data-testid="demo-viewport-desktop"
+                    aria-pressed={viewport === 'desktop'}
+                    onClick={() => setViewport('desktop')}
+                  >
+                    桌面端视口（1440px）
                   </button>
                 </div>
 
@@ -930,7 +956,18 @@ export function NoviceDemoPage({
                 data-testid="demo-preview-stage"
                 data-viewport={viewport}
               >
-                <div className={`demo-preview-frame is-${viewport}`}>
+                <div
+                  className={`demo-preview-frame ${viewport === 'desktop' ? 'is-desktop' : 'is-mobile'}`}
+                  style={
+                    viewport === 'mobile_320'
+                      ? { width: '320px', maxWidth: '100%', margin: '0 auto' }
+                      : viewport === 'mobile'
+                        ? { width: '390px', maxWidth: '100%', margin: '0 auto' }
+                        : viewport === 'tablet_768'
+                          ? { width: '768px', maxWidth: '100%', margin: '0 auto' }
+                          : { width: '100%', maxWidth: '1440px', margin: '0 auto' }
+                  }
+                >
                   {safePreviewUrl ? (
                     <div className="demo-iframe-shell">
                       <iframe

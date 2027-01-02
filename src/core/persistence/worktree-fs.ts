@@ -493,3 +493,26 @@ async function writeWorktreeBuffer(
     throw commitErr;
   }
 }
+
+/**
+ * 在受控临时试验 worktree 中安全移除已不再准许公开的旧派生文件（如改为私有草稿的详情页或取消授权的图片）。
+ */
+export async function removeWorktreeFileIfPresent(
+  targetAbs: string,
+  opts: { allowedRoots: readonly string[] },
+): Promise<void> {
+  if (!targetAbs || !path.isAbsolute(targetAbs) || targetAbs.includes('\0') || containsDotGit(targetAbs)) {
+    throw new WorktreeSecurityError('INVALID_PATH', '非法的试验副本删除路径。');
+  }
+  if (!opts.allowedRoots.some((r) => isInsideRoot(targetAbs, r) && targetAbs !== r)) {
+    throw new WorktreeSecurityError('BOUNDARY_VIOLATION', '目标路径超出允许的试验副本边界。');
+  }
+  try {
+    const st = await fs.lstat(targetAbs);
+    if (st.isSymbolicLink() || !st.isFile()) return;
+    await fs.unlink(targetAbs);
+  } catch (err) {
+    if (isEnoent(err)) return;
+    throw err;
+  }
+}

@@ -385,6 +385,10 @@ export class TaskController {
         return null;
       },
       resolveRequirementFreezeState: () => this.reqStore().getFreezeSnapshot(),
+      peekSiteContent: () => this.siteContentStore().peekRecord(),
+      saveManualConflicts: async (conflicts) => {
+        await this.siteContentStore().setManualConflicts(conflicts);
+      },
     });
     return this.demo;
   }
