@@ -33,8 +33,11 @@ import {
   AssetValidationError,
   buildSanitizedPublicImageBuffer,
   inspectImageBuffer,
+  resolveSitePurposeMaxBytes,
   sampleImageRegionVisuals,
 } from '../src/core/persistence/project-assets.js';
+import { DemoPreviewServer } from '../src/core/novice/demo-preview-server.js';
+import { assembleProductionSiteBundle } from '../src/core/novice/static-zip.js';
 import { testSandboxRunner } from './helpers.js';
 
 const tmpDirs: string[] = [];
@@ -300,7 +303,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
     expect(committed.visionReport!.exactAcceptedCount).toBe(1);
     expect(committed.visionReport!.correctedWrongItems.length).toBe(1);
     expect(committed.visionReport!.correctedWrongItems[0]).toContain('999→36');
-    expect(committed.visionReport!.addedMissedItems).toEqual(['尾翼更换（模型漏认，人工补录）']);
+    expect(committed.visionReport!.addedMissedItems).toEqual(['尾翼更换（人工核对补录）']);
     expect(committed.visionReport!.discardedExtraItems.length).toBe(1);
     expect(committed.workspace.record.items.map((i) => [i.title, i.price])).toEqual([
       ['骨架修整', { kind: 'amount', currency: 'CNY', amountMinor: 4800 }],
@@ -1668,5 +1671,323 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
         allowExistingManagedFiles: true,
       }),
     ).rejects.toThrow(/冻结规格文件大小或链接属性异常/);
+  });
+
+  it('Codex 第 4 轮独审全部深层反例回归（M01 失败零写+当前样式锁+unverified禁升+跨版零继承 / M06 缓存保留离线限流部分结果+跨分类快照不可变 / M05 >50条不丢告警 / R02 预览与ZIP同步拦截>4MiB文本）', async () => {
+    // ── 1. M01 深层反例 1～4：unverified-head 即使有登记更新仍拒绝升级、失败升级对内容零写入、成功升级保留手改与锁定配色、新目标版本不继承旧补丁 ──
+    const r4GlobalDir = await makeTmp('r4-global');
+    let r4HttpMode: 'ok_shared_pricing' | 'ok_shared_gallery' | 'offline' | 'rate_limited' | 'partial_12' =
+      'ok_shared_pricing';
+    const r4Global = new GlobalInspirationStore({
+      dataDir: r4GlobalDir,
+      fetchFn: (async () => {
+        if (r4HttpMode === 'offline') {
+          throw new Error('ECONNREFUSED simulated offline');
+        }
+        if (r4HttpMode === 'rate_limited') {
+          return new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+            status: 429,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (r4HttpMode === 'partial_12') {
+          return new Response(
+            JSON.stringify({
+              total_count: 12,
+              incomplete_results: true,
+              items: Array.from({ length: 12 }, (_, idx) => ({
+                id: 9500 + idx,
+                full_name: `studio/partial-item-${idx}`,
+                html_url: `https://github.com/studio/partial-item-${idx}`,
+                description: `Partial item ${idx}`,
+                stargazers_count: 300 - idx * 5,
+                language: 'CSS',
+                default_branch: 'main',
+                pushed_at: '2026-12-20T00:00:00Z',
+                size: 80,
+                license: { spdx_id: 'MIT' },
+              })),
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        const isPricing = r4HttpMode === 'ok_shared_pricing';
+        return new Response(
+          JSON.stringify({
+            total_count: 1,
+            incomplete_results: false,
+            items: [
+              {
+                id: 9400,
+                full_name: 'studio/shared-cross-cat',
+                html_url: 'https://github.com/studio/shared-cross-cat',
+                description: isPricing ? 'Pricing view snapshot' : 'Gallery view snapshot',
+                stargazers_count: isPricing ? 500 : 30,
+                language: 'CSS',
+                default_branch: 'main',
+                pushed_at: '2026-12-20T00:00:00Z',
+                size: 80,
+                license: { spdx_id: 'MIT' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    await r4Global.updateSettings({ onlineDiscoveryMode: 'consented_online', topN: 10 });
+
+    // (M06 §6.3) 同一仓库跨分类查询：service_pricing 命中 500 星，随后 gallery_portfolio 命中 30 星 -> 读取 service_pricing 仍保持 500 星与 service_pricing 分类！
+    const pricingSnap1 = await r4Global.discoverCategory({
+      category: 'service_pricing',
+      forceRefresh: true,
+    });
+    expect(pricingSnap1.popularLeaderboard[0]!.id).toBe('gh-studio-shared-cross-cat');
+    expect(pricingSnap1.popularLeaderboard[0]!.category).toBe('service_pricing');
+    expect(pricingSnap1.popularLeaderboard[0]!.stars).toBe(500);
+
+    r4HttpMode = 'ok_shared_gallery';
+    const gallerySnap1 = await r4Global.discoverCategory({
+      category: 'gallery_portfolio',
+      forceRefresh: true,
+    });
+    expect(gallerySnap1.popularLeaderboard[0]!.category).toBe('gallery_portfolio');
+    expect(gallerySnap1.popularLeaderboard[0]!.stars).toBe(30);
+
+    const pricingSnapAfterGallery = await r4Global.getView('service_pricing');
+    expect(pricingSnapAfterGallery.popularLeaderboard[0]!.category).toBe('service_pricing');
+    expect(pricingSnapAfterGallery.popularLeaderboard[0]!.stars).toBe(500);
+
+    // (M06 §6.2) 离线 / 429 / partial_results / expired_cache 经再次非强刷查询绝不被篡改为 complete 或 shortage
+    r4HttpMode = 'offline';
+    const unqueriedEditorialOffline = await r4Global.discoverCategory({
+      category: 'editorial_notes',
+      forceRefresh: true,
+    });
+    expect(unqueriedEditorialOffline.latestQuerySnapshot?.completeness).toBe('offline');
+    const editorialRetryOffline = await r4Global.discoverCategory({
+      category: 'editorial_notes',
+      forceRefresh: false,
+    });
+    expect(editorialRetryOffline.latestQuerySnapshot?.completeness).toBe('offline');
+
+    r4HttpMode = 'rate_limited';
+    const typoRateLimited = await r4Global.discoverCategory({
+      category: 'chinese_typography',
+      forceRefresh: true,
+    });
+    expect(typoRateLimited.latestQuerySnapshot?.completeness).toBe('rate_limited');
+    const typoRetryRateLimited = await r4Global.discoverCategory({
+      category: 'chinese_typography',
+      forceRefresh: false,
+    });
+    expect(typoRetryRateLimited.latestQuerySnapshot?.completeness).toBe('rate_limited');
+
+    r4HttpMode = 'partial_12';
+    const partialInitial = await r4Global.discoverCategory({
+      category: 'responsive_audit',
+      forceRefresh: true,
+    });
+    expect(partialInitial.latestQuerySnapshot?.completeness).toBe('partial_results');
+    const partialCacheHit = await r4Global.discoverCategory({
+      category: 'responsive_audit',
+      forceRefresh: false,
+    });
+    expect(partialCacheHit.latestQuerySnapshot?.completeness).toBe('partial_results');
+
+    r4HttpMode = 'offline';
+    const expiredFallback = await r4Global.discoverCategory({
+      category: 'responsive_audit',
+      forceRefresh: true,
+    });
+    expect(expiredFallback.latestQuerySnapshot?.completeness).toBe('expired_cache');
+    const expiredRetryStillOffline = await r4Global.discoverCategory({
+      category: 'responsive_audit',
+      forceRefresh: false,
+    });
+    expect(expiredRetryStillOffline.latestQuerySnapshot?.completeness).toBe('expired_cache');
+
+    // (M01 §5.3) unverified-head 绑定即使主进程后来写入了 40 位 commit 更新，也绝不报告 upgraded:true
+    const r4Repo = await makeTmp('r4-repo');
+    await G.initRepo(r4Repo);
+    const r4Store = await RecordStore.open(path.join(r4Repo, '.studio'));
+    const r4Content = new SiteContentStore({
+      projectId: 'proj-r4',
+      projectRoot: r4Repo,
+      getRecordStore: async () => r4Store,
+    });
+    let browserWarnInjected = false;
+    const r4Insp = new ProjectInspirationStore({
+      projectId: 'proj-r4',
+      projectRoot: r4Repo,
+      getRecordStore: async () => r4Store,
+      globalStore: r4Global,
+      siteContentStore: r4Content,
+      inspectSiteInRealBrowser: async () =>
+        browserWarnInjected
+          ? [
+              {
+                ruleId: 'browser-usability-heading',
+                severity: 'warn',
+                file: 'index.html',
+                line: 1,
+                selector: 'h1 @320px',
+                measuredValue: 'h1 visibility:hidden',
+                plainExplanation: '主标题被隐藏。',
+                plainFix: '恢复可见。',
+              },
+            ]
+          : [],
+    });
+
+    const unvPinTrial = await r4Insp.runPrincipleDigest({
+      candidateId: 'gh-studio-shared-cross-cat',
+      principleText: '舒展留白 airy',
+    });
+    await r4Insp.applyTrialToSite(unvPinTrial.trial.id);
+    await r4Global.recordVerifiedCandidateUpdate({
+      candidateId: 'gh-studio-shared-cross-cat',
+      availableUpdateVersion: 'commit:ffffffffffffffffffffffffffffffffffffffff',
+      pendingUpdateCodeLicense: 'MIT',
+    });
+    const revBeforeUnvUpg = (await r4Content.getWorkspace()).revision;
+    const unvUpgAttempt = await r4Insp.trialUpgradePinnedResource({
+      candidateId: 'gh-studio-shared-cross-cat',
+    });
+    expect(unvUpgAttempt.upgraded).toBe(false);
+    expect(unvUpgAttempt.checkStatus).toBe('unverified_version');
+    expect(unvUpgAttempt.contentWorkspace.revision).toBe(revBeforeUnvUpg);
+
+    // (M01 §5.4 + §5.5 + §5.6) 固定可核实版本 1.0.0 -> 用户后续手改 spacing=compact + 锁定自定义配色 -> 失败升级零写 -> 合法升级保留手改与锁定配色 -> 新版本不继承旧补丁
+    await r4Global.seedCandidatesForVerification([
+      {
+        ...pricingSnap1.popularLeaderboard[0]!,
+        id: 'verified-sem-res',
+        stableRepoId: 'github:studio/verified-sem-res',
+        verifiedVersion: '1.0.0',
+        originKind: 'test_fixture',
+        suggestedStylePatch: { spacingScale: 'balanced', customPalette: null },
+      },
+    ]);
+    const semTrial = await r4Insp.runPrincipleDigest({
+      candidateId: 'verified-sem-res',
+      principleText: '均衡留白 balanced',
+    });
+    await r4Insp.applyTrialToSite(semTrial.trial.id);
+
+    const lockedUserPalette = {
+      background: '#FFFFFF',
+      surface: '#F4F6F8',
+      accent: '#2F5C49',
+      text: '#111111',
+    };
+    const afterUserManualStyle = await r4Content.setLayoutAndActions({
+      styleOverrides: {
+        spacingScale: 'compact',
+        headingHierarchy: 'editorial',
+        cardImageRatio: '4:3',
+        motionIntensity: 'subtle',
+        customPalette: lockedUserPalette,
+      },
+    });
+    await r4Insp.setFieldLocks({ lockPalette: true });
+    const revBeforeFailedUpgrade = afterUserManualStyle.revision;
+
+    await r4Global.recordVerifiedCandidateUpdate({
+      candidateId: 'verified-sem-res',
+      availableUpdateVersion: '2.0.0',
+      pendingUpdateCodeLicense: 'restricted',
+    });
+    const failedUpg = await r4Insp.trialUpgradePinnedResource({
+      candidateId: 'verified-sem-res',
+    });
+    expect(failedUpg.upgraded).toBe(false);
+    expect(failedUpg.checkStatus).toBe('rolled_back_on_failure');
+    // 核心断言：失败升级对 SiteContentStore 零写入，用户后续手改 compact 与锁定配色分毫未变！
+    expect(failedUpg.contentWorkspace.revision).toBe(revBeforeFailedUpgrade);
+    expect(failedUpg.contentWorkspace.record.styleOverrides.spacingScale).toBe('compact');
+    expect(failedUpg.contentWorkspace.record.styleOverrides.customPalette).toEqual(lockedUserPalette);
+
+    // 登记 3.0.0（仅调整 headingHierarchy: 'calm'，不含 customPalette） -> 成功升级且保留用户 compact 与锁定配色！
+    await r4Global.recordVerifiedCandidateUpdate({
+      candidateId: 'verified-sem-res',
+      availableUpdateVersion: '3.0.0',
+      pendingUpdateCodeLicense: 'MIT',
+      pendingUpdateStylePatch: { headingHierarchy: 'calm' },
+    });
+    const okUpg3 = await r4Insp.trialUpgradePinnedResource({
+      candidateId: 'verified-sem-res',
+    });
+    expect(okUpg3.upgraded).toBe(true);
+    expect(okUpg3.contentWorkspace.record.styleOverrides.headingHierarchy).toBe('calm');
+    expect(okUpg3.contentWorkspace.record.styleOverrides.spacingScale).toBe('compact');
+    expect(okUpg3.contentWorkspace.record.styleOverrides.customPalette).toEqual(lockedUserPalette);
+
+    // §5.6：先登记 3.1.0 附带 spacingScale: 'airy'，再登记 3.2.0 不附带补丁 -> 升级至 3.2.0 时严禁继承 3.1.0 的 airy 补丁！
+    await r4Global.recordVerifiedCandidateUpdate({
+      candidateId: 'verified-sem-res',
+      availableUpdateVersion: '3.1.0',
+      pendingUpdateCodeLicense: 'MIT',
+      pendingUpdateStylePatch: { spacingScale: 'airy' },
+    });
+    await r4Global.recordVerifiedCandidateUpdate({
+      candidateId: 'verified-sem-res',
+      availableUpdateVersion: '3.2.0',
+      pendingUpdateCodeLicense: 'MIT',
+    });
+    const okUpg32 = await r4Insp.trialUpgradePinnedResource({
+      candidateId: 'verified-sem-res',
+    });
+    expect(okUpg32.upgraded).toBe(true);
+    expect(okUpg32.binding.pinnedVersion).toBe('3.2.0');
+    expect(okUpg32.contentWorkspace.record.styleOverrides.spacingScale).toBe('compact');
+
+    // ── 2. M05 §7.3：超过 50 条静态 info 规则时，排序前后结果一致且绝不截断丢弃末尾静态或真实浏览器 warn ──
+    const fiftyFiveInfoBlocks = Array.from(
+      { length: 55 },
+      (_, i) => `body { background: #ffffff; color: #11111${(i % 9) + 1}; }`,
+    ).join('\n');
+    const orderA = runApprovedResponsiveAuditTool({
+      'a.css': `${fiftyFiveInfoBlocks}\n.overflow-tail { min-width: 640px; }`,
+    });
+    const orderB = runApprovedResponsiveAuditTool({
+      'b.css': `.overflow-tail { min-width: 640px; }\n${fiftyFiveInfoBlocks}`,
+    });
+    expect(orderA.filter((f) => f.severity === 'warn')).toHaveLength(1);
+    expect(orderB.filter((f) => f.severity === 'warn')).toHaveLength(1);
+
+    await fs.writeFile(
+      path.join(r4Repo, 'index.html'),
+      '<!doctype html><html lang="zh-CN"><body><h1>Hidden Check</h1></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(path.join(r4Repo, 'styles.css'), fiftyFiveInfoBlocks, 'utf8');
+    browserWarnInjected = true;
+    const auditWith55InfosAnd1BrowserWarn = await r4Insp.runApprovedToolAudit();
+    expect(auditWith55InfosAnd1BrowserWarn.trial.mobileCheckPassed).toBe(false);
+    expect(auditWith55InfosAnd1BrowserWarn.trial.toolFindings[0]!.ruleId).toBe(
+      'browser-usability-heading',
+    );
+
+    // ── 3. R02 §8.4：预览服务与静态打包对 >4MiB HTML 文本同步拒绝，与 site-scaffold 100% 一致 ──
+    expect(resolveSitePurposeMaxBytes('index.html')).toBe(4 * 1024 * 1024);
+    expect(resolveSitePurposeMaxBytes('assets/published/photo.png')).toBe(10 * 1024 * 1024);
+    expect(resolveSitePurposeMaxBytes('docs/requirements/spec.v1.0.json')).toBe(2 * 1024 * 1024);
+
+    const r02TextDir = await makeTmp('r02-text-4m');
+    await fs.writeFile(
+      path.join(r02TextDir, 'index.html'),
+      `<!doctype html><html lang="zh-CN"><body>${'a'.repeat(4 * 1024 * 1024 + 32)}</body></html>`,
+      'utf8',
+    );
+    const previewSrv = new DemoPreviewServer(r02TextDir);
+    const srvInfo = await previewSrv.start();
+    try {
+      const resp = await fetch(`${srvInfo.previewOrigin}/index.html`);
+      expect(resp.status).toBe(413);
+    } finally {
+      await previewSrv.stop();
+    }
+    await expect(assembleProductionSiteBundle(r02TextDir)).rejects.toThrow(/超过用途体积上限（4MB）/);
   });
 });

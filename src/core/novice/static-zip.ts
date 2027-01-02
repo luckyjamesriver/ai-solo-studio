@@ -7,6 +7,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
+import { resolveSitePurposeMaxBytes } from '../persistence/project-assets.js';
 import { scanContentForSecrets } from './demo-state.js';
 import type { ApprovedPublicManifest } from './content-schema.js';
 import { extractValidContactFormEndpoint } from './publish-state.js';
@@ -284,8 +285,11 @@ async function readSafeStaticFile(
     if (st.nlink > 1) {
       throw new StaticBundleSecurityError(`拒绝打包硬链接文件：${relPath}`);
     }
-    if (st.size > MAX_SINGLE_FILE_BYTES) {
-      throw new StaticBundleSecurityError(`静态资源文件超过 10MB 上限：${relPath}`);
+    const maxAllowedBytes = resolveSitePurposeMaxBytes(relPath);
+    if (st.size > maxAllowedBytes) {
+      throw new StaticBundleSecurityError(
+        `静态资源文件超过用途体积上限（${Math.round(maxAllowedBytes / (1024 * 1024))}MB）：${relPath}`,
+      );
     }
     const realFile = await fsp.realpath(absPath);
     if (realFile !== absPath || !isInsideRoot(realFile, realRoot)) {
@@ -453,7 +457,12 @@ export async function assembleProductionSiteBundle(
         if (opts.approvedPublicManifest && !opts.approvedPublicManifest.allowedRelativePaths.has(safeRel)) {
           continue;
         }
-        const blob = await G.readRegularBlobBuffer(realRoot, targetRev, safeRel, MAX_SINGLE_FILE_BYTES);
+        const blob = await G.readRegularBlobBuffer(
+          realRoot,
+          targetRev,
+          safeRel,
+          resolveSitePurposeMaxBytes(safeRel),
+        );
         if (blob.kind !== 'ok') {
           throw new StaticBundleSecurityError(`提交中的静态文件缺失、超限或不是普通文件：${safeRel}`);
         }

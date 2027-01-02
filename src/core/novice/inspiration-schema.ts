@@ -170,6 +170,7 @@ export const DiscoveryQuerySnapshotSchema = z
     pagesFetched: z.number().int().min(0).max(10),
     totalMatchedCount: z.number().int().min(0),
     matchedCandidateIds: z.array(z.string().regex(INSPIRATION_ENTITY_ID_RE)).max(100).optional(),
+    snapshotCandidates: z.array(InspirationCandidateSchema).max(100).optional(),
     leaderboardIds: z.array(z.string().regex(INSPIRATION_ENTITY_ID_RE)).max(100),
     fetchedAt: z.string().min(1).max(64),
     expiresAt: z.string().min(1).max(64),

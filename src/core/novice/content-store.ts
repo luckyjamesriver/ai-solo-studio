@@ -1529,7 +1529,7 @@ export class SiteContentStore {
 
         const res = await this.invokeVisionModel!({
           systemPrompt:
-            '你是建站资料识图提取助手。请从用户提供的价目表或服务说明照片中提取条目，严格只输出 JSON `{"candidates":[{"title":"...","group":"...","priceYuan":"...","summary":"...","confidenceNote":"..."}]}`。看不清或图中未标价格时 `priceYuan` 必须留空字符串 `""`，绝对禁止猜测价格或编造图中没有的条目。',
+            '你是建站资料识图提取助手。请从用户提供的价目表或服务说明照片中提取真实服务/商品条目，严格只输出 JSON `{"candidates":[{"title":"...","group":"...","priceYuan":"...","summary":"...","confidenceNote":"..."}]}`。若图中明确标明「免费」或「0元」，`priceYuan` 请填 `"免费"`；若图中标为「面议」「待定」或看不清/未标价格，`priceYuan` 必须留空字符串 `""`；营业时间、温馨提示等非服务条目请勿混入；绝对禁止猜测价格或编造图中没有的条目。',
           userPrompt: JSON.stringify({
             siteTitle: cur.brief.siteTitle,
             instruction: input.instruction?.trim() || '如实提取图片中的项目名称、分组、标价（元）与简短说明',
@@ -1672,17 +1672,17 @@ export class SiteContentStore {
         const cleanSummary = (row.summary ?? '').trim().slice(0, 400);
 
         if (row.decision === 'discard') {
-          discardedExtraItems.push(`${(orig?.title || cleanTitle || rId || '未命名候选').slice(0, 80)}（人工剔除）`);
+          discardedExtraItems.push(`${(orig?.title || cleanTitle || rId || '未命名候选').slice(0, 80)}（人工核对剔除）`);
           continue;
         }
 
         if (!cleanTitle) {
-          throw new Error('确认入库的条目名称不能为空；如为误识行请切换为「剔除不导入」。');
+          throw new Error('确认入库的条目名称不能为空；如不需导入该行请切换为「剔除不导入」。');
         }
 
         const parsedPrice = parseHumanVerifiedPrice(cleanPrice);
         if (row.decision === 'added_missed' || !orig) {
-          addedMissedItems.push(`${cleanTitle}（模型漏认，人工补录）`);
+          addedMissedItems.push(`${cleanTitle}（人工核对补录）`);
         } else {
           const diffs: string[] = [];
           if (cleanTitle !== orig.title.trim()) diffs.push(`名称「${orig.title}→${cleanTitle}」`);
@@ -1690,10 +1690,10 @@ export class SiteContentStore {
           if (cleanPrice !== orig.rawPriceYuan.trim()) {
             diffs.push(`价格「${orig.rawPriceYuan || '空'}→${cleanPrice || '待确认'}」`);
           }
-          if (cleanSummary !== orig.summary.trim()) diffs.push('说明已修正');
+          if (cleanSummary !== orig.summary.trim()) diffs.push('说明已修订');
 
           if (diffs.length > 0) {
-            correctedWrongItems.push(`${cleanTitle}（修正：${diffs.join('、')}）`.slice(0, 200));
+            correctedWrongItems.push(`${cleanTitle}（人工核对修订：${diffs.join('、')}）`.slice(0, 200));
           } else {
             exactAcceptedCount += 1;
           }

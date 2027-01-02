@@ -40,6 +40,37 @@ export const MAX_SPEC_DOC_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_SITE_TEXT_FILE_BYTES = 4 * 1024 * 1024;
 export const MAX_IMAGE_ASSET_BYTES = 10 * 1024 * 1024;
 
+const BINARY_MEDIA_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.ico',
+  '.avif',
+  '.woff',
+  '.woff2',
+]);
+
+/**
+ * R02：全链路按文件用途统一的体积上限策略（单一事实源）：
+ * - 需求规格文档（docs/requirements/*）：2 MiB
+ * - 图片与字体等静态二进制资源（assets/published/* 或受支持图片/字体扩展名）：10 MiB
+ * - 站点网页文本与脚本样式文件（HTML / CSS / JS / JSON / SVG / TXT / LICENSE 等）：4 MiB
+ */
+export function resolveSitePurposeMaxBytes(relPath: string): number {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (norm.startsWith('docs/requirements/')) {
+    return MAX_SPEC_DOC_FILE_BYTES;
+  }
+  const dotIdx = norm.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? norm.slice(dotIdx).toLowerCase() : '';
+  if (norm.startsWith('assets/published/') || BINARY_MEDIA_EXTS.has(ext)) {
+    return MAX_IMAGE_ASSET_BYTES;
+  }
+  return MAX_SITE_TEXT_FILE_BYTES;
+}
+
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const CRC32_TABLE = (() => {

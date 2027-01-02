@@ -1799,7 +1799,7 @@ export function runApprovedResponsiveAuditTool(
     }
   }
 
-  return findings.slice(0, 50);
+  return findings;
 }
 
 export interface PersonalizedRecommendationItem {
@@ -2128,6 +2128,7 @@ export function buildMixAndMatchTrial(opts: {
  */
 export function evaluatePinnedResourceUpgrade(opts: {
   binding: PinnedResourceBinding;
+  currentSiteStyle?: SiteStyleOverrides;
   newVersion: string;
   newCodeLicense: string;
   newStylePatch?: Partial<SiteStyleOverrides>;
@@ -2139,6 +2140,7 @@ export function evaluatePinnedResourceUpgrade(opts: {
   effectiveStyle: SiteStyleOverrides;
   failureReason: string | null;
 } {
+  const baseStyle = structuredClone(opts.currentSiteStyle ?? opts.binding.pinnedStyleSnapshot);
   const cleanLicense = opts.newCodeLicense.trim();
   const disallowedLicense =
     !cleanLicense ||
@@ -2159,7 +2161,7 @@ export function evaluatePinnedResourceUpgrade(opts: {
         lastUpgradeStatus: 'rolled_back_on_failure',
         lastUpgradeFailureReason: reason,
       },
-      effectiveStyle: structuredClone(opts.binding.pinnedStyleSnapshot),
+      effectiveStyle: structuredClone(baseStyle),
       failureReason: reason,
     };
   }
@@ -2167,8 +2169,7 @@ export function evaluatePinnedResourceUpgrade(opts: {
   if (
     opts.lockPalette &&
     opts.newStylePatch?.customPalette !== undefined &&
-    JSON.stringify(opts.newStylePatch.customPalette) !==
-      JSON.stringify(opts.binding.pinnedStyleSnapshot.customPalette)
+    JSON.stringify(opts.newStylePatch.customPalette) !== JSON.stringify(baseStyle.customPalette)
   ) {
     const reason = `新版本（${opts.newVersion}）试图更改已锁定的项目配色，已被用色保护锁拦截并自动回退至原版本 ${opts.binding.pinnedVersion}。`;
     return {
@@ -2179,14 +2180,15 @@ export function evaluatePinnedResourceUpgrade(opts: {
         lastUpgradeStatus: 'rolled_back_on_failure',
         lastUpgradeFailureReason: reason,
       },
-      effectiveStyle: structuredClone(opts.binding.pinnedStyleSnapshot),
+      effectiveStyle: structuredClone(baseStyle),
       failureReason: reason,
     };
   }
 
   const candidateStyle: SiteStyleOverrides = {
-    ...structuredClone(opts.binding.pinnedStyleSnapshot),
+    ...structuredClone(baseStyle),
     ...(opts.newStylePatch ?? {}),
+    ...(opts.lockPalette ? { customPalette: structuredClone(baseStyle.customPalette) } : {}),
   };
   const contrast = measureContrastRatio(
     candidateStyle.customPalette?.background ?? '#FFFFFF',
@@ -2202,7 +2204,7 @@ export function evaluatePinnedResourceUpgrade(opts: {
         lastUpgradeStatus: 'rolled_back_on_failure',
         lastUpgradeFailureReason: reason,
       },
-      effectiveStyle: structuredClone(opts.binding.pinnedStyleSnapshot),
+      effectiveStyle: structuredClone(baseStyle),
       failureReason: reason,
     };
   }

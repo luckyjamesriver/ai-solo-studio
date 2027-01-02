@@ -13,6 +13,7 @@ import {
   MAX_SITE_TEXT_FILE_BYTES,
   MAX_SPEC_DOC_FILE_BYTES,
   readStoredOriginalAssetBuffer,
+  resolveSitePurposeMaxBytes,
 } from '../persistence/project-assets.js';
 import {
   removeWorktreeFileIfPresent,
@@ -39,14 +40,15 @@ export const FROZEN_SPEC_V1_REL_PATH = 'docs/requirements/spec.v1.0.json';
 export { MAX_SITE_TEXT_FILE_BYTES, MAX_SPEC_DOC_FILE_BYTES };
 
 export function resolveScaffoldReadPolicy(relPath: string): { maxBytes: number; kindLabel: string } {
-  const normalized = relPath.replace(/\\/g, '/');
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const maxBytes = resolveSitePurposeMaxBytes(normalized);
   if (normalized.startsWith('docs/requirements/')) {
-    return { maxBytes: MAX_SPEC_DOC_FILE_BYTES, kindLabel: '冻结规格文件' };
+    return { maxBytes, kindLabel: '冻结规格文件' };
   }
-  if (normalized.startsWith('assets/published/')) {
-    return { maxBytes: MAX_IMAGE_ASSET_BYTES, kindLabel: '公开图片素材文件' };
+  if (maxBytes === MAX_IMAGE_ASSET_BYTES) {
+    return { maxBytes, kindLabel: '公开图片素材文件' };
   }
-  return { maxBytes: MAX_SITE_TEXT_FILE_BYTES, kindLabel: '站点脚手架文本文件' };
+  return { maxBytes, kindLabel: '站点脚手架文本文件' };
 }
 
 export const MANAGED_SCAFFOLD_REL_PATHS: readonly string[] = Object.freeze([

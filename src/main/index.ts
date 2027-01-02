@@ -484,46 +484,52 @@ interface BrowserViewportProbeResult {
 
 async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditFinding[]> {
   let ephemeralServer: DemoPreviewServer | null = null;
-  let previewOrigin = globalDemoPreviewRegistry.getInfo(projectRoot).previewOrigin;
-  if (!previewOrigin) {
-    ephemeralServer = new DemoPreviewServer(projectRoot);
-    const started = await ephemeralServer.start();
-    previewOrigin = started.previewOrigin;
-  }
-  if (!previewOrigin || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(previewOrigin)) {
-    if (ephemeralServer) await ephemeralServer.stop().catch(() => undefined);
-    throw new Error('无法启动受控本机回环预览以执行真实浏览器排版核验。');
-  }
-
-  const win = new BrowserWindow({
-    show: false,
-    frame: false,
-    width: 1440,
-    height: 900,
-    useContentSize: true,
-    paintWhenInitiallyHidden: true,
-    webPreferences: {
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webviewTag: false,
-    },
-  });
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  const allowedOrigin = previewOrigin;
-  win.webContents.on('will-navigate', (ev, targetUrl) => {
-    if (!targetUrl.startsWith(allowedOrigin)) ev.preventDefault();
-  });
-
+  let win: BrowserWindow | null = null;
   let dbgAttached = false;
   try {
+    let previewOrigin = globalDemoPreviewRegistry.getInfo(projectRoot).previewOrigin;
+    if (!previewOrigin) {
+      ephemeralServer = new DemoPreviewServer(projectRoot);
+      const started = await ephemeralServer.start();
+      previewOrigin = started.previewOrigin;
+    }
+    if (!previewOrigin || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(previewOrigin)) {
+      throw new Error('无法启动受控本机回环预览以执行真实浏览器排版核验。');
+    }
+    const allowedOriginUrl = new URL(previewOrigin);
+
+    win = new BrowserWindow({
+      show: false,
+      frame: false,
+      width: 1440,
+      height: 900,
+      useContentSize: true,
+      paintWhenInitiallyHidden: true,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+      },
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (ev, targetUrl) => {
+      try {
+        if (new URL(targetUrl).origin !== allowedOriginUrl.origin) {
+          ev.preventDefault();
+        }
+      } catch {
+        ev.preventDefault();
+      }
+    });
+
     try {
       win.webContents.debugger.attach('1.3');
       dbgAttached = true;
     } catch {
       dbgAttached = false;
     }
-    await win.loadURL(`${allowedOrigin}/index.html`);
+    await win.loadURL(`${allowedOriginUrl.origin}/index.html`);
 
     const findings: ToolAuditFinding[] = [];
     const seenContrastKeys = new Set<string>();
@@ -583,6 +589,22 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               : '';
             return tag + cls;
           }
+          function isTrulyVisible(el) {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const st = window.getComputedStyle(cur);
+              if (
+                st.display === 'none' ||
+                st.visibility === 'hidden' ||
+                st.visibility === 'collapse' ||
+                Number(st.opacity) <= 0.01
+              ) {
+                return false;
+              }
+              cur = cur.parentElement;
+            }
+            return true;
+          }
           function effectiveBgRgb(el) {
             const layers = [];
             let cur = el;
@@ -610,8 +632,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           if (scrollWidth > clientWidth + 1 && document.body) {
             const all = document.body.querySelectorAll('*');
             for (const node of all) {
-              const st = window.getComputedStyle(node);
-              if (st.display === 'none' || st.visibility === 'hidden') continue;
+              if (!isTrulyVisible(node)) continue;
               const rect = node.getBoundingClientRect();
               if (rect.width > 0 && rect.right > clientWidth + 1) {
                 overflowCulprit = {
@@ -628,23 +649,26 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           const h1Rect = h1 ? h1.getBoundingClientRect() : null;
           const headingMissingOrClipped = Boolean(
             !h1 ||
+              !isTrulyVisible(h1) ||
               !String(h1.textContent || '').trim() ||
               !h1Rect ||
               h1Rect.width < 20 ||
-              h1Rect.height < 10,
+              h1Rect.height < 10 ||
+              h1Rect.right <= 0 ||
+              h1Rect.left >= innerWidth,
           );
 
           const candidates = Array.from(
             document.querySelectorAll('body, h1, h2, h3, p, li, a, button, .price-badge, .primary-btn'),
-          ).slice(0, 48);
+          ).slice(0, 64);
           const contrastSamples = [];
           for (const el of candidates) {
+            if (!isTrulyVisible(el)) continue;
             const st = window.getComputedStyle(el);
-            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
             const txt = String(el.textContent || '').trim();
             if (!txt) continue;
             const rect = el.getBoundingClientRect();
-            if (rect.width < 4 || rect.height < 4) continue;
+            if (rect.width < 4 || rect.height < 4 || rect.right <= 0 || rect.left >= innerWidth) continue;
             const bgRgb = effectiveBgRgb(el);
             const fgRgb = blend(parseRgba(st.color), bgRgb);
             const fontSize = parseFloat(st.fontSize || '16') || 16;
@@ -703,9 +727,22 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           file: 'index.html',
           line: 1,
           selector: `h1 @${vp}px`,
-          measuredValue: `视口 ${vp}px 下主标题不可见或尺寸异常`,
-          plainExplanation: `在 ${vp}px 视口下未检测到清晰可见的页面主标题（h1），影响访客首屏识别。`,
-          plainFix: '请保留非空的 h1 主标题并避免在小屏样式中将其隐藏或裁切。',
+          measuredValue: `视口 ${vp}px 下主标题隐藏、不可见或被裁切`,
+          plainExplanation: `在 ${vp}px 视口下未检测到真实可见的页面主标题（h1），影响访客首屏识别。`,
+          plainFix: '请保留非空且可见（非 display:none / visibility:hidden / opacity:0）的 h1 主标题。',
+        });
+      }
+
+      if (probe.contrastSamples.length === 0) {
+        findings.push({
+          ruleId: 'browser-no-readable-text',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `body @${vp}px`,
+          measuredValue: `视口 ${vp}px 下有效可见文本对比度样本数为 0`,
+          plainExplanation: `在 ${vp}px 视口下未提取到任何可见正文或标题样本，无法判为可读对比度已达标。`,
+          plainFix: '请检查页面正文与标题是否被隐藏、透明化或移出可视区域。',
         });
       }
 
@@ -744,14 +781,14 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
     }
     return findings;
   } finally {
-    if (dbgAttached && !win.isDestroyed()) {
+    if (dbgAttached && win && !win.isDestroyed()) {
       try {
         win.webContents.debugger.detach();
       } catch {
         // ignore detach error on teardown
       }
     }
-    if (!win.isDestroyed()) {
+    if (win && !win.isDestroyed()) {
       win.destroy();
     }
     if (ephemeralServer) {
@@ -963,19 +1000,22 @@ async function createController(dir: string): Promise<TaskController> {
         (p) => p.available && supportsVisionRecognition(p.presetId, p.model),
       );
       if (!readyVision) {
-        const codexAvail = await detectCodexAvailability(codexPath);
-        if (codexAvail.available) {
-          return new CodexThinker({ command: codexPath }).extractVisionJson({
-            systemPrompt,
-            userPrompt,
-            image,
-          });
-        }
         const textOnly = profiles.find((p) => p.available);
         if (textOnly) {
           throw new Error(
             `当前已连接的模型「${textOnly.label}（${textOnly.model}）」仅支持文字生成，不支持图片多模态识别（Vision）。请在「设置 → AI 与角色」连接支持识图的多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet）后再试，系统不会将照片发往纯文本接口或伪造识图结果。`,
           );
+        }
+        const roles = await aiSettingsStore().getGlobalRoles();
+        if (roles.chief === 'codex') {
+          const codexAvail = await detectCodexAvailability(codexPath);
+          if (codexAvail.available) {
+            return new CodexThinker({ command: codexPath }).extractVisionJson({
+              systemPrompt,
+              userPrompt,
+              image,
+            });
+          }
         }
         throw new Error(
           '当前尚未连接多模态 AI 通道，请在「设置 → AI 与角色」连接支持识图的模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet），或改用表格粘贴/手动录入。',

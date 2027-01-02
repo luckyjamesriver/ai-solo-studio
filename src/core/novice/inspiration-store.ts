@@ -229,8 +229,21 @@ export class GlobalInspirationStore {
       if (snapPoolIds.length === 0) {
         leaderboardItems = [];
       } else {
-        const byId = new Map(lib.candidates.map((c) => [c.id, c]));
-        const allPresent = snapPoolIds.every((id) => byId.has(id));
+        const byLibraryId = new Map(lib.candidates.map((c) => [c.id, c]));
+        const bySnapshotId = new Map((catSnap.snapshotCandidates ?? []).map((c) => [c.id, c]));
+        const resolveSnapItem = (id: string): InspirationCandidate | undefined => {
+          const frozen = bySnapshotId.get(id);
+          const personal = byLibraryId.get(id);
+          if (frozen) {
+            return {
+              ...structuredClone(frozen),
+              bookmarked: personal ? personal.bookmarked : frozen.bookmarked,
+              userNote: personal && personal.userNote ? personal.userNote : frozen.userNote,
+            };
+          }
+          return personal ? structuredClone(personal) : undefined;
+        };
+        const allPresent = snapPoolIds.every((id) => resolveSnapItem(id) !== undefined);
         if (!allPresent) {
           leaderboardItems = [];
           effectiveSnap = {
@@ -239,24 +252,23 @@ export class GlobalInspirationStore {
             completenessPlainNote:
               '原查询快照引用的部分候选条目已被清理失效，未静默混用其他历史缓存；请重新检索以刷新榜单。',
             matchedCandidateIds: [],
+            snapshotCandidates: [],
             leaderboardIds: [],
           };
         } else {
           const slicedIds = snapPoolIds.slice(0, lib.topN);
-          leaderboardItems = slicedIds.map((id) => byId.get(id)!);
+          leaderboardItems = slicedIds.map((id) => resolveSnapItem(id)!);
           if (lib.topN !== catSnap.requestedTopN) {
-            const needsMorePages =
-              lib.topN > snapPoolIds.length &&
-              catSnap.completeness !== 'shortage' &&
-              catSnap.completeness !== 'offline' &&
-              catSnap.completeness !== 'rate_limited';
-            const adjustedCompleteness = needsMorePages
-              ? 'partial_results'
-              : slicedIds.length < lib.topN && catSnap.completeness === 'complete'
-                ? 'shortage'
-                : slicedIds.length === lib.topN && catSnap.completeness === 'shortage'
-                  ? 'complete'
-                  : catSnap.completeness;
+            const isHealthySnap =
+              catSnap.completeness === 'complete' || catSnap.completeness === 'shortage';
+            const needsMorePages = isHealthySnap && lib.topN > snapPoolIds.length && catSnap.completeness !== 'shortage';
+            const adjustedCompleteness = !isHealthySnap
+              ? catSnap.completeness
+              : needsMorePages
+                ? 'partial_results'
+                : slicedIds.length < lib.topN
+                  ? 'shortage'
+                  : 'complete';
             effectiveSnap = {
               ...catSnap,
               requestedTopN: lib.topN,
@@ -394,6 +406,7 @@ export class GlobalInspirationStore {
           usableOnly: effectiveUsableOnly,
           language: lang,
         });
+        const localById = new Map(offlinePool.map((c) => [c.id, c]));
         const snap: DiscoveryQuerySnapshot = {
           queryKey,
           category: cat,
@@ -409,6 +422,10 @@ export class GlobalInspirationStore {
           pagesFetched: 0,
           totalMatchedCount: localRanked.totalMatchedUniqueRepos,
           matchedCandidateIds: localRanked.allDedupedIds,
+          snapshotCandidates: localRanked.allDedupedIds
+            .map((id) => localById.get(id))
+            .filter((x): x is InspirationCandidate => x !== undefined)
+            .map((x) => structuredClone(x)),
           leaderboardIds: localRanked.ranked.map((c) => c.id),
           fetchedAt: iso,
           expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
@@ -429,9 +446,17 @@ export class GlobalInspirationStore {
 
       const byExistingId = new Map(curLib.candidates.map((c) => [c.id, c]));
       const existingSnap = [...curLib.querySnapshots].reverse().find((s) => s.queryKey === queryKey);
+      const existingSnapById = new Map(
+        (existingSnap?.snapshotCandidates ?? []).map((c) => [c.id, c]),
+      );
       const existingPoolIds = existingSnap
         ? existingSnap.matchedCandidateIds ?? existingSnap.leaderboardIds
         : [];
+      const isReusableCacheStatus =
+        existingSnap !== undefined &&
+        (existingSnap.completeness === 'complete' ||
+          existingSnap.completeness === 'shortage' ||
+          existingSnap.completeness === 'partial_results');
       const existingCoversTopN =
         existingSnap !== undefined &&
         (existingPoolIds.length >= effectiveTopN ||
@@ -440,21 +465,29 @@ export class GlobalInspirationStore {
           existingSnap.totalMatchedCount === 0);
       const cacheFresh =
         existingSnap !== undefined &&
+        isReusableCacheStatus &&
         existingSnap.originKind !== 'local_curated' &&
         Date.parse(existingSnap.expiresAt) > now.getTime() &&
-        existingPoolIds.every((id) => byExistingId.has(id)) &&
+        existingPoolIds.every((id) => existingSnapById.has(id) || byExistingId.has(id)) &&
         existingCoversTopN;
 
       if (cacheFresh && !opts.forceRefresh) {
-        // M06：缓存复用严格仅从该次查询快照自身的 matchedCandidateIds 切片，绝不扫描或重排历史候选全库！
+        // M06：缓存复用严格仅从该次查询快照自身的 matchedCandidateIds 与固化候选切片，且严格保留 partial_results 等原始完整性状态！
         const slicedIds = existingPoolIds.slice(0, effectiveTopN);
-        const shortage = slicedIds.length < effectiveTopN;
-        const completeness = shortage ? 'shortage' : 'complete';
+        const preservedPartial = existingSnap!.completeness === 'partial_results';
+        const completeness: DiscoveryQuerySnapshot['completeness'] = preservedPartial
+          ? 'partial_results'
+          : slicedIds.length < effectiveTopN
+            ? 'shortage'
+            : 'complete';
+        const completenessPlainNote = preservedPartial
+          ? existingSnap!.completenessPlainNote
+          : `复用本地有效查询缓存（上次核查 ${existingSnap!.fetchedAt}，未重复发起网络请求，共命中 ${existingSnap!.totalMatchedCount} 项）。`;
         const reusedSnap: DiscoveryQuerySnapshot = {
           ...existingSnap!,
           requestedTopN: effectiveTopN,
           completeness,
-          completenessPlainNote: `复用本地有效查询缓存（上次核查 ${existingSnap!.fetchedAt}，未重复发起网络请求，共命中 ${existingSnap!.totalMatchedCount} 项）。`,
+          completenessPlainNote,
           originKind:
             existingSnap!.originKind === 'test_fixture' ? 'test_fixture' : 'cached_github_rest',
           matchedCandidateIds: existingPoolIds,
@@ -489,7 +522,11 @@ export class GlobalInspirationStore {
         Boolean(
           existingSnap &&
             existingSnap.originKind !== 'local_curated' &&
-            existingPoolIds.every((id) => byExistingId.has(id)),
+            (existingSnap.completeness === 'complete' ||
+              existingSnap.completeness === 'shortage' ||
+              existingSnap.completeness === 'partial_results' ||
+              existingSnap.completeness === 'expired_cache') &&
+            existingPoolIds.every((id) => existingSnapById.has(id) || byExistingId.has(id)),
         );
 
       await this.updateLibrary(
@@ -510,7 +547,9 @@ export class GlobalInspirationStore {
           }
           const mergedList = [...map.values()].slice(-400);
 
-          // M06 核心不变量：在线查询快照严格只对本次真实返回的 live.candidates 排名（空结果即为 []），绝不用历史候选池污染当前查询快照！
+          // M06 核心不变量：在线查询快照严格只对本次真实返回的 live.candidates 排名并固化查询时点候选详情（空结果即为 []），
+          // 离线/限流失败回退旧快照时严禁刷新 expiresAt 或篡改原始查询时点！
+          const liveById = new Map(live.candidates.map((item) => [item.id, item]));
           const liveRanked = rankInspirationLeaderboard(live.candidates, {
             category: cat,
             topN: effectiveTopN,
@@ -518,9 +557,23 @@ export class GlobalInspirationStore {
             language: lang,
           });
           const snapPoolIds = fellBackToExpiredCache ? existingPoolIds : liveRanked.allDedupedIds;
+          const snapCandidates = fellBackToExpiredCache
+            ? existingSnap!.snapshotCandidates ??
+              existingPoolIds
+                .map((id) => existingSnapById.get(id) ?? byExistingId.get(id))
+                .filter((x): x is InspirationCandidate => x !== undefined)
+                .map((x) => structuredClone(x))
+            : liveRanked.allDedupedIds
+                .map((id) => liveById.get(id))
+                .filter((x): x is InspirationCandidate => x !== undefined)
+                .map((x) => structuredClone(x));
           const snapLeaderboardIds = fellBackToExpiredCache
             ? existingPoolIds.slice(0, effectiveTopN)
             : liveRanked.ranked.map((x) => x.id);
+          const isFailedAttempt =
+            fellBackToExpiredCache ||
+            live.completeness === 'offline' ||
+            live.completeness === 'rate_limited';
 
           const snap: DiscoveryQuerySnapshot = {
             queryKey,
@@ -539,9 +592,14 @@ export class GlobalInspirationStore {
               ? existingSnap!.totalMatchedCount
               : liveRanked.totalMatchedUniqueRepos,
             matchedCandidateIds: snapPoolIds,
+            snapshotCandidates: snapCandidates,
             leaderboardIds: snapLeaderboardIds,
-            fetchedAt: iso,
-            expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
+            fetchedAt: fellBackToExpiredCache ? existingSnap!.fetchedAt : iso,
+            expiresAt: fellBackToExpiredCache
+              ? existingSnap!.expiresAt
+              : isFailedAttempt
+                ? iso
+                : new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
           };
           return {
             ...c,
@@ -592,6 +650,7 @@ export class GlobalInspirationStore {
                 usableOnly: usableFlag,
                 language: null,
               });
+              const seededById = new Map(catSeeded.map((c) => [c.id, c]));
               const snap: DiscoveryQuerySnapshot = {
                 queryKey: qKey,
                 category: tCat,
@@ -605,6 +664,10 @@ export class GlobalInspirationStore {
                 pagesFetched: 1,
                 totalMatchedCount: ranked.totalMatchedUniqueRepos,
                 matchedCandidateIds: ranked.allDedupedIds,
+                snapshotCandidates: ranked.allDedupedIds
+                  .map((id) => seededById.get(id))
+                  .filter((x): x is InspirationCandidate => x !== undefined)
+                  .map((x) => structuredClone(x)),
                 leaderboardIds: ranked.ranked.map((c) => c.id),
                 fetchedAt: iso,
                 expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
@@ -659,15 +722,19 @@ export class GlobalInspirationStore {
               ? {
                   ...c,
                   availableUpdateVersion: opts.availableUpdateVersion,
-                  ...(opts.pendingUpdateCodeLicense !== undefined
-                    ? { pendingUpdateCodeLicense: opts.pendingUpdateCodeLicense }
-                    : {}),
-                  ...(opts.pendingUpdateStylePatch !== undefined
-                    ? { pendingUpdateStylePatch: opts.pendingUpdateStylePatch }
-                    : {}),
-                  ...(opts.pendingUpdateBreakingNote !== undefined
-                    ? { pendingUpdateBreakingNote: opts.pendingUpdateBreakingNote }
-                    : {}),
+                  // M01：新更新目标的许可证、样式补丁与破坏性变更说明作为完整不可拆分的单一原子单元整体写入，严禁跨目标版本继承旧补丁！
+                  pendingUpdateCodeLicense:
+                    opts.availableUpdateVersion === null
+                      ? null
+                      : opts.pendingUpdateCodeLicense ?? null,
+                  pendingUpdateStylePatch:
+                    opts.availableUpdateVersion === null
+                      ? null
+                      : opts.pendingUpdateStylePatch ?? null,
+                  pendingUpdateBreakingNote:
+                    opts.availableUpdateVersion === null
+                      ? null
+                      : opts.pendingUpdateBreakingNote ?? null,
                 }
               : c,
           ),
@@ -2308,23 +2375,48 @@ export class ProjectInspirationStore {
         }
       }
 
-      // M05：优先扫描项目磁盘已生成的真实站点文件（index.html / styles.css / details/*.html），仅在尚未初始化站点文件时扫描预览草稿副本并如实标注
+      // M05 / R02：严格遵循 R02 4MiB 文本上限与非符号链接/无硬链接保护读取项目磁盘已生成的真实站点文件；仅在尚未生成站点文件时扫描预览草稿副本
+      const realRoot = await fs.realpath(this.projectRoot).catch(() => null);
+      const readAuditDiskText = async (rel: string): Promise<string | null> => {
+        if (!realRoot) return null;
+        const abs = path.join(realRoot, ...rel.split('/'));
+        const lst = await fs.lstat(abs).catch((err: NodeJS.ErrnoException) => {
+          if (err?.code === 'ENOENT') return null;
+          throw new Error(`无法安全检查站点文件状态：${rel}`);
+        });
+        if (!lst) return null;
+        if (lst.isSymbolicLink() || !lst.isFile() || lst.nlink !== 1) {
+          throw new Error(`拒绝审查符号链接、硬链接或非普通站点文件：${rel}`);
+        }
+        if (lst.size > 4 * 1024 * 1024) {
+          throw new Error(`站点网页文本文件超出 4MiB 安全上限：${rel}`);
+        }
+        const resolved = await fs.realpath(abs);
+        if (resolved !== abs) {
+          throw new Error(`站点文件真实路径越出预期位置：${rel}`);
+        }
+        return fs.readFile(abs, 'utf8');
+      };
+
       const trialFiles: Record<string, string> = {};
       for (const diskRel of ['index.html', 'styles.css']) {
-        const diskAbs = path.join(this.projectRoot, diskRel);
-        const diskTxt = await fs.readFile(diskAbs, 'utf8').catch(() => null);
+        const diskTxt = await readAuditDiskText(diskRel);
         if (diskTxt && diskTxt.trim()) {
           trialFiles[diskRel] = diskTxt;
         }
       }
-      const detailsDir = path.join(this.projectRoot, 'details');
-      const detailEntries = await fs.readdir(detailsDir).catch(() => [] as string[]);
-      for (const name of detailEntries.filter((n) => n.endsWith('.html')).sort().slice(0, 10)) {
-        const txt = await fs.readFile(path.join(detailsDir, name), 'utf8').catch(() => null);
-        if (txt && txt.trim()) {
-          trialFiles[`details/${name}`] = txt;
+      const detailsDir = realRoot ? path.join(realRoot, 'details') : null;
+      const detailsLst = detailsDir ? await fs.lstat(detailsDir).catch(() => null) : null;
+      if (detailsDir && detailsLst && detailsLst.isDirectory() && !detailsLst.isSymbolicLink()) {
+        const detailEntries = await fs.readdir(detailsDir).catch(() => [] as string[]);
+        for (const name of detailEntries.filter((n) => n.endsWith('.html')).sort().slice(0, 10)) {
+          const txt = await readAuditDiskText(`details/${name}`);
+          if (txt && txt.trim()) {
+            trialFiles[`details/${name}`] = txt;
+          }
         }
       }
+      const hasDiskIndexHtml = Boolean(trialFiles['index.html']);
       if (Object.keys(trialFiles).length === 0) {
         const draftFiles = buildTrialHtmlAndCssForAudit(contentWs.record);
         for (const [k, v] of Object.entries(draftFiles)) {
@@ -2333,13 +2425,18 @@ export class ProjectInspirationStore {
       }
 
       const staticFindings = runApprovedResponsiveAuditTool(trialFiles);
-      const hasDiskIndexHtml = Boolean(trialFiles['index.html'] && (await fs.stat(path.join(this.projectRoot, 'index.html')).catch(() => null)));
       const browserFindings =
         hasDiskIndexHtml && this.inspectSiteInRealBrowser
           ? await this.inspectSiteInRealBrowser(this.projectRoot)
           : [];
-      const findings = [...staticFindings, ...browserFindings].slice(0, 50);
-      const warnCount = findings.filter((f) => f.severity === 'warn').length;
+      const allFindings = [...staticFindings, ...browserFindings];
+      const allWarnFindings = allFindings.filter((f) => f.severity === 'warn');
+      const allInfoFindings = allFindings.filter((f) => f.severity !== 'warn');
+      const totalWarnCount = allWarnFindings.length;
+      // M05：先基于未截断的全量发现完成业务合格/阻断裁决，再按「告警优先」截取最多 50 条供持久展示，彻底杜绝截断丢弃真实浏览器或静态警告！
+      const findings = [...allWarnFindings, ...allInfoFindings].slice(0, 50);
+      const truncatedSuffix =
+        allFindings.length > 50 ? `（共检查 ${allFindings.length} 项，已优先保留告警展示前 50 项）` : '';
       const baseStyle = structuredClone(contentWs.record.styleOverrides);
       const contrast = measureContrastRatio(
         baseStyle.customPalette?.background ?? '#FFFFFF',
@@ -2359,18 +2456,18 @@ export class ProjectInspirationStore {
         targetScope: 'whole_site',
         selectedDimension: null,
         cropBox: null,
-        summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：${modeDesc}，定位 ${findings.length} 项结果`,
+        summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：${modeDesc}，共核验 ${allFindings.length} 项（告警 ${totalWarnCount} 项）`,
         preservedFactsNote: '只读测试副本体检，对正式站点文件与经营内容零修改。',
         changedFactsNote:
-          warnCount > 0
-            ? `发现 ${warnCount} 项需要留意的窄屏溢出、可读对比度或图说问题`
-            : `全部 ${findings.length} 项检查均符合窄屏与可读对比度要求`,
+          totalWarnCount > 0
+            ? `发现 ${totalWarnCount} 项需要留意的窄屏溢出、可读对比度或可用性问题${truncatedSuffix}`
+            : `全部 ${allFindings.length} 项检查均符合窄屏与可读对比度要求${truncatedSuffix}`,
         tradeoffCostNote: '本机受控只读执行，零外部命令、零网络外发。',
         beforeStyle: baseStyle,
         afterStyle: baseStyle,
         beforeLayoutVariant: contentWs.record.layoutVariant,
         afterLayoutVariant: contentWs.record.layoutVariant,
-        mobileCheckPassed: warnCount === 0,
+        mobileCheckPassed: totalWarnCount === 0,
         contrastRatioMeasured: contrast,
         lockIntegrityPassed: true,
         regressionBlockReason: null,
@@ -2837,16 +2934,19 @@ export class ProjectInspirationStore {
       if (!existing) {
         throw new Error(`当前项目尚未固定采用资源：${opts.candidateId}`);
       }
-      const globalLib = await this.globalStore.readLibrary(now);
+      const [globalLib, curWorkspace] = await Promise.all([
+        this.globalStore.readLibrary(now),
+        this.siteContentStore.getWorkspace(now),
+      ]);
       const cand = globalLib.candidates.find((c) => c.id === opts.candidateId) ?? null;
 
       const pinnedIsVerified = isVerifiedImmutableResourceVersion(existing.pinnedVersion);
       const candUpdateRaw = cand?.availableUpdateVersion?.trim() || null;
 
-      // 1) 当前资源本身未绑定可核验的不可变版本且主进程无已核实的不可变更新 → 诚实返回 unverified_version，严禁宣告升级成功
-      if (!pinnedIsVerified && !isVerifiedImmutableResourceVersion(candUpdateRaw)) {
+      // 1) 当前已固定绑定本身未经不可变版本核实（如 unverified-head / clue-v1）→ 一律拒绝报告升级成功，且对当前站点内容零写入！
+      if (!pinnedIsVerified) {
         const reason =
-          '该资源来自公开摘要或外部线索（未绑定不可变 40 位提交 SHA 或正式语义发布版），主进程拒绝报告虚假版本升级；你仍可手动重新试排或一键撤销恢复。';
+          '该资源绑定时尚未取得不可变 40 位提交 SHA 或正式语义发布版（unverified-head），不能直接执行自动版本升级；请手动重新试排新方案或一键撤销恢复。';
         const unverifiedBinding: PinnedResourceBinding = {
           ...existing,
           lastUpgradeAttemptVersion: null,
@@ -2871,11 +2971,11 @@ export class ProjectInspirationStore {
           failureReason: reason,
           binding: unverifiedBinding,
           view: await this.buildViewFromStored(saved, cat, now),
-          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+          contentWorkspace: curWorkspace,
         };
       }
 
-      // 2) 仅重新核验当前已固定版本，或主进程记录中无可用更新
+      // 2) 仅重新核验当前已固定版本，或主进程记录中无可用更新（对站点内容零写入）
       if (mode === 'recheck_only' || candUpdateRaw === null || candUpdateRaw === existing.pinnedVersion) {
         const statusTag = mode === 'recheck_only' ? 'rechecked_unchanged' : 'no_update_available';
         const unchangedBinding: PinnedResourceBinding = {
@@ -2902,11 +3002,11 @@ export class ProjectInspirationStore {
           failureReason: null,
           binding: unchangedBinding,
           view: await this.buildViewFromStored(saved, cat, now),
-          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+          contentWorkspace: curWorkspace,
         };
       }
 
-      // 3) 若主进程候选上挂接的待升级版本本身未通过不可变格式校验，同样拒绝升级
+      // 3) 若主进程候选上挂接的待升级版本本身未通过不可变格式校验，同样拒绝升级且零写入站点内容
       if (!isVerifiedImmutableResourceVersion(candUpdateRaw)) {
         const reason = `待核验更新标识（${candUpdateRaw}）不是不可变提交 SHA 或正式语义版本号，已拒绝升级并保留版本 ${existing.pinnedVersion}。`;
         const rejectedBinding: PinnedResourceBinding = {
@@ -2933,11 +3033,11 @@ export class ProjectInspirationStore {
           failureReason: reason,
           binding: rejectedBinding,
           view: await this.buildViewFromStored(saved, cat, now),
-          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+          contentWorkspace: curWorkspace,
         };
       }
 
-      // 4) 仅发现可信新版本但不自动应用（detect_only）
+      // 4) 仅发现可信新版本但不自动应用（detect_only，对站点内容零写入）
       if (mode === 'detect_only') {
         const detectedBinding: PinnedResourceBinding = {
           ...existing,
@@ -2963,11 +3063,12 @@ export class ProjectInspirationStore {
           failureReason: null,
           binding: detectedBinding,
           view: await this.buildViewFromStored(saved, cat, now),
-          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+          contentWorkspace: curWorkspace,
         };
       }
 
-      // 5) 存在主进程持有的可信新版本，全部升级事实（许可证、建议样式、破坏性变更说明）仅取自全球库候选记录本身
+      // 5) 存在主进程持有的可信新版本：基于用户当前真实站点样式（currentSiteStyle）与当前用色保护锁评估增量更新；
+      //    若评估不通过（许可证不合规、破坏性变更、冲突锁定用色或可读对比度不足），对 SiteContentStore 严格零写入，绝不覆盖用户后续手改！
       const resolvedLicense =
         cand?.pendingUpdateCodeLicense?.trim() ||
         cand?.licenseAndCost.codeLicense ||
@@ -2977,6 +3078,7 @@ export class ProjectInspirationStore {
 
       const evaluated = evaluatePinnedResourceUpgrade({
         binding: existing,
+        currentSiteStyle: curWorkspace.record.styleOverrides,
         newVersion: candUpdateRaw,
         newCodeLicense: resolvedLicense,
         ...(resolvedStylePatch ? { newStylePatch: resolvedStylePatch } : {}),
@@ -2984,12 +3086,14 @@ export class ProjectInspirationStore {
         lockPalette: cur.fieldLocks.lockPalette,
       });
 
-      const contentWorkspace = await this.siteContentStore.setLayoutAndActions(
-        {
-          styleOverrides: evaluated.effectiveStyle,
-        },
-        now,
-      );
+      const contentWorkspace = evaluated.ok
+        ? await this.siteContentStore.setLayoutAndActions(
+            {
+              styleOverrides: evaluated.effectiveStyle,
+            },
+            now,
+          )
+        : curWorkspace;
 
       const saved = await this.commitLocked(
         store,

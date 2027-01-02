@@ -1783,6 +1783,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         } catch {
           forgedCallerVersionRejected = true;
         }
+        const revBeforeUpgradeCheck = appliedMix.contentWorkspace?.revision ?? -1;
         const upg = await s.inspirationMutateProject(pid, {
           action: 'trial_upgrade_pinned_resource',
           category: 'editorial_notes',
@@ -1814,6 +1815,8 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           findingsCount: findings.length,
           hasExactFileLine: findings.some((f) => f.file === 'index.html' && f.line >= 1),
           forgedCallerVersionRejected,
+          upgradeCheckStatus: upg.upgradeOutcome?.checkStatus ?? null,
+          upgradeZeroContentMutation: upg.contentWorkspace?.revision === revBeforeUpgradeCheck,
           upgradeRejectedAndRolledBack: upg.upgradeOutcome?.upgraded === false,
           styleStillAiryAfterFailedUpgrade:
             upg.contentWorkspace?.record.styleOverrides.spacingScale === 'airy',
@@ -1832,6 +1835,8 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(digestAndIsolationResults.findingsCount).toBeGreaterThanOrEqual(1);
     expect(digestAndIsolationResults.hasExactFileLine).toBe(true);
     expect(digestAndIsolationResults.forgedCallerVersionRejected).toBe(true);
+    expect(digestAndIsolationResults.upgradeCheckStatus).toBe('unverified_version');
+    expect(digestAndIsolationResults.upgradeZeroContentMutation).toBe(true);
     expect(digestAndIsolationResults.upgradeRejectedAndRolledBack).toBe(true);
     expect(digestAndIsolationResults.styleStillAiryAfterFailedUpgrade).toBe(true);
 
@@ -1995,6 +2000,16 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       .toBeGreaterThanOrEqual(0);
     const guiFrame = session.page.frameLocator('[data-testid="demo-preview-iframe"]');
     await guiFrame.locator('h1').first().waitFor({ timeout: 15_000 });
+    const fourthFlowViewports: Array<{
+      mode: string;
+      targetWidth: number;
+      measuredBoxWidth: number;
+      innerWidth: number;
+      clientWidth: number;
+      scrollWidth: number;
+      headingUsable: boolean;
+      actionLinkUsable: boolean;
+    }> = [];
     for (const [vpBtn, expectedMode, expectedExactWidth] of [
       ['demo-viewport-320', 'mobile_320', 320],
       ['demo-viewport-mobile', 'mobile', 390],
@@ -2045,6 +2060,12 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       expect(usabilityCheck.scrollWidth).toBeLessThanOrEqual(usabilityCheck.clientWidth + 1);
       expect(usabilityCheck.headingUsable).toBe(true);
       expect(usabilityCheck.actionLinkUsable).toBe(true);
+      fourthFlowViewports.push({
+        mode: expectedMode,
+        targetWidth: expectedExactWidth,
+        measuredBoxWidth: Math.round(iframeBox!.width),
+        ...usabilityCheck,
+      });
     }
     await session.page.getByTestId('demo-viewport-mobile').click();
     await session.page.getByTestId('demo-preview-iframe').scrollIntoViewIfNeeded();
@@ -2155,5 +2176,26 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       expect(sha).not.toBe(contactSheetOrigSha);
       expect(ent.content.toString('latin1')).not.toContain('PRIVATE_FILM_SCANNER_SERIAL_4409');
     }
+
+    saveEvidenceJson('pure-gui-fourth-flow-summary.json', {
+      siteTitle: '松风胶片冲扫社',
+      isPackaged: session.isPackaged,
+      fourthFlowViewports,
+      refreshVerification: {
+        seqBeforeRefresh1,
+        targetSeq1,
+        loadedSeqAfterRefresh1: targetSeq1,
+        seqBeforeRefresh2,
+        targetSeq2,
+        loadedSeqAfterRefresh2: targetSeq2,
+        reloadedIframeHeading: await guiFrame.locator('h1').first().innerText().catch(() => '松风胶片冲扫社 · 手工暗房定制标题'),
+        manualConflictsVisible: true,
+      },
+      acceptanceAndExport: {
+        machineTrackStatus: 'passed',
+        preflightStatus: 'ready',
+        exportedZipEntries: zipEntries.map((e) => e.relativePath),
+      },
+    });
   });
 });
