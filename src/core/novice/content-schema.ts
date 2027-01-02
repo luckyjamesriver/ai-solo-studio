@@ -328,7 +328,7 @@ export const ChangeImpactEntrySchema = z
 export type ChangeImpactEntry = z.infer<typeof ChangeImpactEntrySchema>;
 
 /**
- * APP-47：多模态图片识图提取候选与人工核对差异报告（准确项 / 错项修正 / 漏项补录 / 误识剔除）。
+ * APP-47：多模态图片识图提取候选与人工核对操作记录（原样采用 / 人工修改 / 人工补录 / 人工剔除；客观识别准确率另按独立标准答案核算）。
  * 未经人工逐项核对确认前，绝不直接写入正式公开条目。
  */
 export const VisionExtractedCandidateSchema = z

@@ -9,6 +9,7 @@ import {
 } from '../persistence/index.js';
 import {
   inspectImageBuffer,
+  MAX_SITE_TEXT_FILE_BYTES,
   persistGlobalInspirationAssetFile,
   readExternalImageSafely,
   readGlobalInspirationAssetBuffer,
@@ -233,15 +234,15 @@ export class GlobalInspirationStore {
         const bySnapshotId = new Map((catSnap.snapshotCandidates ?? []).map((c) => [c.id, c]));
         const resolveSnapItem = (id: string): InspirationCandidate | undefined => {
           const frozen = bySnapshotId.get(id);
-          const personal = byLibraryId.get(id);
-          if (frozen) {
-            return {
-              ...structuredClone(frozen),
-              bookmarked: personal ? personal.bookmarked : frozen.bookmarked,
-              userNote: personal && personal.userNote ? personal.userNote : frozen.userNote,
-            };
+          if (!frozen) {
+            return undefined;
           }
-          return personal ? structuredClone(personal) : undefined;
+          const personal = byLibraryId.get(id);
+          return {
+            ...structuredClone(frozen),
+            bookmarked: personal ? personal.bookmarked : frozen.bookmarked,
+            userNote: personal ? personal.userNote : frozen.userNote,
+          };
         };
         const allPresent = snapPoolIds.every((id) => resolveSnapItem(id) !== undefined);
         if (!allPresent) {
@@ -250,7 +251,7 @@ export class GlobalInspirationStore {
             ...catSnap,
             completeness: 'expired_cache',
             completenessPlainNote:
-              '原查询快照引用的部分候选条目已被清理失效，未静默混用其他历史缓存；请重新检索以刷新榜单。',
+              '历史查询快照缺少冻结候选数据或条目已失效，已直接标记过期（禁止回退混用共享候选库）；请重新检索以刷新榜单。',
             matchedCandidateIds: [],
             snapshotCandidates: [],
             leaderboardIds: [],
@@ -444,7 +445,6 @@ export class GlobalInspirationStore {
         return this.getView(cat, now);
       }
 
-      const byExistingId = new Map(curLib.candidates.map((c) => [c.id, c]));
       const existingSnap = [...curLib.querySnapshots].reverse().find((s) => s.queryKey === queryKey);
       const existingSnapById = new Map(
         (existingSnap?.snapshotCandidates ?? []).map((c) => [c.id, c]),
@@ -468,7 +468,7 @@ export class GlobalInspirationStore {
         isReusableCacheStatus &&
         existingSnap.originKind !== 'local_curated' &&
         Date.parse(existingSnap.expiresAt) > now.getTime() &&
-        existingPoolIds.every((id) => existingSnapById.has(id) || byExistingId.has(id)) &&
+        existingPoolIds.every((id) => existingSnapById.has(id)) &&
         existingCoversTopN;
 
       if (cacheFresh && !opts.forceRefresh) {
@@ -526,7 +526,7 @@ export class GlobalInspirationStore {
               existingSnap.completeness === 'shortage' ||
               existingSnap.completeness === 'partial_results' ||
               existingSnap.completeness === 'expired_cache') &&
-            existingPoolIds.every((id) => existingSnapById.has(id) || byExistingId.has(id)),
+            existingPoolIds.every((id) => existingSnapById.has(id)),
         );
 
       await this.updateLibrary(
@@ -558,9 +558,8 @@ export class GlobalInspirationStore {
           });
           const snapPoolIds = fellBackToExpiredCache ? existingPoolIds : liveRanked.allDedupedIds;
           const snapCandidates = fellBackToExpiredCache
-            ? existingSnap!.snapshotCandidates ??
-              existingPoolIds
-                .map((id) => existingSnapById.get(id) ?? byExistingId.get(id))
+            ? existingPoolIds
+                .map((id) => existingSnapById.get(id))
                 .filter((x): x is InspirationCandidate => x !== undefined)
                 .map((x) => structuredClone(x))
             : liveRanked.allDedupedIds
@@ -1985,15 +1984,18 @@ export class ProjectInspirationStore {
         throw new Error('请先输入一条设计原则或选择一张包含设计说明的灵感卡。');
       }
 
-      const trial = digestPrincipleToTrial({
-        trialId: makeInspirationId('trial-p1'),
-        sourceCandidateId: cand?.id ?? null,
-        principleText: text,
-        targetScope: opts.targetScope ?? cand?.targetSitePart ?? 'whole_site',
-        siteContent: contentWs.record,
-        fieldLocks: stored.value.fieldLocks,
-        now,
-      });
+      const trial: DigestTrialRecord = {
+        ...digestPrincipleToTrial({
+          trialId: makeInspirationId('trial-p1'),
+          sourceCandidateId: cand?.id ?? null,
+          principleText: text,
+          targetScope: opts.targetScope ?? cand?.targetSitePart ?? 'whole_site',
+          siteContent: contentWs.record,
+          fieldLocks: stored.value.fieldLocks,
+          now,
+        }),
+        baseSiteRevision: contentWs.revision,
+      };
 
       const saved = await this.commitLocked(
         store,
@@ -2239,6 +2241,7 @@ export class ProjectInspirationStore {
           afterStyle,
           beforeLayoutVariant: beforeLayout,
           afterLayoutVariant: afterLayout,
+          baseSiteRevision: contentWs.revision,
           mobileCheckPassed: contrast >= 4.5,
           contrastRatioMeasured: contrast,
           lockIntegrityPassed: true,
@@ -2320,17 +2323,20 @@ export class ProjectInspirationStore {
         ? ImageCropBoxSchema.parse(opts.cropBox)
         : cand.referenceCropBox ?? { xRatio: 0, yRatio: 0, widthRatio: 1, heightRatio: 0.5 };
 
-      const trial = digestReferenceImageRegionToTrial({
-        trialId: makeInspirationId('trial-p2'),
-        sourceCandidateId: cand.id,
-        imageBuffer: imgBuf,
-        cropBox: crop,
-        selectedDimension: opts.selectedDimension,
-        targetScope: opts.targetScope ?? 'whole_site',
-        siteContent: contentWs.record,
-        fieldLocks: stored.value.fieldLocks,
-        now,
-      });
+      const trial: DigestTrialRecord = {
+        ...digestReferenceImageRegionToTrial({
+          trialId: makeInspirationId('trial-p2'),
+          sourceCandidateId: cand.id,
+          imageBuffer: imgBuf,
+          cropBox: crop,
+          selectedDimension: opts.selectedDimension,
+          targetScope: opts.targetScope ?? 'whole_site',
+          siteContent: contentWs.record,
+          fieldLocks: stored.value.fieldLocks,
+          now,
+        }),
+        baseSiteRevision: contentWs.revision,
+      };
 
       const saved = await this.commitLocked(
         store,
@@ -2388,7 +2394,7 @@ export class ProjectInspirationStore {
         if (lst.isSymbolicLink() || !lst.isFile() || lst.nlink !== 1) {
           throw new Error(`拒绝审查符号链接、硬链接或非普通站点文件：${rel}`);
         }
-        if (lst.size > 4 * 1024 * 1024) {
+        if (lst.size > MAX_SITE_TEXT_FILE_BYTES) {
           throw new Error(`站点网页文本文件超出 4MiB 安全上限：${rel}`);
         }
         const resolved = await fs.realpath(abs);
@@ -2399,10 +2405,19 @@ export class ProjectInspirationStore {
       };
 
       const trialFiles: Record<string, string> = {};
-      for (const diskRel of ['index.html', 'styles.css']) {
-        const diskTxt = await readAuditDiskText(diskRel);
-        if (diskTxt && diskTxt.trim()) {
-          trialFiles[diskRel] = diskTxt;
+      let sawAnyDiskSiteFile = false;
+      const diskIndexRaw = await readAuditDiskText('index.html');
+      const diskCssRaw = await readAuditDiskText('styles.css');
+      if (diskIndexRaw !== null) {
+        sawAnyDiskSiteFile = true;
+        if (diskIndexRaw.trim()) {
+          trialFiles['index.html'] = diskIndexRaw;
+        }
+      }
+      if (diskCssRaw !== null) {
+        sawAnyDiskSiteFile = true;
+        if (diskCssRaw.trim()) {
+          trialFiles['styles.css'] = diskCssRaw;
         }
       }
       const detailsDir = realRoot ? path.join(realRoot, 'details') : null;
@@ -2411,32 +2426,121 @@ export class ProjectInspirationStore {
         const detailEntries = await fs.readdir(detailsDir).catch(() => [] as string[]);
         for (const name of detailEntries.filter((n) => n.endsWith('.html')).sort().slice(0, 10)) {
           const txt = await readAuditDiskText(`details/${name}`);
-          if (txt && txt.trim()) {
-            trialFiles[`details/${name}`] = txt;
+          if (txt !== null) {
+            sawAnyDiskSiteFile = true;
+            if (txt.trim()) {
+              trialFiles[`details/${name}`] = txt;
+            }
           }
         }
       }
-      const hasDiskIndexHtml = Boolean(trialFiles['index.html']);
-      if (Object.keys(trialFiles).length === 0) {
+
+      if (!sawAnyDiskSiteFile) {
         const draftFiles = buildTrialHtmlAndCssForAudit(contentWs.record);
         for (const [k, v] of Object.entries(draftFiles)) {
           trialFiles[k] = v;
         }
       }
 
+      const hasDiskIndexHtml = sawAnyDiskSiteFile && Boolean(trialFiles['index.html']);
+      const preAuditWarns: ToolAuditFinding[] = [];
+      if (sawAnyDiskSiteFile && !hasDiskIndexHtml) {
+        preAuditWarns.push({
+          ruleId: 'audit-empty-or-missing-index',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: 'html',
+          measuredValue: diskIndexRaw === null ? '磁盘缺失 index.html' : 'index.html 为空或无有效文档内容',
+          plainExplanation:
+            '站点首页 index.html 为空或缺失，无法执行有效的窄屏布局与可读对比度核验，不能判定为已通过。',
+          plainFix: '请先生成或补全包含可见标题与正文内容的 index.html 首页文件后再运行排版检查。',
+        });
+      }
+
       const staticFindings = runApprovedResponsiveAuditTool(trialFiles);
-      const browserFindings =
-        hasDiskIndexHtml && this.inspectSiteInRealBrowser
-          ? await this.inspectSiteInRealBrowser(this.projectRoot)
-          : [];
-      const allFindings = [...staticFindings, ...browserFindings];
-      const allWarnFindings = allFindings.filter((f) => f.severity === 'warn');
-      const allInfoFindings = allFindings.filter((f) => f.severity !== 'warn');
+      let browserFindings: ToolAuditFinding[] = [];
+      if (hasDiskIndexHtml && this.inspectSiteInRealBrowser) {
+        try {
+          browserFindings = await this.inspectSiteInRealBrowser(this.projectRoot);
+        } catch (err) {
+          browserFindings = [
+            {
+              ruleId: 'browser-audit-failed',
+              severity: 'warn',
+              file: 'index.html',
+              line: 1,
+              selector: 'window',
+              measuredValue: err instanceof Error ? err.message.slice(0, 160) : '浏览器渲染检查异常',
+              plainExplanation: '真实浏览器四视口渲染检查未能正常完成，缺少浏览器检查证据，不能判定为通过。',
+              plainFix: '请检查本地预览端口与页面资源状态后重新运行检查。',
+            },
+          ];
+        }
+        if (
+          !browserFindings.some((f) => f.severity === 'warn') &&
+          !browserFindings.some((f) => f.ruleId === 'browser-4vp-verified')
+        ) {
+          browserFindings = [
+            ...browserFindings,
+            {
+              ruleId: 'browser-evidence-missing',
+              severity: 'warn',
+              file: 'index.html',
+              line: 1,
+              selector: 'window @320/390/768/1440px',
+              measuredValue: '未取得四视口通过确认与有效对比度样本证据',
+              plainExplanation: '浏览器检查未返回有效的四档视口与可读对比度样本证据，不能判定为已通过。',
+              plainFix: '请确认页面包含真实可见的标题与正文文本后重试。',
+            },
+          ];
+        }
+      }
+
+      const hasNonEmptyHtml = Boolean(trialFiles['index.html']?.trim());
+      const hasBrowserPositiveEvidence = browserFindings.some((f) => f.ruleId === 'browser-4vp-verified');
+      const hasStaticPositiveContrast = staticFindings.some(
+        (f) => f.ruleId === 'wcag-body-contrast' && f.severity === 'info',
+      );
+      const hasSufficientEvidence =
+        hasNonEmptyHtml &&
+        (sawAnyDiskSiteFile && this.inspectSiteInRealBrowser
+          ? hasBrowserPositiveEvidence
+          : hasBrowserPositiveEvidence || hasStaticPositiveContrast);
+
+      if (
+        !hasSufficientEvidence &&
+        preAuditWarns.length === 0 &&
+        !browserFindings.some((f) => f.severity === 'warn') &&
+        !staticFindings.some((f) => f.severity === 'warn')
+      ) {
+        preAuditWarns.push({
+          ruleId: 'audit-insufficient-evidence',
+          severity: 'warn',
+          file: hasNonEmptyHtml ? 'styles.css' : 'index.html',
+          line: 1,
+          selector: 'body',
+          measuredValue: '有效对比度规则与真实视口样本数为 0',
+          plainExplanation:
+            '当前页面或样式缺少可核验的正文对比度规则及有效渲染样本，检查证据不足，不能判定为已通过。',
+          plainFix: '请为页面正文与背景设置明确的颜色对比并保留真实可见文本后再运行检查。',
+        });
+      }
+
+      const browserWarns = browserFindings.filter((f) => f.severity === 'warn');
+      const browserInfos = browserFindings.filter((f) => f.severity !== 'warn');
+      const staticWarns = staticFindings.filter((f) => f.severity === 'warn');
+      const staticInfos = staticFindings.filter((f) => f.severity !== 'warn');
+      const allWarnFindings = [...preAuditWarns, ...browserWarns, ...staticWarns];
+      const allInfoFindings = [...browserInfos, ...staticInfos];
+      const allFindingsCount = allWarnFindings.length + allInfoFindings.length;
       const totalWarnCount = allWarnFindings.length;
-      // M05：先基于未截断的全量发现完成业务合格/阻断裁决，再按「告警优先」截取最多 50 条供持久展示，彻底杜绝截断丢弃真实浏览器或静态警告！
-      const findings = [...allWarnFindings, ...allInfoFindings].slice(0, 50);
+      // M05：保留完整告警（浏览器告警优先置于静态告警之前，持久化上限 2000 条，绝不在 50 条处截断丢弃真实告警），空首页/零规则/零样本一律失败关闭！
+      const findings = [...allWarnFindings, ...allInfoFindings].slice(0, 2000);
       const truncatedSuffix =
-        allFindings.length > 50 ? `（共检查 ${allFindings.length} 项，已优先保留告警展示前 50 项）` : '';
+        allFindingsCount > findings.length
+          ? `（共检查 ${allFindingsCount} 项，已优先完整保留告警共 ${findings.length} 项）`
+          : '';
       const baseStyle = structuredClone(contentWs.record.styleOverrides);
       const contrast = measureContrastRatio(
         baseStyle.customPalette?.background ?? '#FFFFFF',
@@ -2447,6 +2551,7 @@ export class ProjectInspirationStore {
         hasDiskIndexHtml && this.inspectSiteInRealBrowser
           ? '确定性静态规则 + Chromium 真实浏览器 320/390/768/1440 四视口渲染核验'
           : '确定性静态规则扫描';
+      const auditPassed = totalWarnCount === 0 && hasSufficientEvidence;
 
       const trial: DigestTrialRecord = {
         id: makeInspirationId('trial-p3'),
@@ -2456,18 +2561,18 @@ export class ProjectInspirationStore {
         targetScope: 'whole_site',
         selectedDimension: null,
         cropBox: null,
-        summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：${modeDesc}，共核验 ${allFindings.length} 项（告警 ${totalWarnCount} 项）`,
+        summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：${modeDesc}，共核验 ${allFindingsCount} 项（告警 ${totalWarnCount} 项）`,
         preservedFactsNote: '只读测试副本体检，对正式站点文件与经营内容零修改。',
-        changedFactsNote:
-          totalWarnCount > 0
-            ? `发现 ${totalWarnCount} 项需要留意的窄屏溢出、可读对比度或可用性问题${truncatedSuffix}`
-            : `全部 ${allFindings.length} 项检查均符合窄屏与可读对比度要求${truncatedSuffix}`,
+        changedFactsNote: !auditPassed
+          ? `发现 ${totalWarnCount} 项窄屏溢出、可读对比度或检查证据不足问题${truncatedSuffix}`
+          : `全部 ${allFindingsCount} 项有效检查均符合窄屏与可读对比度要求${truncatedSuffix}`,
         tradeoffCostNote: '本机受控只读执行，零外部命令、零网络外发。',
         beforeStyle: baseStyle,
         afterStyle: baseStyle,
         beforeLayoutVariant: contentWs.record.layoutVariant,
         afterLayoutVariant: contentWs.record.layoutVariant,
-        mobileCheckPassed: totalWarnCount === 0,
+        baseSiteRevision: contentWs.revision,
+        mobileCheckPassed: auditPassed,
         contrastRatioMeasured: contrast,
         lockIntegrityPassed: true,
         regressionBlockReason: null,
@@ -2508,7 +2613,7 @@ export class ProjectInspirationStore {
         siteContent: contentWs.record,
         fieldLocks: stored.value.fieldLocks,
         now,
-      });
+      }).map((t) => ({ ...t, baseSiteRevision: contentWs.revision }));
       const saved = await this.commitLocked(
         store,
         stored.revision,
@@ -2551,18 +2656,21 @@ export class ProjectInspirationStore {
         ? globalLib.candidates.find((c) => c.id === opts.paletteCandidateId) ?? null
         : null;
 
-      const trial = buildMixAndMatchTrial({
-        trialId: makeInspirationId('mix'),
-        spacingFromCandidate: spacingCand,
-        paletteFromCandidate: paletteCand,
-        ...(opts.explicitCustomPalette !== undefined
-          ? { explicitCustomPalette: opts.explicitCustomPalette }
-          : {}),
-        ...(opts.layoutVariantOverride ? { layoutVariantOverride: opts.layoutVariantOverride } : {}),
-        siteContent: contentWs.record,
-        fieldLocks: stored.value.fieldLocks,
-        now,
-      });
+      const trial: DigestTrialRecord = {
+        ...buildMixAndMatchTrial({
+          trialId: makeInspirationId('mix'),
+          spacingFromCandidate: spacingCand,
+          paletteFromCandidate: paletteCand,
+          ...(opts.explicitCustomPalette !== undefined
+            ? { explicitCustomPalette: opts.explicitCustomPalette }
+            : {}),
+          ...(opts.layoutVariantOverride ? { layoutVariantOverride: opts.layoutVariantOverride } : {}),
+          siteContent: contentWs.record,
+          fieldLocks: stored.value.fieldLocks,
+          now,
+        }),
+        baseSiteRevision: contentWs.revision,
+      };
 
       const saved = await this.commitLocked(
         store,
@@ -2602,6 +2710,29 @@ export class ProjectInspirationStore {
       }
 
       const beforeWs = await this.siteContentStore.getWorkspace(now);
+      if (trial.baseSiteRevision !== undefined && beforeWs.revision !== trial.baseSiteRevision) {
+        throw new Error(
+          '试排生成后站点页面内容或样式已发生新的修改，当前试排已过期；已保留你的最新修改，请重新生成试排预览后再应用。',
+          {
+            cause: new StateConflictError(
+              'site-content',
+              beforeWs.projectId,
+              trial.baseSiteRevision,
+              beforeWs.revision,
+            ),
+          },
+        );
+      }
+      if (
+        trial.baseSiteRevision === undefined &&
+        (beforeWs.record.layoutVariant !== trial.beforeLayoutVariant ||
+          JSON.stringify(beforeWs.record.styleOverrides) !== JSON.stringify(trial.beforeStyle))
+      ) {
+        throw new Error(
+          '试排生成后站点版式或样式已发生新的修改，当前试排已过期；已保留你的最新修改，请重新生成试排预览后再应用。',
+        );
+      }
+      const expectedSiteRevision = trial.baseSiteRevision ?? beforeWs.revision;
       const beforeRec = beforeWs.record;
       const actualBeforeStyle = structuredClone(beforeRec.styleOverrides);
       const actualBeforeLayout = beforeRec.layoutVariant;
@@ -2620,6 +2751,9 @@ export class ProjectInspirationStore {
         {
           layoutVariant: trial.afterLayoutVariant,
           styleOverrides: trial.afterStyle,
+          expectedRevision: expectedSiteRevision,
+          conflictHintMessage:
+            '应用试排期间站点内容或样式已发生新的修改；已保留你的最新修改，请重新生成试排预览后再应用。',
         },
         now,
       );
@@ -2647,8 +2781,21 @@ export class ProjectInspirationStore {
       const iso = now.toISOString();
       const pinnedMap = new Map(cur.pinnedResources.map((p) => [p.candidateId, p]));
       for (const cid of trial.sourceCandidateIds) {
+        const upgradeTarget = trial.upgradeTargets?.[cid];
+        const existingPin = pinnedMap.get(cid);
         const cand = globalLib.candidates.find((c) => c.id === cid);
-        if (cand) {
+        if (upgradeTarget && existingPin) {
+          pinnedMap.set(cid, {
+            ...existingPin,
+            pinnedVersion: upgradeTarget.version,
+            pinnedCodeLicense: upgradeTarget.codeLicense,
+            pinnedStyleSnapshot: structuredClone(afterWs.record.styleOverrides),
+            lastUpgradeAttemptVersion: upgradeTarget.version,
+            lastUpgradeStatus: 'succeeded',
+            lastUpgradeFailureReason: null,
+            pinnedAt: iso,
+          });
+        } else if (cand) {
           pinnedMap.set(cid, {
             candidateId: cid,
             pinnedVersion: cand.verifiedVersion,
@@ -2755,6 +2902,9 @@ export class ProjectInspirationStore {
         {
           layoutVariant: trial.beforeLayoutVariant,
           styleOverrides: trial.beforeStyle,
+          expectedRevision: currentWs.revision,
+          conflictHintMessage:
+            '撤销试排期间站点内容或样式已发生新的修改；已保留你的最新修改，请重新预览当前页面后再决定是否恢复。',
         },
         now,
       );
@@ -2875,7 +3025,8 @@ export class ProjectInspirationStore {
 
     return this.gate.runTracked(async () => {
       const { stored } = await this.loadOrCreateLocked(now);
-      const curContent = (await this.siteContentStore.getWorkspace(now)).record;
+      const curContentWs = await this.siteContentStore.getWorkspace(now);
+      const curContent = curContentWs.record;
       const mergedStyle: SiteStyleOverrides = {
         ...preset.styleOverrides,
         // 若本项目锁定了用色，保留本项目现有配色
@@ -2887,6 +3038,9 @@ export class ProjectInspirationStore {
         {
           ...(preset.preferredLayoutVariant ? { layoutVariant: preset.preferredLayoutVariant } : {}),
           styleOverrides: mergedStyle,
+          expectedRevision: curContentWs.revision,
+          conflictHintMessage:
+            '应用跨项目样式期间站点内容或样式已发生新的修改；已保留你的最新修改，请重新预览确认后再应用。',
         },
         now,
       );
@@ -2898,10 +3052,10 @@ export class ProjectInspirationStore {
   }
 
   /**
-   * APP-26 / M01（机制级简化）：统一由主进程持有可信版本事实，取消调用方自报版本、许可证或样式补丁决定升级结果的能力。
-   * - 方法级强制 `TrialUpgradePinnedResourceOptionsSchema.parse`（.strict()），任何传入 `newVersion` / `newCodeLicense` 的调用直接拒绝；
-   * - 若当前固定版本或目标更新未绑定可核验的不可变版本（40 位 commit:<sha> 或正式语义版本），返回 `unverified_version` 且 `upgraded: false`，绝不报告虚假升级成功；
-   * - 用户始终可通过试排手动选择新方案并随时一键撤销或按范围恢复。
+   * APP-26 / M01（修订版方案 B）：
+   * - 取消 `trialUpgradePinnedResource` 自动写入站点样式（在任何分支对 `SiteContentStore` 均严格零写入）；
+   * - 保留版本固定、更新发现、新旧比较、试排预览、用户主动确认应用（`applyTrialToSite`）、失败保留旧版与一键撤销恢复（`undoAppliedTrial`）完整能力；
+   * - 目标版本许可缺失或为 `unverified` 时明确标记 `unverified_version`（严禁从旧版本许可继承推断）。
    */
   async trialUpgradePinnedResource(
     rawOpts: {
@@ -2921,6 +3075,7 @@ export class ProjectInspirationStore {
       | 'rolled_back_on_failure';
     failureReason: string | null;
     binding: PinnedResourceBinding;
+    trial?: DigestTrialRecord;
     view: ProjectInspirationView;
     contentWorkspace: SiteContentWorkspaceView;
   }> {
@@ -2943,10 +3098,10 @@ export class ProjectInspirationStore {
       const pinnedIsVerified = isVerifiedImmutableResourceVersion(existing.pinnedVersion);
       const candUpdateRaw = cand?.availableUpdateVersion?.trim() || null;
 
-      // 1) 当前已固定绑定本身未经不可变版本核实（如 unverified-head / clue-v1）→ 一律拒绝报告升级成功，且对当前站点内容零写入！
+      // 1) 当前已固定绑定本身未经不可变版本核实（如 unverified-head / clue-v1）→ 一律拒绝报告升级成功，且对当前站点内容零写入
       if (!pinnedIsVerified) {
         const reason =
-          '该资源绑定时尚未取得不可变 40 位提交 SHA 或正式语义发布版（unverified-head），不能直接执行自动版本升级；请手动重新试排新方案或一键撤销恢复。';
+          '该资源绑定时尚未取得不可变 40 位提交 SHA 或正式语义发布版（unverified-head），不能执行版本升级；请手动重新试排新方案或一键撤销恢复。';
         const unverifiedBinding: PinnedResourceBinding = {
           ...existing,
           lastUpgradeAttemptVersion: null,
@@ -3006,7 +3161,7 @@ export class ProjectInspirationStore {
         };
       }
 
-      // 3) 若主进程候选上挂接的待升级版本本身未通过不可变格式校验，同样拒绝升级且零写入站点内容
+      // 3) 若主进程候选上挂接的待升级版本本身未通过不可变格式校验，拒绝升级且零写入站点内容
       if (!isVerifiedImmutableResourceVersion(candUpdateRaw)) {
         const reason = `待核验更新标识（${candUpdateRaw}）不是不可变提交 SHA 或正式语义版本号，已拒绝升级并保留版本 ${existing.pinnedVersion}。`;
         const rejectedBinding: PinnedResourceBinding = {
@@ -3037,13 +3192,15 @@ export class ProjectInspirationStore {
         };
       }
 
-      // 4) 仅发现可信新版本但不自动应用（detect_only，对站点内容零写入）
-      if (mode === 'detect_only') {
-        const detectedBinding: PinnedResourceBinding = {
+      // 4) M01 要求 7：目标版本许可缺失或为 unverified 时明确标记未核实（严禁继承旧版本许可证）
+      const targetLicenseRaw = cand?.pendingUpdateCodeLicense?.trim() || '';
+      if (!targetLicenseRaw || targetLicenseRaw.toLowerCase() === 'unverified') {
+        const reason = `待升级新版本（${candUpdateRaw}）缺少已核实的许可证信息（未核实），系统禁止沿用旧版许可推断；已保留当前固定版本 ${existing.pinnedVersion}。`;
+        const unverifiedLicenseBinding: PinnedResourceBinding = {
           ...existing,
           lastUpgradeAttemptVersion: candUpdateRaw,
-          lastUpgradeStatus: 'update_detected_pending',
-          lastUpgradeFailureReason: null,
+          lastUpgradeStatus: 'unverified_version',
+          lastUpgradeFailureReason: reason,
         };
         const saved = await this.commitLocked(
           store,
@@ -3051,7 +3208,74 @@ export class ProjectInspirationStore {
           {
             ...cur,
             pinnedResources: cur.pinnedResources.map((p) =>
-              p.candidateId === opts.candidateId ? detectedBinding : p,
+              p.candidateId === opts.candidateId ? unverifiedLicenseBinding : p,
+            ),
+            updatedAt: now.toISOString(),
+          },
+          'project_inspiration_unverified_target_license',
+        );
+        return {
+          upgraded: false,
+          checkStatus: 'unverified_version',
+          failureReason: reason,
+          binding: unverifiedLicenseBinding,
+          view: await this.buildViewFromStored(saved, cat, now),
+          contentWorkspace: curWorkspace,
+        };
+      }
+
+      // 5) 评估目标新版本的许可证合规性、破坏性变更、用色保护锁与对比度（对 SiteContentStore 始终严格零写入！）
+      const resolvedStylePatch = cand?.pendingUpdateStylePatch ?? undefined;
+      const resolvedBreakingNote = cand?.pendingUpdateBreakingNote ?? null;
+
+      const evaluated = evaluatePinnedResourceUpgrade({
+        binding: existing,
+        currentSiteStyle: curWorkspace.record.styleOverrides,
+        newVersion: candUpdateRaw,
+        newCodeLicense: targetLicenseRaw,
+        ...(resolvedStylePatch ? { newStylePatch: resolvedStylePatch } : {}),
+        breakingChangeNote: resolvedBreakingNote,
+        lockPalette: cur.fieldLocks.lockPalette,
+      });
+
+      if (!evaluated.ok) {
+        const saved = await this.commitLocked(
+          store,
+          stored.revision,
+          {
+            ...cur,
+            pinnedResources: cur.pinnedResources.map((p) =>
+              p.candidateId === opts.candidateId ? evaluated.updatedBinding : p,
+            ),
+            updatedAt: now.toISOString(),
+          },
+          'project_inspiration_upgrade_rollback',
+        );
+        return {
+          upgraded: false,
+          checkStatus: 'rolled_back_on_failure',
+          failureReason: evaluated.failureReason,
+          binding: evaluated.updatedBinding,
+          view: await this.buildViewFromStored(saved, cat, now),
+          contentWorkspace: curWorkspace,
+        };
+      }
+
+      const pendingBinding: PinnedResourceBinding = {
+        ...existing,
+        lastUpgradeAttemptVersion: candUpdateRaw,
+        lastUpgradeStatus: 'update_detected_pending',
+        lastUpgradeFailureReason: null,
+      };
+
+      if (mode === 'detect_only') {
+        const saved = await this.commitLocked(
+          store,
+          stored.revision,
+          {
+            ...cur,
+            pinnedResources: cur.pinnedResources.map((p) =>
+              p.candidateId === opts.candidateId ? pendingBinding : p,
             ),
             updatedAt: now.toISOString(),
           },
@@ -3061,39 +3285,83 @@ export class ProjectInspirationStore {
           upgraded: false,
           checkStatus: 'update_detected_pending',
           failureReason: null,
-          binding: detectedBinding,
+          binding: pendingBinding,
           view: await this.buildViewFromStored(saved, cat, now),
           contentWorkspace: curWorkspace,
         };
       }
 
-      // 5) 存在主进程持有的可信新版本：基于用户当前真实站点样式（currentSiteStyle）与当前用色保护锁评估增量更新；
-      //    若评估不通过（许可证不合规、破坏性变更、冲突锁定用色或可读对比度不足），对 SiteContentStore 严格零写入，绝不覆盖用户后续手改！
-      const resolvedLicense =
-        cand?.pendingUpdateCodeLicense?.trim() ||
-        cand?.licenseAndCost.codeLicense ||
-        existing.pinnedCodeLicense;
-      const resolvedStylePatch = cand?.pendingUpdateStylePatch ?? undefined;
-      const resolvedBreakingNote = cand?.pendingUpdateBreakingNote ?? null;
+      // 生成新旧比较试排预览卡（status: 'preview_ready'，携带 baseSiteRevision 与 upgradeTargets），由用户主动确认应用并随时可一键撤销恢复旧版
+      const iso = now.toISOString();
+      const beforeStyle = structuredClone(curWorkspace.record.styleOverrides);
+      const afterStyle = structuredClone(evaluated.effectiveStyle);
+      const contrast = measureContrastRatio(
+        afterStyle.customPalette?.background ?? '#FFFFFF',
+        afterStyle.customPalette?.text ?? '#1F2328',
+      );
+      const styleDiffParts: string[] = [];
+      if (beforeStyle.spacingScale !== afterStyle.spacingScale) {
+        styleDiffParts.push(`留白 ${beforeStyle.spacingScale} → ${afterStyle.spacingScale}`);
+      }
+      if (beforeStyle.headingHierarchy !== afterStyle.headingHierarchy) {
+        styleDiffParts.push(`标题字阶 ${beforeStyle.headingHierarchy} → ${afterStyle.headingHierarchy}`);
+      }
+      if (beforeStyle.cardImageRatio !== afterStyle.cardImageRatio) {
+        styleDiffParts.push(`图幅 ${beforeStyle.cardImageRatio} → ${afterStyle.cardImageRatio}`);
+      }
+      if (beforeStyle.motionIntensity !== afterStyle.motionIntensity) {
+        styleDiffParts.push(`动效 ${beforeStyle.motionIntensity} → ${afterStyle.motionIntensity}`);
+      }
+      if (JSON.stringify(beforeStyle.customPalette) !== JSON.stringify(afterStyle.customPalette)) {
+        styleDiffParts.push('配色方案更新');
+      }
+      const styleDiffSummary =
+        styleDiffParts.length > 0 ? styleDiffParts.join('、') : '保持你现有的自定义样式参数不变';
 
-      const evaluated = evaluatePinnedResourceUpgrade({
-        binding: existing,
-        currentSiteStyle: curWorkspace.record.styleOverrides,
-        newVersion: candUpdateRaw,
-        newCodeLicense: resolvedLicense,
-        ...(resolvedStylePatch ? { newStylePatch: resolvedStylePatch } : {}),
-        breakingChangeNote: resolvedBreakingNote,
-        lockPalette: cur.fieldLocks.lockPalette,
-      });
-
-      const contentWorkspace = evaluated.ok
-        ? await this.siteContentStore.setLayoutAndActions(
-            {
-              styleOverrides: evaluated.effectiveStyle,
-            },
-            now,
-          )
-        : curWorkspace;
+      const upgradeTrial: DigestTrialRecord = {
+        id: makeInspirationId('trial-upg'),
+        pipelineKind: 'principle_to_bounded_layout',
+        recommendationOrigin: 'local_rule',
+        sourceCandidateIds: [opts.candidateId],
+        targetScope: cand?.targetSitePart ?? 'whole_site',
+        selectedDimension: null,
+        cropBox: null,
+        summaryTitle: `资源版本升级试排预览（${opts.candidateId}：${existing.pinnedVersion} → ${candUpdateRaw}）`.slice(
+          0,
+          160,
+        ),
+        preservedFactsNote: `尚未自动改写当前站点样式；你现有的文案、价格、照片及已锁定项 100% 保持原样（当前固定版本仍为 ${existing.pinnedVersion}）。`.slice(
+          0,
+          300,
+        ),
+        changedFactsNote: `新旧版本比较：版本 ${existing.pinnedVersion}（${existing.pinnedCodeLicense}） → ${candUpdateRaw}（${targetLicenseRaw}）；样式变化：${styleDiffSummary}。`.slice(
+          0,
+          300,
+        ),
+        tradeoffCostNote: `手机端可读对比度 ${contrast}:1；点击「确认应用到本项目」后才正式切换至 ${candUpdateRaw}，应用后仍可随时一键撤销恢复旧版 ${existing.pinnedVersion}。`.slice(
+          0,
+          300,
+        ),
+        beforeStyle,
+        afterStyle,
+        beforeLayoutVariant: curWorkspace.record.layoutVariant,
+        afterLayoutVariant: curWorkspace.record.layoutVariant,
+        baseSiteRevision: curWorkspace.revision,
+        upgradeTargets: {
+          [opts.candidateId]: {
+            version: candUpdateRaw,
+            codeLicense: targetLicenseRaw,
+          },
+        },
+        mobileCheckPassed: true,
+        contrastRatioMeasured: contrast,
+        lockIntegrityPassed: true,
+        regressionBlockReason: null,
+        toolFindings: [],
+        status: 'preview_ready',
+        createdAt: iso,
+        decidedAt: null,
+      };
 
       const saved = await this.commitLocked(
         store,
@@ -3101,19 +3369,21 @@ export class ProjectInspirationStore {
         {
           ...cur,
           pinnedResources: cur.pinnedResources.map((p) =>
-            p.candidateId === opts.candidateId ? evaluated.updatedBinding : p,
+            p.candidateId === opts.candidateId ? pendingBinding : p,
           ),
-          updatedAt: now.toISOString(),
+          trials: [...cur.trials, upgradeTrial].slice(-60),
+          updatedAt: iso,
         },
-        evaluated.ok ? 'project_inspiration_upgrade_ok' : 'project_inspiration_upgrade_rollback',
+        'project_inspiration_upgrade_preview_ready',
       );
       return {
-        upgraded: evaluated.ok,
-        checkStatus: evaluated.ok ? 'succeeded' : 'rolled_back_on_failure',
-        failureReason: evaluated.failureReason,
-        binding: evaluated.updatedBinding,
+        upgraded: false,
+        checkStatus: 'update_detected_pending',
+        failureReason: null,
+        binding: pendingBinding,
+        trial: upgradeTrial,
         view: await this.buildViewFromStored(saved, cat, now),
-        contentWorkspace,
+        contentWorkspace: curWorkspace,
       };
     });
   }
@@ -3339,6 +3609,7 @@ export class ProjectInspirationStore {
         );
         return {
           view: res.view,
+          ...(res.trial ? { trial: res.trial } : {}),
           contentWorkspace: res.contentWorkspace,
           upgradeOutcome: {
             upgraded: res.upgraded,

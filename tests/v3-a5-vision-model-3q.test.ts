@@ -3,6 +3,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { AppStore } from '../src/core/app/app-store.js';
+import {
+  AiSettingsStore,
+  resolveAuthorizedVisionChannel,
+} from '../src/core/app/ai-settings.js';
+import type { ProviderProfileView } from '../src/core/app/provider-profiles.js';
 import { TaskPrefs } from '../src/core/app/prefs.js';
 import { TaskController } from '../src/core/app/task-controller.js';
 import { supportsVisionRecognition } from '../src/core/env/runtime-tiers.js';
@@ -1908,22 +1914,26 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
     expect(failedUpg.contentWorkspace.record.styleOverrides.spacingScale).toBe('compact');
     expect(failedUpg.contentWorkspace.record.styleOverrides.customPalette).toEqual(lockedUserPalette);
 
-    // 登记 3.0.0（仅调整 headingHierarchy: 'calm'，不含 customPalette） -> 成功升级且保留用户 compact 与锁定配色！
+    // 登记 3.0.0（仅调整 headingHierarchy: 'calm'，不含 customPalette） -> 生成新旧比较试排预览（不自动改写站点样式），用户主动应用后升级至 3.0.0 且保留用户 compact 与锁定配色！
     await r4Global.recordVerifiedCandidateUpdate({
       candidateId: 'verified-sem-res',
       availableUpdateVersion: '3.0.0',
       pendingUpdateCodeLicense: 'MIT',
       pendingUpdateStylePatch: { headingHierarchy: 'calm' },
     });
-    const okUpg3 = await r4Insp.trialUpgradePinnedResource({
+    const previewUpg3 = await r4Insp.trialUpgradePinnedResource({
       candidateId: 'verified-sem-res',
     });
-    expect(okUpg3.upgraded).toBe(true);
+    expect(previewUpg3.upgraded).toBe(false);
+    expect(previewUpg3.checkStatus).toBe('update_detected_pending');
+    expect(previewUpg3.contentWorkspace.revision).toBe(revBeforeFailedUpgrade);
+    expect(previewUpg3.trial?.status).toBe('preview_ready');
+    const okUpg3 = await r4Insp.applyTrialToSite(previewUpg3.trial!.id);
     expect(okUpg3.contentWorkspace.record.styleOverrides.headingHierarchy).toBe('calm');
     expect(okUpg3.contentWorkspace.record.styleOverrides.spacingScale).toBe('compact');
     expect(okUpg3.contentWorkspace.record.styleOverrides.customPalette).toEqual(lockedUserPalette);
 
-    // §5.6：先登记 3.1.0 附带 spacingScale: 'airy'，再登记 3.2.0 不附带补丁 -> 升级至 3.2.0 时严禁继承 3.1.0 的 airy 补丁！
+    // §5.6：先登记 3.1.0 附带 spacingScale: 'airy'，再登记 3.2.0 不附带补丁 -> 预览并主动应用升级至 3.2.0 时严禁继承 3.1.0 的 airy 补丁！
     await r4Global.recordVerifiedCandidateUpdate({
       candidateId: 'verified-sem-res',
       availableUpdateVersion: '3.1.0',
@@ -1935,11 +1945,16 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       availableUpdateVersion: '3.2.0',
       pendingUpdateCodeLicense: 'MIT',
     });
-    const okUpg32 = await r4Insp.trialUpgradePinnedResource({
+    const previewUpg32 = await r4Insp.trialUpgradePinnedResource({
       candidateId: 'verified-sem-res',
     });
-    expect(okUpg32.upgraded).toBe(true);
-    expect(okUpg32.binding.pinnedVersion).toBe('3.2.0');
+    expect(previewUpg32.upgraded).toBe(false);
+    expect(previewUpg32.checkStatus).toBe('update_detected_pending');
+    const okUpg32 = await r4Insp.applyTrialToSite(previewUpg32.trial!.id);
+    expect(
+      okUpg32.view.projectRecord.pinnedResources.find((p) => p.candidateId === 'verified-sem-res')
+        ?.pinnedVersion,
+    ).toBe('3.2.0');
     expect(okUpg32.contentWorkspace.record.styleOverrides.spacingScale).toBe('compact');
 
     // ── 2. M05 §7.3：超过 50 条静态 info 规则时，排序前后结果一致且绝不截断丢弃末尾静态或真实浏览器 warn ──
@@ -1989,5 +2004,558 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
       await previewSrv.stop();
     }
     await expect(assembleProductionSiteBundle(r02TextDir)).rejects.toThrow(/超过用途体积上限（4MB）/);
+  });
+
+  it('修订版方案 B 九项关闭条件与 A/B/C 三组确定性并发反例（M01 零自动写+预期 revision 冲突保护+缺许可标未核实 / M05 空页零规则零样本失败关闭+>50 完整告警+半透明拦截 / M06 历史无冻结快照直接过期 / R02 公开目录超限文本统一拒绝 / APP-47 显式通道选择与 UI 人工统计分离）', async () => {
+    const makeIsolatedStores = async (tag: string) => {
+      const repoDir = await makeTmp(`planb-repo-${tag}`);
+      const globalDir = await makeTmp(`planb-global-${tag}`);
+      await G.initRepo(repoDir);
+      const recordStore = await RecordStore.open(path.join(repoDir, '.studio'));
+      const contentStore = new SiteContentStore({
+        projectId: `proj-${tag}`,
+        projectRoot: repoDir,
+        getRecordStore: async () => recordStore,
+      });
+      const globalStore = new GlobalInspirationStore({ dataDir: globalDir });
+      const inspStore = new ProjectInspirationStore({
+        projectId: `proj-${tag}`,
+        projectRoot: repoDir,
+        getRecordStore: async () => recordStore,
+        globalStore,
+        siteContentStore: contentStore,
+      });
+      return { repoDir, globalDir, recordStore, contentStore, globalStore, inspStore };
+    };
+
+    // ── 反例 A：应用试排期间用户保存新样式 -> SiteContentStore SerialGate 内 expectedRevision 冲突拦截，用户最新修改不被覆盖 ──
+    {
+      const { contentStore, inspStore } = await makeIsolatedStores('conc-a');
+      await contentStore.setLayoutAndActions({
+        styleOverrides: { spacingScale: 'balanced', headingHierarchy: 'editorial' },
+      });
+      const { trial } = await inspStore.runPrincipleDigest({
+        principleText: '采用舒展留白提升阅读呼吸感',
+      });
+      const origGetWs = contentStore.getWorkspace.bind(contentStore);
+      let hooked = false;
+      contentStore.getWorkspace = async (...args) => {
+        const ws = await origGetWs(...args);
+        if (!hooked) {
+          hooked = true;
+          await contentStore.setLayoutAndActions({
+            styleOverrides: { headingHierarchy: 'calm' },
+          });
+        }
+        return ws;
+      };
+      await expect(inspStore.applyTrialToSite(trial.id)).rejects.toThrow(/重新生成试排预览/);
+      contentStore.getWorkspace = origGetWs;
+      const finalWs = await contentStore.getWorkspace();
+      expect(finalWs.record.styleOverrides.headingHierarchy).toBe('calm');
+      expect(finalWs.record.styleOverrides.spacingScale).toBe('balanced');
+      expect((await inspStore.getView()).projectRecord.trials.find((t) => t.id === trial.id)?.status).toBe(
+        'preview_ready',
+      );
+    }
+
+    // ── 反例 B：撤销试排期间用户保存新样式 -> SiteContentStore SerialGate 内 expectedRevision 冲突拦截，用户最新修改不被覆盖 ──
+    {
+      const { contentStore, inspStore } = await makeIsolatedStores('conc-b');
+      await contentStore.setLayoutAndActions({
+        styleOverrides: { spacingScale: 'balanced', headingHierarchy: 'editorial' },
+      });
+      const { trial } = await inspStore.runPrincipleDigest({
+        principleText: '采用舒展留白提升阅读呼吸感',
+      });
+      await inspStore.applyTrialToSite(trial.id);
+
+      const origGetWs = contentStore.getWorkspace.bind(contentStore);
+      let hooked = false;
+      contentStore.getWorkspace = async (...args) => {
+        const ws = await origGetWs(...args);
+        if (!hooked) {
+          hooked = true;
+          await contentStore.setLayoutAndActions({
+            styleOverrides: { headingHierarchy: 'calm' },
+          });
+        }
+        return ws;
+      };
+      await expect(inspStore.undoAppliedTrial(trial.id)).rejects.toThrow(/重新预览/);
+      contentStore.getWorkspace = origGetWs;
+      const finalWs = await contentStore.getWorkspace();
+      expect(finalWs.record.styleOverrides.headingHierarchy).toBe('calm');
+      expect(finalWs.record.styleOverrides.spacingScale).toBe('airy');
+      expect((await inspStore.getView()).projectRecord.trials.find((t) => t.id === trial.id)?.status).toBe(
+        'applied',
+      );
+    }
+
+    // ── 反例 C：试排完成后用户修改页面（内容或样式），再应用过期试排 -> 拒绝覆盖用户最新修改并提示重新预览；跨项目样式并发写入同样受保护 ──
+    {
+      const { contentStore, inspStore } = await makeIsolatedStores('conc-c');
+      await contentStore.setLayoutAndActions({
+        styleOverrides: { spacingScale: 'balanced', headingHierarchy: 'editorial' },
+      });
+      const { trial: staleTrial1 } = await inspStore.runPrincipleDigest({
+        principleText: '采用舒展留白提升阅读呼吸感',
+      });
+      // 用户仅修改页面文案与三问事实，未改样式 -> 试排基线 revision 已过期，应用时拒绝并保留新站名
+      await contentStore.saveBriefQuestions({ siteTitle: '用户刚保存的最新页面标题' });
+      await expect(inspStore.applyTrialToSite(staleTrial1.id)).rejects.toThrow(/已过期.*重新生成试排预览/);
+      expect((await contentStore.getWorkspace()).record.brief.siteTitle).toBe('用户刚保存的最新页面标题');
+
+      // 用户重新生成试排后又修改样式，再应用过期试排 -> 同样拒绝并保留最新样式
+      const { trial: staleTrial2 } = await inspStore.runPrincipleDigest({
+        principleText: '采用舒展留白提升阅读呼吸感',
+      });
+      await contentStore.setLayoutAndActions({
+        styleOverrides: { headingHierarchy: 'calm' },
+      });
+      await expect(inspStore.applyTrialToSite(staleTrial2.id)).rejects.toThrow(/已过期.*重新生成试排预览/);
+      expect((await contentStore.getWorkspace()).record.styleOverrides.headingHierarchy).toBe('calm');
+      expect((await contentStore.getWorkspace()).record.styleOverrides.spacingScale).toBe('balanced');
+
+      // 同类路径：applyCrossProjectStyleToProject 期间用户并发保存新配色 -> 冲突拒绝且保留用户新配色
+      const { preset } = await inspStore.promoteCurrentStyleToGlobal({ name: '测试跨项目样式' });
+      await inspStore.setFieldLocks({ lockPalette: true });
+      const origGetWs = contentStore.getWorkspace.bind(contentStore);
+      let crossHooked = false;
+      const userNewPalette = {
+        background: '#FAF8F5',
+        surface: '#EFECE6',
+        accent: '#355E3B',
+        text: '#1B1B1B',
+      };
+      contentStore.getWorkspace = async (...args) => {
+        const ws = await origGetWs(...args);
+        if (!crossHooked) {
+          crossHooked = true;
+          await contentStore.setLayoutAndActions({
+            styleOverrides: { customPalette: userNewPalette },
+          });
+        }
+        return ws;
+      };
+      await expect(inspStore.applyCrossProjectStyleToProject(preset.id)).rejects.toThrow(/重新预览/);
+      contentStore.getWorkspace = origGetWs;
+      expect((await contentStore.getWorkspace()).record.styleOverrides.customPalette).toEqual(
+        userNewPalette,
+      );
+    }
+
+    // ── §15.2 #1（M01 + APP-26）：取消自动写样式、升级读取后用户并发保存新样式零覆盖、目标许可缺失标未核实、主动应用与一键撤销恢复闭环 ──
+    {
+      const { contentStore, globalStore, inspStore } = await makeIsolatedStores('m01-planb');
+      const baseLib = await globalStore.readLibrary();
+      await globalStore.seedCandidatesForVerification([
+        {
+          ...baseLib.candidates[0]!,
+          id: 'pin-sem-1',
+          stableRepoId: 'github:studio/pin-sem-1',
+          verifiedVersion: '1.0.0',
+          originKind: 'test_fixture',
+          licenseAndCost: {
+            ...baseLib.candidates[0]!.licenseAndCost,
+            codeLicense: 'MIT',
+          },
+        },
+      ]);
+      const pinTrial = await inspStore.runPrincipleDigest({
+        candidateId: 'pin-sem-1',
+        principleText: '紧凑留白 compact',
+      });
+      await inspStore.applyTrialToSite(pinTrial.trial.id);
+
+      // 目标版本 2.0.0 未登记 pendingUpdateCodeLicense -> 明确标记 unverified_version（严禁继承 1.0.0 的 MIT！）
+      await globalStore.recordVerifiedCandidateUpdate({
+        candidateId: 'pin-sem-1',
+        availableUpdateVersion: '2.0.0',
+        pendingUpdateStylePatch: { headingHierarchy: 'calm' },
+      });
+      const revBeforeMissingLic = (await contentStore.getWorkspace()).revision;
+      const missingLicUpg = await inspStore.trialUpgradePinnedResource({ candidateId: 'pin-sem-1' });
+      expect(missingLicUpg.upgraded).toBe(false);
+      expect(missingLicUpg.checkStatus).toBe('unverified_version');
+      expect(missingLicUpg.binding.pinnedVersion).toBe('1.0.0');
+      expect(missingLicUpg.contentWorkspace.revision).toBe(revBeforeMissingLic);
+
+      // 目标版本 3.0.0 登记已核实 MIT：在 trialUpgradePinnedResource 读取期间用户并发保存 spacingScale='airy'
+      await globalStore.recordVerifiedCandidateUpdate({
+        candidateId: 'pin-sem-1',
+        availableUpdateVersion: '3.0.0',
+        pendingUpdateCodeLicense: 'MIT',
+        pendingUpdateStylePatch: { headingHierarchy: 'calm' },
+      });
+      const origReadLib = globalStore.readLibrary.bind(globalStore);
+      let armed = true;
+      globalStore.readLibrary = async (...args) => {
+        const l = await origReadLib(...args);
+        if (armed) {
+          armed = false;
+          await new Promise((r) => setTimeout(r, 10));
+          await contentStore.setLayoutAndActions({
+            styleOverrides: { spacingScale: 'airy' },
+          });
+        }
+        return l;
+      };
+      const concurrentUpg = await inspStore.trialUpgradePinnedResource({ candidateId: 'pin-sem-1' });
+      globalStore.readLibrary = origReadLib;
+      // 1) trialUpgradePinnedResource 本身零自动写样式，用户并发保存的 airy 100% 保留！
+      expect(concurrentUpg.upgraded).toBe(false);
+      expect(concurrentUpg.checkStatus).toBe('update_detected_pending');
+      expect((await contentStore.getWorkspace()).record.styleOverrides.spacingScale).toBe('airy');
+      // 2) 因该试排预览生成在用户并发保存之前，若直接应用该过期升级预览亦被 expectedRevision 拦截！
+      await expect(inspStore.applyTrialToSite(concurrentUpg.trial!.id)).rejects.toThrow(
+        /重新生成试排预览/,
+      );
+      expect((await contentStore.getWorkspace()).record.styleOverrides.spacingScale).toBe('airy');
+
+      // 3) 重新生成基于最新 airy 状态的升级对比预览 -> 主动应用升至 3.0.0 -> 一键撤销恢复回 1.0.0
+      const freshUpg = await inspStore.trialUpgradePinnedResource({ candidateId: 'pin-sem-1' });
+      expect(freshUpg.trial?.status).toBe('preview_ready');
+      const applied3 = await inspStore.applyTrialToSite(freshUpg.trial!.id);
+      expect(
+        applied3.view.projectRecord.pinnedResources.find((p) => p.candidateId === 'pin-sem-1')
+          ?.pinnedVersion,
+      ).toBe('3.0.0');
+      expect(applied3.contentWorkspace.record.styleOverrides.spacingScale).toBe('airy');
+      expect(applied3.contentWorkspace.record.styleOverrides.headingHierarchy).toBe('calm');
+
+      const undoneTo1 = await inspStore.undoAppliedTrial(freshUpg.trial!.id);
+      expect(
+        undoneTo1.view.projectRecord.pinnedResources.find((p) => p.candidateId === 'pin-sem-1')
+          ?.pinnedVersion,
+      ).toBe('1.0.0');
+      expect(undoneTo1.contentWorkspace.record.styleOverrides.spacingScale).toBe('airy');
+    }
+
+    // ── §15.2 #2 & #3（M05）：空首页、零规则、零浏览器样本均不得通过；>50 条告警完整保留；半透明 0.02 文本不得误报确定性达标 ──
+    {
+      const { repoDir, recordStore, contentStore, globalStore } = await makeIsolatedStores('m05-planb');
+      let mockBrowserResult: Array<{
+        ruleId: string;
+        severity: 'warn' | 'info';
+        file: string;
+        line: number;
+        selector: string;
+        measuredValue: string;
+        plainExplanation: string;
+        plainFix: string;
+      }> = [];
+      const inspAudit = new ProjectInspirationStore({
+        projectId: 'proj-m05-planb',
+        projectRoot: repoDir,
+        getRecordStore: async () => recordStore,
+        globalStore,
+        siteContentStore: contentStore,
+        inspectSiteInRealBrowser: async () => mockBrowserResult,
+      });
+
+      // (a) 空首页 index.html="" + 零有效规则 styles.css="body{margin:0}" -> 绝不可判通过！
+      await fs.writeFile(path.join(repoDir, 'index.html'), '', 'utf8');
+      await fs.writeFile(path.join(repoDir, 'styles.css'), 'body{margin:0}', 'utf8');
+      const emptyAudit = await inspAudit.runApprovedToolAudit();
+      expect(emptyAudit.trial.mobileCheckPassed).toBe(false);
+      expect(
+        emptyAudit.trial.toolFindings.some((f) => f.ruleId === 'audit-empty-or-missing-index'),
+      ).toBe(true);
+      expect(emptyAudit.trial.changedFactsNote).not.toContain('均符合');
+
+      // (b) 非空首页但浏览器返回零样本（[]，无 browser-4vp-verified） -> 绝不可判通过！
+      await fs.writeFile(
+        path.join(repoDir, 'index.html'),
+        '<!doctype html><html lang="zh-CN"><body><h1>Test</h1></body></html>',
+        'utf8',
+      );
+      mockBrowserResult = [];
+      const zeroBrowserSampleAudit = await inspAudit.runApprovedToolAudit();
+      expect(zeroBrowserSampleAudit.trial.mobileCheckPassed).toBe(false);
+      expect(
+        zeroBrowserSampleAudit.trial.toolFindings.some((f) => f.ruleId === 'browser-evidence-missing'),
+      ).toBe(true);
+
+      // (c) 静态无浏览器模式下 styles.css="body{margin:0}" 零对比度规则 -> 绝不可判通过！
+      const inspStaticOnly = new ProjectInspirationStore({
+        projectId: 'proj-m05-static',
+        projectRoot: repoDir,
+        getRecordStore: async () => recordStore,
+        globalStore,
+        siteContentStore: contentStore,
+      });
+      const zeroRuleStaticAudit = await inspStaticOnly.runApprovedToolAudit();
+      expect(zeroRuleStaticAudit.trial.mobileCheckPassed).toBe(false);
+      expect(
+        zeroRuleStaticAudit.trial.toolFindings.some((f) => f.ruleId === 'audit-insufficient-evidence'),
+      ).toBe(true);
+
+      // (d) 55 条静态溢出告警 + 1 条浏览器标题不可见告警 = 56 条告警全部完整保留在持久化 toolFindings 中！
+      const fiftyFiveWarnsCss = Array.from(
+        { length: 55 },
+        (_, i) => `.wide-${i} { min-width: ${600 + i}px; }`,
+      ).join('\n');
+      await fs.writeFile(path.join(repoDir, 'styles.css'), fiftyFiveWarnsCss, 'utf8');
+      mockBrowserResult = [
+        {
+          ruleId: 'browser-usability-heading',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: 'h1 @320px',
+          measuredValue: 'h1 opacity 0.02',
+          plainExplanation: '主标题近乎全透明不可见。',
+          plainFix: '恢复不透明显示。',
+        },
+      ];
+      const fullWarnsAudit = await inspAudit.runApprovedToolAudit();
+      expect(fullWarnsAudit.trial.mobileCheckPassed).toBe(false);
+      expect(fullWarnsAudit.trial.toolFindings.filter((f) => f.severity === 'warn')).toHaveLength(56);
+      expect(
+        fullWarnsAudit.trial.toolFindings.some((f) => f.ruleId === 'browser-usability-heading'),
+      ).toBe(true);
+      expect(
+        fullWarnsAudit.trial.toolFindings.filter((f) => f.ruleId === 'mobile-320-overflow'),
+      ).toHaveLength(55);
+
+      // (e) src/main/index.ts 浏览器脚本核查：祖先 opacity: 0.02 累计不透明度与半透明对比度告警逻辑已就位
+      const mainSrc = await fs.readFile(path.join(process.cwd(), 'src/main/index.ts'), 'utf8');
+      expect(mainSrc).toContain('h1Info.cumulativeOpacity < 0.2');
+      expect(mainSrc).toContain('rawFg[3] * info.cumulativeOpacity');
+      expect(mainSrc).toContain("ruleId: 'browser-translucent-or-complex-contrast'");
+    }
+
+    // ── §15.2 #4（M06）：缺少 snapshotCandidates 的历史非空快照直接标 expired_cache，禁止回退共享候选；保留合法空结果、收藏与自主添加资源 ──
+    {
+      const { globalDir } = await makeIsolatedStores('m06-planb');
+      let mockStars = 500;
+      let mockDesc = 'pricing-500';
+      let mockItemsCount = 1;
+      const gStore = new GlobalInspirationStore({
+        dataDir: globalDir,
+        fetchFn: (async () =>
+          new Response(
+            JSON.stringify({
+              total_count: mockItemsCount,
+              incomplete_results: false,
+              items:
+                mockItemsCount === 0
+                  ? []
+                  : [
+                      {
+                        id: 9912,
+                        full_name: 'studio/legacy-no-freeze',
+                        html_url: 'https://github.com/studio/legacy-no-freeze',
+                        description: mockDesc,
+                        stargazers_count: mockStars,
+                        language: 'CSS',
+                        default_branch: 'main',
+                        pushed_at: '2026-12-22T00:00:00Z',
+                        size: 72,
+                        license: { spdx_id: 'MIT' },
+                      },
+                    ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as typeof fetch,
+      });
+      await gStore.updateSettings({ onlineDiscoveryMode: 'consented_online', topN: 10 });
+      await gStore.discoverCategory({ category: 'service_pricing', forceRefresh: true });
+      await gStore.executeGlobalMutation({
+        action: 'toggle_bookmark',
+        category: 'service_pricing',
+        candidateId: 'gh-studio-legacy-no-freeze',
+        bookmarked: true,
+        userNote: '用户个人收藏笔记',
+      });
+      await gStore.executeGlobalMutation({
+        action: 'import_material',
+        category: 'service_pricing',
+        rawText: '用户自主添加的设计手记：留白与字重克制平衡。',
+        userNote: '自主添加资源',
+      });
+
+      // 另存一个合法空结果分类 editorial_notes
+      mockItemsCount = 0;
+      await gStore.discoverCategory({ category: 'editorial_notes', forceRefresh: true });
+
+      // 剥离 service_pricing 历史非空快照的 snapshotCandidates 模拟旧格式记录
+      const rawApp = new AppStore(globalDir);
+      await rawApp.update(
+        'global-inspiration-library-v3',
+        {},
+        (cur) => ({
+          ...cur,
+          querySnapshots: (cur.querySnapshots as Array<Record<string, unknown>>).map((s) => {
+            if (s.category === 'service_pricing') {
+              const copy = { ...s };
+              delete copy.snapshotCandidates;
+              return copy;
+            }
+            return s;
+          }),
+        }),
+        'simulate-legacy-snapshot',
+      );
+
+      // 查询另一分类 gallery_portfolio（同仓库返回 30 星）
+      mockItemsCount = 1;
+      mockStars = 30;
+      mockDesc = 'gallery-30';
+      await gStore.discoverCategory({ category: 'gallery_portfolio', forceRefresh: true });
+
+      // 重读历史 service_pricing：必须直接过期（expired_cache + 空榜），严禁回退使用 gallery_portfolio 的 30 星共享候选！
+      const reloadedPricing = await gStore.getView('service_pricing');
+      expect(reloadedPricing.latestQuerySnapshot?.completeness).toBe('expired_cache');
+      expect(reloadedPricing.popularLeaderboard).toEqual([]);
+      // 用户收藏与自主添加资源 100% 保留
+      expect(
+        reloadedPricing.myBookmarks.some((b) => b.id === 'gh-studio-legacy-no-freeze'),
+      ).toBe(true);
+      expect(
+        reloadedPricing.library.candidates.some((c) => c.originKind === 'user_imported'),
+      ).toBe(true);
+      // 合法空结果分类 editorial_notes 保持正常 shortage 空快照，不被误判为损坏
+      const reloadedEmpty = await gStore.getView('editorial_notes');
+      expect(reloadedEmpty.latestQuerySnapshot?.completeness).toBe('shortage');
+      expect(reloadedEmpty.popularLeaderboard).toEqual([]);
+    }
+
+    // ── §15.2 #5（R02）：根目录、详情目录和公开资源目录的超限文本统一按 4 MiB 拒绝，需求规格 2 MiB，合法大图 10 MiB 继续通过 ──
+    {
+      expect(resolveSitePurposeMaxBytes('docs/requirements/spec.v1.0.json')).toBe(2 * 1024 * 1024);
+      expect(resolveSitePurposeMaxBytes('index.html')).toBe(4 * 1024 * 1024);
+      expect(resolveSitePurposeMaxBytes('details/service-a.html')).toBe(4 * 1024 * 1024);
+      expect(resolveSitePurposeMaxBytes('assets/published/page.html')).toBe(4 * 1024 * 1024);
+      expect(resolveSitePurposeMaxBytes('assets/published/diagram.svg')).toBe(4 * 1024 * 1024);
+      expect(resolveSitePurposeMaxBytes('assets/published/photo.png')).toBe(10 * 1024 * 1024);
+      expect(resolveSitePurposeMaxBytes('assets/published/font.woff2')).toBe(10 * 1024 * 1024);
+
+      const r02PubHtmlDir = await makeTmp('r02-pub-html');
+      await fs.mkdir(path.join(r02PubHtmlDir, 'assets', 'published'), { recursive: true });
+      await fs.mkdir(path.join(r02PubHtmlDir, 'details'), { recursive: true });
+      const over4mHtml = `<!doctype html><html lang="zh-CN"><body>${'x'.repeat(4 * 1024 * 1024 + 16)}</body></html>`;
+      await fs.writeFile(
+        path.join(r02PubHtmlDir, 'index.html'),
+        '<!doctype html><html lang="zh-CN"><body><h1>OK</h1></body></html>',
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(r02PubHtmlDir, 'assets', 'published', 'page.html'),
+        over4mHtml,
+        'utf8',
+      );
+      await fs.writeFile(path.join(r02PubHtmlDir, 'details', 'over.html'), over4mHtml, 'utf8');
+
+      const srv = new DemoPreviewServer(r02PubHtmlDir);
+      const info = await srv.start();
+      try {
+        const resPubHtml = await fetch(`${info.previewOrigin}/assets/published/page.html`);
+        expect(resPubHtml.status).toBe(413);
+        const resDetailHtml = await fetch(`${info.previewOrigin}/details/over.html`);
+        expect(resDetailHtml.status).toBe(413);
+      } finally {
+        await srv.stop();
+      }
+      await expect(assembleProductionSiteBundle(r02PubHtmlDir)).rejects.toThrow(/超过用途体积上限（4MB）/);
+    }
+
+    // ── §15.2 #6 & #7（APP-47）：从未保存首席设置、明确选择 Codex、存在不可用 API 三种状态分别验证；UI 区分人工核对操作与客观识别准确率 ──
+    {
+      const aiDir = await makeTmp('app47-ai-settings');
+      const aiStore = new AiSettingsStore(aiDir);
+
+      // 1) 从未保存过首席设置（即使本机 codexAvailable === true 且无 API） -> 必须拒绝识图，禁止隐式调用默认 Codex！
+      const unsavedSel = await aiStore.getExplicitChiefSelection();
+      expect(unsavedSel.explicitlySaved).toBe(false);
+      expect(() =>
+        resolveAuthorizedVisionChannel({
+          profiles: [],
+          explicitChief: unsavedSel,
+          codexAvailable: true,
+        }),
+      ).toThrow(/尚未明确选择.*禁止在未保存通道选择时隐式调用默认通道/);
+
+      // 2) 存在已配置但不可用的 API（available: false，即使 codexAvailable === true） -> 明确报错连接不可用，禁止隐式回退 Codex！
+      const brokenApiProfile: ProviderProfileView = {
+        id: 'prof-broken',
+        label: 'Gemini 视觉',
+        presetId: 'gemini',
+        presetName: 'Google Gemini',
+        protocol: 'openai_compat',
+        endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        endpointOrigin: 'https://generativelanguage.googleapis.com',
+        officialEndpoint: true,
+        model: 'gemini-2.5-flash',
+        requiresKey: true,
+        configured: true,
+        available: false,
+        last4: '1234',
+        verifiedAt: null,
+        toolCallingSupported: false,
+        executorReady: false,
+        toolWarning: null,
+        unavailableReason: '连接超时',
+      };
+      expect(() =>
+        resolveAuthorizedVisionChannel({
+          profiles: [brokenApiProfile],
+          explicitChief: unsavedSel,
+          codexAvailable: true,
+        }),
+      ).toThrow(/连接不可用.*禁止隐式回退默认 Codex/);
+
+      // 3) 可用纯文本 API -> 继续保留 M08 纯文本不支持识图提示
+      const textOnlyProfile: ProviderProfileView = {
+        ...brokenApiProfile,
+        id: 'prof-text',
+        label: 'DeepSeek 文字',
+        presetId: 'deepseek',
+        presetName: 'DeepSeek',
+        model: 'deepseek-chat',
+        available: true,
+      };
+      expect(() =>
+        resolveAuthorizedVisionChannel({
+          profiles: [textOnlyProfile],
+          explicitChief: unsavedSel,
+          codexAvailable: true,
+        }),
+      ).toThrow(/仅支持文字生成，不支持图片多模态识别/);
+
+      // 4) 用户主动在 AI 设置中保存 chief='codex' 且 Codex 可用 -> 允许返回 { kind: 'codex' }
+      await aiStore.saveGlobalRoles({ chief: 'codex', reviewer: 'none' }, [
+        {
+          id: 'codex',
+          label: 'Codex（本机）',
+          kind: 'codex',
+          canThink: true,
+          canExecute: true,
+          officialEndpoint: true,
+        },
+      ]);
+      const savedCodexSel = await aiStore.getExplicitChiefSelection();
+      expect(savedCodexSel.explicitlySaved).toBe(true);
+      expect(savedCodexSel.chief).toBe('codex');
+      expect(
+        resolveAuthorizedVisionChannel({
+          profiles: [],
+          explicitChief: savedCodexSel,
+          codexAvailable: true,
+        }),
+      ).toEqual({ kind: 'codex' });
+
+      // 5) 产品界面文案核查：严格区分「原样采用 / 人工修改 / 人工补录 / 人工剔除」，不将人工核对动作冒充模型客观准确率
+      const panelSrc = await fs.readFile(
+        path.join(process.cwd(), 'src/renderer/novice/ContentManagerPanel.tsx'),
+        'utf8',
+      );
+      expect(panelSrc).toContain('原样采用');
+      expect(panelSrc).toContain('人工修改');
+      expect(panelSrc).toContain('人工补录');
+      expect(panelSrc).toContain('人工剔除');
+      expect(panelSrc).not.toMatch(/原样准确|错项修正|漏项补录|误识剔除/);
+    }
   });
 });

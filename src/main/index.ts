@@ -59,6 +59,7 @@ import {
   AiSettingsStore,
   buildSameAiNotice,
   buildVerifiedAiChannels,
+  resolveAuthorizedVisionChannel,
   type AiChannelId,
   type GlobalAiSettingsView,
 } from '../core/app/ai-settings.js';
@@ -471,6 +472,8 @@ interface BrowserViewportProbeSample {
   fgHex: string;
   bgHex: string;
   isLargeText: boolean;
+  cumulativeOpacity: number;
+  hasComplexBg: boolean;
 }
 
 interface BrowserViewportProbeResult {
@@ -589,33 +592,52 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               : '';
             return tag + cls;
           }
-          function isTrulyVisible(el) {
+          function getRenderChainInfo(el) {
             let cur = el;
+            let hidden = false;
+            let cumulativeOpacity = 1;
+            let hasComplexBg = false;
             while (cur && cur.nodeType === 1) {
               const st = window.getComputedStyle(cur);
               if (
                 st.display === 'none' ||
                 st.visibility === 'hidden' ||
-                st.visibility === 'collapse' ||
-                Number(st.opacity) <= 0.01
+                st.visibility === 'collapse'
               ) {
-                return false;
+                hidden = true;
+              }
+              const rawOp = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
+              const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
+              cumulativeOpacity *= op;
+              if (st.backgroundImage && st.backgroundImage !== 'none') {
+                hasComplexBg = true;
               }
               cur = cur.parentElement;
             }
-            return true;
+            return { hidden, cumulativeOpacity, hasComplexBg };
+          }
+          function isBoxVisibleForOverflow(el) {
+            const info = getRenderChainInfo(el);
+            return !info.hidden && info.cumulativeOpacity > 0.001;
           }
           function effectiveBgRgb(el) {
-            const layers = [];
+            const chain = [];
             let cur = el;
             while (cur && cur.nodeType === 1) {
-              const rgba = parseRgba(window.getComputedStyle(cur).backgroundColor);
-              if (rgba[3] > 0) layers.unshift(rgba);
+              chain.unshift(cur);
               cur = cur.parentElement;
             }
             let rgb = [255, 255, 255];
-            for (const layer of layers) {
-              rgb = blend(layer, rgb);
+            let ancestorOpacity = 1;
+            for (const node of chain) {
+              const st = window.getComputedStyle(node);
+              const rawOp = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
+              const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
+              ancestorOpacity *= op;
+              const rgba = parseRgba(st.backgroundColor);
+              if (rgba[3] > 0) {
+                rgb = blend([rgba[0], rgba[1], rgba[2], rgba[3] * ancestorOpacity], rgb);
+              }
             }
             return rgb;
           }
@@ -632,7 +654,7 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           if (scrollWidth > clientWidth + 1 && document.body) {
             const all = document.body.querySelectorAll('*');
             for (const node of all) {
-              if (!isTrulyVisible(node)) continue;
+              if (!isBoxVisibleForOverflow(node)) continue;
               const rect = node.getBoundingClientRect();
               if (rect.width > 0 && rect.right > clientWidth + 1) {
                 overflowCulprit = {
@@ -646,10 +668,13 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           }
 
           const h1 = document.querySelector('h1');
+          const h1Info = h1 ? getRenderChainInfo(h1) : null;
           const h1Rect = h1 ? h1.getBoundingClientRect() : null;
           const headingMissingOrClipped = Boolean(
             !h1 ||
-              !isTrulyVisible(h1) ||
+              !h1Info ||
+              h1Info.hidden ||
+              h1Info.cumulativeOpacity < 0.2 ||
               !String(h1.textContent || '').trim() ||
               !h1Rect ||
               h1Rect.width < 20 ||
@@ -663,14 +688,23 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
           ).slice(0, 64);
           const contrastSamples = [];
           for (const el of candidates) {
-            if (!isTrulyVisible(el)) continue;
+            if (
+              typeof el.matches === 'function' &&
+              el.matches(':disabled, [disabled], [aria-disabled="true"]')
+            ) {
+              continue;
+            }
+            const info = getRenderChainInfo(el);
+            if (info.hidden || info.cumulativeOpacity <= 0.001) continue;
             const st = window.getComputedStyle(el);
             const txt = String(el.textContent || '').trim();
             if (!txt) continue;
             const rect = el.getBoundingClientRect();
             if (rect.width < 4 || rect.height < 4 || rect.right <= 0 || rect.left >= innerWidth) continue;
             const bgRgb = effectiveBgRgb(el);
-            const fgRgb = blend(parseRgba(st.color), bgRgb);
+            const rawFg = parseRgba(st.color);
+            const attenuatedFg = [rawFg[0], rawFg[1], rawFg[2], rawFg[3] * info.cumulativeOpacity];
+            const fgRgb = blend(attenuatedFg, bgRgb);
             const fontSize = parseFloat(st.fontSize || '16') || 16;
             const fontWeight = parseInt(st.fontWeight || '400', 10) || 400;
             const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
@@ -679,6 +713,8 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
               fgHex: toHex(fgRgb),
               bgHex: toHex(bgRgb),
               isLargeText,
+              cumulativeOpacity: Number(info.cumulativeOpacity.toFixed(4)),
+              hasComplexBg: info.hasComplexBg,
             });
           }
 
@@ -750,19 +786,39 @@ async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditF
         const ratio = measureContrastRatio(sample.bgHex, sample.fgHex);
         const minRequired = sample.isLargeText ? 3.0 : 4.5;
         if (ratio < minRequired) {
-          const dedupeKey = `${sample.selector}|${sample.fgHex}|${sample.bgHex}`;
-          if (seenContrastKeys.has(dedupeKey)) continue;
-          seenContrastKeys.add(dedupeKey);
-          findings.push({
-            ruleId: sample.selector === 'body' ? 'wcag-body-contrast' : 'wcag-computed-contrast',
-            severity: 'warn',
-            file: 'styles.css',
-            line: 1,
-            selector: `${sample.selector} @${vp}px`.slice(0, 160),
-            measuredValue: `${ratio}:1（计算前景 ${sample.fgHex} / 背景 ${sample.bgHex}，最低要求 ${minRequired}:1）`,
-            plainExplanation: `真实浏览器在 ${vp}px 视口下计算出「${sample.selector}」的文字与背景对比度偏低（${ratio}:1），户外或弱光屏幕阅读吃力。`,
-            plainFix: '请加深文字颜色或调亮卡片底色，确保正文对比度不低于 4.5:1（大号标题不低于 3.0:1）。',
-          });
+          const dedupeKey = `low|${sample.selector}|${sample.fgHex}|${sample.bgHex}|${sample.cumulativeOpacity}`;
+          if (!seenContrastKeys.has(dedupeKey)) {
+            seenContrastKeys.add(dedupeKey);
+            findings.push({
+              ruleId: sample.selector === 'body' ? 'wcag-body-contrast' : 'wcag-computed-contrast',
+              severity: 'warn',
+              file: 'styles.css',
+              line: 1,
+              selector: `${sample.selector} @${vp}px`.slice(0, 160),
+              measuredValue: `${ratio}:1（累计不透明度 ${sample.cumulativeOpacity}，计算前景 ${sample.fgHex} / 背景 ${sample.bgHex}，最低要求 ${minRequired}:1）`,
+              plainExplanation: `真实浏览器在 ${vp}px 视口下计算出「${sample.selector}」的文字与背景对比度偏低（${ratio}:1），户外或弱光屏幕阅读吃力。`,
+              plainFix: '请加深文字颜色、移除过低的不透明度（opacity）或调亮卡片底色，确保正文对比度不低于 4.5:1（大号标题不低于 3.0:1）。',
+            });
+          }
+        }
+        if (sample.cumulativeOpacity < 0.95 || sample.hasComplexBg) {
+          const uncertKey = `uncert|${sample.selector}|${sample.cumulativeOpacity}|${sample.hasComplexBg ? 'bg' : 'op'}`;
+          if (!seenContrastKeys.has(uncertKey)) {
+            seenContrastKeys.add(uncertKey);
+            findings.push({
+              ruleId: 'browser-translucent-or-complex-contrast',
+              severity: 'warn',
+              file: 'styles.css',
+              line: 1,
+              selector: `${sample.selector} @${vp}px`.slice(0, 160),
+              measuredValue:
+                sample.cumulativeOpacity < 0.95
+                  ? `累计不透明度 ${sample.cumulativeOpacity}（半透明层级）`
+                  : '叠加渐变或背景图片（background-image）',
+              plainExplanation: `元素「${sample.selector}」存在半透明不透明度或非纯色渐变/背景图，单点合成不能保证所有区域可读性，禁止误报为确定性达标。`,
+              plainFix: '请为正文与标题容器使用不透明纯色底（opacity: 1）并人工复核文字清晰度。',
+            });
+          }
         }
       }
     }
@@ -995,37 +1051,28 @@ async function createController(dir: string): Promise<TaskController> {
       };
     },
     invokeContentVisionModel: async ({ systemPrompt, userPrompt, image }) => {
-      const profiles = await providerProfileStore().listProfiles();
-      const readyVision = profiles.find(
-        (p) => p.available && supportsVisionRecognition(p.presetId, p.model),
-      );
-      if (!readyVision) {
-        const textOnly = profiles.find((p) => p.available);
-        if (textOnly) {
-          throw new Error(
-            `当前已连接的模型「${textOnly.label}（${textOnly.model}）」仅支持文字生成，不支持图片多模态识别（Vision）。请在「设置 → AI 与角色」连接支持识图的多模态模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet）后再试，系统不会将照片发往纯文本接口或伪造识图结果。`,
-          );
-        }
-        const roles = await aiSettingsStore().getGlobalRoles();
-        if (roles.chief === 'codex') {
-          const codexAvail = await detectCodexAvailability(codexPath);
-          if (codexAvail.available) {
-            return new CodexThinker({ command: codexPath }).extractVisionJson({
-              systemPrompt,
-              userPrompt,
-              image,
-            });
-          }
-        }
-        throw new Error(
-          '当前尚未连接多模态 AI 通道，请在「设置 → AI 与角色」连接支持识图的模型（如 Gemini 2.5 Flash、GPT-4o-mini 或 Claude Sonnet），或改用表格粘贴/手动录入。',
-        );
+      const [profiles, explicitChief, codexAvail] = await Promise.all([
+        providerProfileStore().listProfiles(),
+        aiSettingsStore().getExplicitChiefSelection(dir),
+        detectCodexAvailability(codexPath),
+      ]);
+      const decision = resolveAuthorizedVisionChannel({
+        profiles,
+        explicitChief,
+        codexAvailable: codexAvail.available,
+      });
+      if (decision.kind === 'codex') {
+        return new CodexThinker({ command: codexPath }).extractVisionJson({
+          systemPrompt,
+          userPrompt,
+          image,
+        });
       }
-      const rawProfile = await providerProfileStore().getProfile(readyVision.id);
+      const rawProfile = await providerProfileStore().getProfile(decision.profileId);
       if (!rawProfile) {
         throw new Error('所选 AI 服务商配置不可用。');
       }
-      const secret = rawProfile.requiresKey ? await providerProfileStore().getSecret(readyVision.id) : null;
+      const secret = rawProfile.requiresKey ? await providerProfileStore().getSecret(decision.profileId) : null;
       const res = await callProviderModel({
         protocol: rawProfile.protocol,
         endpoint: rawProfile.endpoint,

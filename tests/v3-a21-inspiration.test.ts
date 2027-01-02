@@ -573,32 +573,74 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
     });
     expect(savedSpark.view.projectRecord.serendipityFragments).toHaveLength(1);
 
-    // ── APP-26 / M01：版本固定与主进程唯一版本事实源试升级（许可证不合规自动回滚保留原可用样式；主进程可信兼容版本可升级） ──
+    // ── APP-26 / M01（修订版方案 B）：版本固定、更新发现、新旧比较、试排预览、主动应用、失败保留旧版与一键撤销恢复 ──
+    const revBeforeUpgradeChecks = (await contentA.getWorkspace()).revision;
+
+    // 1) 目标版本许可缺失或为 unverified -> 明确标记 unverified_version，绝不沿用旧版许可，且对站点内容零写入
     await globalStore.recordVerifiedCandidateUpdate({
       candidateId: 'R14',
       availableUpdateVersion: '2.0.0',
       pendingUpdateCodeLicense: 'unverified',
     });
+    const upgradeUnverified = await inspA.trialUpgradePinnedResource({
+      candidateId: 'R14',
+    });
+    expect(upgradeUnverified.upgraded).toBe(false);
+    expect(upgradeUnverified.checkStatus).toBe('unverified_version');
+    expect(upgradeUnverified.binding.pinnedVersion).toBe('1.0.0');
+    expect(upgradeUnverified.binding.lastUpgradeStatus).toBe('unverified_version');
+    expect(upgradeUnverified.contentWorkspace.revision).toBe(revBeforeUpgradeChecks);
+
+    // 2) 目标版本许可不满足商用开源白名单（restricted） -> 失败保留旧版 1.0.0，对站点内容零写入
+    await globalStore.recordVerifiedCandidateUpdate({
+      candidateId: 'R14',
+      availableUpdateVersion: '2.0.1',
+      pendingUpdateCodeLicense: 'restricted',
+    });
     const upgradeFail = await inspA.trialUpgradePinnedResource({
       candidateId: 'R14',
     });
     expect(upgradeFail.upgraded).toBe(false);
+    expect(upgradeFail.checkStatus).toBe('rolled_back_on_failure');
     expect(upgradeFail.binding.pinnedVersion).toBe('1.0.0');
     expect(upgradeFail.binding.lastUpgradeStatus).toBe('rolled_back_on_failure');
+    expect(upgradeFail.contentWorkspace.revision).toBe(revBeforeUpgradeChecks);
     expect(upgradeFail.contentWorkspace.record.styleOverrides.spacingScale).toBe('airy');
 
+    // 3) 可信新版本 2.1.0 + 已核实 MIT -> 生成新旧比较试排预览卡（不自动改写站点样式），主动应用后升至 2.1.0，支持撤销恢复 1.0.0
     await globalStore.recordVerifiedCandidateUpdate({
       candidateId: 'R14',
       availableUpdateVersion: '2.1.0',
       pendingUpdateCodeLicense: 'MIT',
+      pendingUpdateStylePatch: { headingHierarchy: 'calm' },
     });
-    const upgradeOk = await inspA.trialUpgradePinnedResource({
+    const upgradePreview = await inspA.trialUpgradePinnedResource({
       candidateId: 'R14',
     });
-    expect(upgradeOk.upgraded).toBe(true);
-    expect(upgradeOk.checkStatus).toBe('succeeded');
-    expect(upgradeOk.binding.pinnedVersion).toBe('2.1.0');
-    expect(upgradeOk.binding.lastUpgradeStatus).toBe('succeeded');
+    expect(upgradePreview.upgraded).toBe(false);
+    expect(upgradePreview.checkStatus).toBe('update_detected_pending');
+    expect(upgradePreview.binding.pinnedVersion).toBe('1.0.0');
+    expect(upgradePreview.contentWorkspace.revision).toBe(revBeforeUpgradeChecks);
+    expect(upgradePreview.trial?.status).toBe('preview_ready');
+    expect(upgradePreview.trial?.changedFactsNote).toContain('1.0.0');
+    expect(upgradePreview.trial?.changedFactsNote).toContain('2.1.0');
+
+    const appliedUpgrade = await inspA.applyTrialToSite(upgradePreview.trial!.id);
+    const pinAfterApply = appliedUpgrade.view.projectRecord.pinnedResources.find(
+      (p) => p.candidateId === 'R14',
+    );
+    expect(pinAfterApply?.pinnedVersion).toBe('2.1.0');
+    expect(pinAfterApply?.lastUpgradeStatus).toBe('succeeded');
+    expect(appliedUpgrade.contentWorkspace.record.styleOverrides.headingHierarchy).toBe('calm');
+    expect(appliedUpgrade.contentWorkspace.record.styleOverrides.spacingScale).toBe('airy');
+
+    // 一键撤销恢复回旧固定版本 1.0.0，再次试排应用保持闭环完整
+    const undoneUpgrade = await inspA.undoAppliedTrial(upgradePreview.trial!.id);
+    expect(
+      undoneUpgrade.view.projectRecord.pinnedResources.find((p) => p.candidateId === 'R14')?.pinnedVersion,
+    ).toBe('1.0.0');
+    const rePreview = await inspA.trialUpgradePinnedResource({ candidateId: 'R14' });
+    await inspA.applyTrialToSite(rePreview.trial!.id);
 
     // ── APP-24：主动保存为跨项目「我的样式」（不含甲站名/照片/价格），随后重置甲喜好并在无关项目乙验证零偏好残留 ──
     const promoted = await inspA.promoteCurrentStyleToGlobal({

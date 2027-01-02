@@ -55,17 +55,18 @@ const BINARY_MEDIA_EXTS = new Set([
 /**
  * R02：全链路按文件用途统一的体积上限策略（单一事实源）：
  * - 需求规格文档（docs/requirements/*）：2 MiB
- * - 图片与字体等静态二进制资源（assets/published/* 或受支持图片/字体扩展名）：10 MiB
- * - 站点网页文本与脚本样式文件（HTML / CSS / JS / JSON / SVG / TXT / LICENSE 等）：4 MiB
+ * - 受支持图片与字体静态媒体（仅按扩展名 BINARY_MEDIA_EXTS 判定，目录名称不得提升普通文本限额）：10 MiB
+ * - 站点网页文本与脚本样式文件（HTML / CSS / JS / JSON / SVG / TXT / LICENSE 等，含 assets/published/* 下的文本文件）：4 MiB
  */
 export function resolveSitePurposeMaxBytes(relPath: string): number {
-  const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
   if (norm.startsWith('docs/requirements/')) {
     return MAX_SPEC_DOC_FILE_BYTES;
   }
-  const dotIdx = norm.lastIndexOf('.');
-  const ext = dotIdx >= 0 ? norm.slice(dotIdx).toLowerCase() : '';
-  if (norm.startsWith('assets/published/') || BINARY_MEDIA_EXTS.has(ext)) {
+  const base = norm.slice(norm.lastIndexOf('/') + 1);
+  const dotIdx = base.lastIndexOf('.');
+  const ext = dotIdx > 0 ? base.slice(dotIdx) : '';
+  if (BINARY_MEDIA_EXTS.has(ext)) {
     return MAX_IMAGE_ASSET_BYTES;
   }
   return MAX_SITE_TEXT_FILE_BYTES;

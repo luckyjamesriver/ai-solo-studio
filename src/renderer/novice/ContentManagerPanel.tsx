@@ -1410,7 +1410,7 @@ export function ContentManagerPanel({
                         </span>
                       </div>
                       <p className="muted" style={{ margin: 0 }}>
-                        AI 识图结果绝不自动入库：请对照原照片修正识别有误的名称或金额（计入「错项修正」）、剔除多余误识行，或点击下方「+ 补录模型漏认条目」（计入「漏项补录」）。
+                        AI 识图结果绝不自动入库：请逐行人工核对——不改动直接保留计入「原样采用」、编辑字段计入「人工修改」、剔除不导入行计入「人工剔除」，或点击下方「+ 人工补录条目」计入「人工补录」（此处记录你的人工核对操作，模型客观识别准确率须另按独立标准答案核算）。
                       </p>
                       <div style={{ overflowX: 'auto' }}>
                         <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
@@ -1446,11 +1446,11 @@ export function ContentManagerPanel({
                                     {vr.rowId ? (
                                       <>
                                         <option value="accept">确认采用</option>
-                                        <option value="discard">误识剔除</option>
+                                        <option value="discard">人工剔除</option>
                                       </>
                                     ) : (
                                       <>
-                                        <option value="added_missed">漏项补录</option>
+                                        <option value="added_missed">人工补录</option>
                                         <option value="discard">取消此补录行</option>
                                       </>
                                     )}
@@ -1538,7 +1538,7 @@ export function ContentManagerPanel({
                             ])
                           }
                         >
-                          + 补录模型漏认条目
+                          + 人工补录条目
                         </button>
                         <button
                           type="button"
@@ -1577,24 +1577,30 @@ export function ContentManagerPanel({
 
                   {rec && (rec.visionProofreadReports ?? []).length > 0 && (
                     <div className="box stack-tight" data-testid="vision-proofread-summary">
-                      <strong>最近一次图片识别人工核对报告</strong>
+                      <strong>最近一次图片识别人工核对操作记录（人工操作统计，非客观准确率结论）</strong>
                       {(() => {
                         const rep = rec.visionProofreadReports![rec.visionProofreadReports!.length - 1]!;
                         return (
                           <div className="stack-tight">
                             <div className="row" style={{ flexWrap: 'wrap' }}>
                               <span className="tag">{rep.modelLabel}</span>
-                              <span className="tag ok">原样准确 {rep.exactAcceptedCount} 项</span>
-                              <span className="tag warn">错项修正 {rep.correctedWrongItems.length} 项</span>
-                              <span className="tag warn">漏项补录 {rep.addedMissedItems.length} 项</span>
-                              <span className="tag">误识剔除 {rep.discardedExtraItems.length} 项</span>
+                              <span className="tag ok">原样采用 {rep.exactAcceptedCount} 项</span>
+                              <span className="tag warn">人工修改 {rep.correctedWrongItems.length} 项</span>
+                              <span className="tag warn">人工补录 {rep.addedMissedItems.length} 项</span>
+                              <span className="tag">人工剔除 {rep.discardedExtraItems.length} 项</span>
                             </div>
                             {rep.correctedWrongItems.length > 0 && (
-                              <div className="muted">错项修正明细：{rep.correctedWrongItems.join('；')}</div>
+                              <div className="muted">人工修改明细：{rep.correctedWrongItems.join('；')}</div>
                             )}
                             {rep.addedMissedItems.length > 0 && (
-                              <div className="muted">漏项补录明细：{rep.addedMissedItems.join('；')}</div>
+                              <div className="muted">人工补录明细：{rep.addedMissedItems.join('；')}</div>
                             )}
+                            {rep.discardedExtraItems.length > 0 && (
+                              <div className="muted">人工剔除明细：{rep.discardedExtraItems.join('；')}</div>
+                            )}
+                            <div className="muted">
+                              说明：以上四项仅记录入库前的人工采用与增删改动作；模型识别准确率须对照独立标准答案单独核算。
+                            </div>
                           </div>
                         );
                       })()}

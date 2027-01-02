@@ -173,11 +173,48 @@ async function saveShot(page: Page, filename: string): Promise<void> {
   await page.screenshot({ path: dest, fullPage: true });
 }
 
+function readCandidateIdentityForEvidence(): Record<string, unknown> {
+  const manifestPath = path.join(root, 'dist', 'build-mac-app-manifest.json');
+  let manifest: Record<string, unknown> | null = null;
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    } catch {
+      manifest = null;
+    }
+  }
+  const headRes = spawnSync('git', ['rev-parse', 'HEAD'], {
+    cwd: root,
+    encoding: 'utf8',
+    shell: false,
+  });
+  const treeRes = spawnSync('git', ['rev-parse', 'HEAD^{tree}'], {
+    cwd: root,
+    encoding: 'utf8',
+    shell: false,
+  });
+  return {
+    gitHeadSha: (headRes.status === 0 ? headRes.stdout.trim() : null) ?? manifest?.gitHeadSha ?? null,
+    gitTreeSha: (treeRes.status === 0 ? treeRes.stdout.trim() : null) ?? manifest?.gitTreeSha ?? null,
+    executableSha256: manifest?.executableSha256 ?? null,
+    appPayloadManifestSha256: manifest?.appPayloadManifestSha256 ?? null,
+    appBuiltAt: manifest?.builtAt ?? null,
+    recordedAt: new Date().toISOString(),
+  };
+}
+
 function saveEvidenceJson(relPath: string, data: unknown): void {
   if (!evidenceDir) return;
   const dest = path.join(evidenceDir, relPath);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.writeFileSync(dest, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  const payload =
+    data && typeof data === 'object' && !Array.isArray(data)
+      ? {
+          candidateIdentity: readCandidateIdentityForEvidence(),
+          ...(data as Record<string, unknown>),
+        }
+      : data;
+  fs.writeFileSync(dest, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
 }
 
 function unpackZipToEvidence(relDir: string, zipBytes: Buffer): ReturnType<typeof inspectDeterministicZip> {
@@ -1814,10 +1851,13 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           appliedP1Spacing: appliedP1.contentWorkspace?.record.styleOverrides.spacingScale,
           findingsCount: findings.length,
           hasExactFileLine: findings.some((f) => f.file === 'index.html' && f.line >= 1),
+          hasExactCssFileLine: findings.some((f) => f.file === 'styles.css' && f.line > 1),
           forgedCallerVersionRejected,
           upgradeCheckStatus: upg.upgradeOutcome?.checkStatus ?? null,
           upgradeZeroContentMutation: upg.contentWorkspace?.revision === revBeforeUpgradeCheck,
-          upgradeRejectedAndRolledBack: upg.upgradeOutcome?.upgraded === false,
+          unverifiedUpgradeRejected:
+            upg.upgradeOutcome?.upgraded === false &&
+            upg.upgradeOutcome?.checkStatus === 'unverified_version',
           styleStillAiryAfterFailedUpgrade:
             upg.contentWorkspace?.record.styleOverrides.spacingScale === 'airy',
         };
@@ -1834,10 +1874,11 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(digestAndIsolationResults.lockedBodyIntact).toBe(true);
     expect(digestAndIsolationResults.findingsCount).toBeGreaterThanOrEqual(1);
     expect(digestAndIsolationResults.hasExactFileLine).toBe(true);
+    expect(digestAndIsolationResults.hasExactCssFileLine).toBe(true);
     expect(digestAndIsolationResults.forgedCallerVersionRejected).toBe(true);
     expect(digestAndIsolationResults.upgradeCheckStatus).toBe('unverified_version');
     expect(digestAndIsolationResults.upgradeZeroContentMutation).toBe(true);
-    expect(digestAndIsolationResults.upgradeRejectedAndRolledBack).toBe(true);
+    expect(digestAndIsolationResults.unverifiedUpgradeRejected).toBe(true);
     expect(digestAndIsolationResults.styleStillAiryAfterFailedUpgrade).toBe(true);
 
     // 打开完全无关的新项目 B，确认偏好记录零跨项目残留
@@ -2111,6 +2152,8 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await expect.poll(readRefreshSeq, { timeout: 20_000 }).toBeGreaterThan(seqBeforeRefresh1);
     const targetSeq1 = await readRefreshSeq();
     await expect.poll(readLoadedSeq, { timeout: 20_000 }).toBe(targetSeq1);
+    const actualLoadedSeqAfterRefresh1 = await readLoadedSeq();
+    expect(actualLoadedSeqAfterRefresh1).toBe(targetSeq1);
     await expect
       .poll(async () => await guiFrame.locator('h1').first().innerText(), { timeout: 15_000 })
       .toContain('松风胶片冲扫社 · 手工暗房定制标题');
@@ -2121,11 +2164,16 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await expect.poll(readRefreshSeq, { timeout: 20_000 }).toBeGreaterThan(seqBeforeRefresh2);
     const targetSeq2 = await readRefreshSeq();
     await expect.poll(readLoadedSeq, { timeout: 20_000 }).toBe(targetSeq2);
+    const actualLoadedSeqAfterRefresh2 = await readLoadedSeq();
+    expect(actualLoadedSeqAfterRefresh2).toBe(targetSeq2);
     await expect
       .poll(async () => await guiFrame.locator('h1').first().innerText(), { timeout: 15_000 })
       .toContain('松风胶片冲扫社 · 手工暗房定制标题');
+    const actualReloadedIframeHeading = await guiFrame.locator('h1').first().innerText();
+    expect(actualReloadedIframeHeading).toContain('松风胶片冲扫社 · 手工暗房定制标题');
     expect(fs.readFileSync(diskIndexPath, 'utf8')).toContain('松风胶片冲扫社 · 手工暗房定制标题');
-    expect(await session.page.getByTestId('manual-conflicts-panel').isVisible()).toBe(true);
+    const actualManualConflictsVisible = await session.page.getByTestId('manual-conflicts-panel').isVisible();
+    expect(actualManualConflictsVisible).toBe(true);
 
     // 11. 点击「运行机器验收」并勾选用户业务体验 4 项，点击「进入发布准备（N4）」
     await session.page.getByTestId('demo-run-machine-acceptance').click();
@@ -2136,6 +2184,10 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           ?.getAttribute('data-status') === 'passed',
       { timeout: 30_000 },
     );
+    const actualMachineTrackStatus = await session.page
+      .getByTestId('demo-machine-status')
+      .getAttribute('data-status');
+    expect(actualMachineTrackStatus).toBe('passed');
     for (const key of ['layoutResponsive', 'coreFlow', 'copyAndAssets', 'annotationsResolved']) {
       const ck = session.page.getByTestId(`demo-user-check-${key}`);
       if (!(await ck.isChecked())) {
@@ -2157,6 +2209,10 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           ?.getAttribute('data-status') === 'ready',
       { timeout: 20_000 },
     );
+    const actualPreflightStatus = await session.page
+      .getByTestId('publish-preflight-status')
+      .getAttribute('data-status');
+    expect(actualPreflightStatus).toBe('ready');
 
     await stubSaveDialogPath(session.app, exportedZipPath);
     await session.page.getByTestId('publish-export-zip-btn').click();
@@ -2184,16 +2240,16 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       refreshVerification: {
         seqBeforeRefresh1,
         targetSeq1,
-        loadedSeqAfterRefresh1: targetSeq1,
+        loadedSeqAfterRefresh1: actualLoadedSeqAfterRefresh1,
         seqBeforeRefresh2,
         targetSeq2,
-        loadedSeqAfterRefresh2: targetSeq2,
-        reloadedIframeHeading: await guiFrame.locator('h1').first().innerText().catch(() => '松风胶片冲扫社 · 手工暗房定制标题'),
-        manualConflictsVisible: true,
+        loadedSeqAfterRefresh2: actualLoadedSeqAfterRefresh2,
+        reloadedIframeHeading: actualReloadedIframeHeading,
+        manualConflictsVisible: actualManualConflictsVisible,
       },
       acceptanceAndExport: {
-        machineTrackStatus: 'passed',
-        preflightStatus: 'ready',
+        machineTrackStatus: actualMachineTrackStatus,
+        preflightStatus: actualPreflightStatus,
         exportedZipEntries: zipEntries.map((e) => e.relativePath),
       },
     });

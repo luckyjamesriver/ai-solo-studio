@@ -1427,7 +1427,7 @@ export function InspirationDrawer({
                 data-testid="insp-pinned-resources-panel"
                 style={{ background: 'var(--color-surface-subtle)' }}
               >
-                <strong>本项目已固定版本的灵感资源（不自动追新；点击试升级若许可或可读性不达标将自动回退）</strong>
+                <strong>本项目已固定版本的灵感资源（不自动改写样式；点击检查更新后生成新旧对比试排预览，失败保留旧版）</strong>
                 {projectView.projectRecord.pinnedResources.map((pin) => (
                   <div
                     key={pin.candidateId}
@@ -1478,15 +1478,17 @@ export function InspirationDrawer({
                         } else if (status === 'unverified_version') {
                           setNotice(`「${pin.candidateId}」尚未获得主进程可信不可变版本号，已拒绝升级并继续保持当前版本 ${pin.pinnedVersion}。`);
                         } else if (status === 'update_detected_pending') {
-                          setNotice(`「${pin.candidateId}」检测到新版本，尚未自动覆盖当前固定版本。`);
+                          setNotice(
+                            `「${pin.candidateId}」已发现新版本并生成新旧比较试排预览（尚未自动覆盖当前站点样式；请在下方试排卡点击「确认应用到本项目」生效，或保持当前版本 ${pin.pinnedVersion}）。`,
+                          );
                         } else if (status === 'succeeded') {
-                          setNotice(`「${pin.candidateId}」新版本已通过许可证与可读性核验并升级成功。`);
+                          setNotice(`「${pin.candidateId}」已主动确认切换至新版本。`);
                         } else if (status === 'rolled_back_on_failure') {
-                          setNotice(`「${pin.candidateId}」新版本不满足兼容或可读性要求，已自动回退保留原版本 ${pin.pinnedVersion}。`);
+                          setNotice(`「${pin.candidateId}」新版本不满足兼容或许可可读性要求，已拒绝升级并保留原版本 ${pin.pinnedVersion}。`);
                         }
                       }}
                     >
-                      检查并试升级版本
+                      检查更新并生成试排对比
                     </button>
                     {pin.lastUpgradeFailureReason && (
                       <p className="muted" style={{ margin: 0, width: '100%' }}>
@@ -1649,14 +1651,28 @@ export function InspirationDrawer({
                       data-testid={`trial-tool-findings-${tr.id}`}
                       style={{ background: 'var(--color-surface-subtle)' }}
                     >
-                      <strong>受控工具逐行实测报告（非静态模板文字）：</strong>
+                      <strong>受控工具逐行实测报告（共 {tr.toolFindings.length} 条记录，非静态模板文字）：</strong>
                       <ul style={{ margin: '4px 0', paddingLeft: '18px' }}>
-                        {tr.toolFindings.map((f, fi) => (
+                        {tr.toolFindings.slice(0, 50).map((f, fi) => (
                           <li key={fi}>
                             <code>{f.file}:{f.line}</code> · <code>{f.selector}</code> — 实测值：{f.measuredValue}。{f.plainExplanation}
                           </li>
                         ))}
                       </ul>
+                      {tr.toolFindings.length > 50 && (
+                        <details>
+                          <summary style={{ cursor: 'pointer' }}>
+                            展开剩余 {tr.toolFindings.length - 50} 条完整检查与告警明细
+                          </summary>
+                          <ul style={{ margin: '4px 0', paddingLeft: '18px' }}>
+                            {tr.toolFindings.slice(50).map((f, fi) => (
+                              <li key={fi + 50}>
+                                <code>{f.file}:{f.line}</code> · <code>{f.selector}</code> — 实测值：{f.measuredValue}。{f.plainExplanation}
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
                     </div>
                   )}
                 </div>

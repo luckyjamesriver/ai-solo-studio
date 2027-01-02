@@ -272,6 +272,14 @@ export const PinnedResourceBindingSchema = z
   .strict();
 export type PinnedResourceBinding = z.infer<typeof PinnedResourceBindingSchema>;
 
+export const PinnedResourceUpgradeTargetSchema = z
+  .object({
+    version: z.string().min(1).max(64),
+    codeLicense: z.string().min(1).max(64),
+  })
+  .strict();
+export type PinnedResourceUpgradeTarget = z.infer<typeof PinnedResourceUpgradeTargetSchema>;
+
 export const DigestTrialRecordSchema = z
   .object({
     id: z.string().regex(INSPIRATION_ENTITY_ID_RE),
@@ -299,6 +307,10 @@ export const DigestTrialRecordSchema = z
     afterStyle: SiteStyleOverridesSchema,
     beforeLayoutVariant: z.enum(['content_first', 'action_first']),
     afterLayoutVariant: z.enum(['content_first', 'action_first']),
+    baseSiteRevision: z.number().int().min(0).optional(),
+    upgradeTargets: z
+      .record(z.string().regex(INSPIRATION_ENTITY_ID_RE), PinnedResourceUpgradeTargetSchema)
+      .optional(),
     appliedSequence: z.number().int().min(1).optional(),
     appliedAfterContentVersion: z.number().int().min(0).optional(),
     appliedAfterStyle: SiteStyleOverridesSchema.optional(),
@@ -309,7 +321,7 @@ export const DigestTrialRecordSchema = z
     contrastRatioMeasured: z.number().min(1).max(21),
     lockIntegrityPassed: z.boolean(),
     regressionBlockReason: z.string().max(300).nullable(),
-    toolFindings: z.array(ToolAuditFindingSchema).max(50),
+    toolFindings: z.array(ToolAuditFindingSchema).max(2000),
     status: z.enum(['preview_ready', 'applied', 'undone', 'rejected', 'blocked_regression']),
     createdAt: z.string().min(1).max(64),
     decidedAt: z.string().max(64).nullable(),

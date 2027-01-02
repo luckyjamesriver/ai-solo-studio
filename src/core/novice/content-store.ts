@@ -1383,11 +1383,27 @@ export class SiteContentStore {
       primaryAction?: SiteActionButton | null;
       secondaryAction?: SiteActionButton | null;
       styleOverrides?: Partial<SiteStyleOverrides>;
+      expectedRevision?: number;
+      conflictHintMessage?: string;
     },
     now: Date = new Date(),
   ): Promise<SiteContentWorkspaceView> {
     return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
+      if (input.expectedRevision !== undefined && stored.revision !== input.expectedRevision) {
+        throw new Error(
+          input.conflictHintMessage ??
+            '站点页面内容或样式在预览后已发生新的修改；已保留你的最新修改，请重新生成试排预览后再操作。',
+          {
+            cause: new StateConflictError(
+              SITE_CONTENT_COLLECTION.name,
+              this.recordId,
+              input.expectedRevision,
+              stored.revision,
+            ),
+          },
+        );
+      }
       const cur = stored.value;
       const iso = now.toISOString();
 
@@ -1597,7 +1613,7 @@ export class SiteContentStore {
   }
 
   /**
-   * APP-47：提交图片识别人工核对结果，自动对比统计「原样准确 / 错项修正 / 漏项补录 / 误识剔除」并落盘报告。
+   * APP-47：提交图片识别人工核对结果，记录「原样采用 / 人工修改 / 人工补录 / 人工剔除」人工核对操作（不冒充客观模型准确率）。
    */
   async commitVisionProofread(
     input: {
@@ -2962,6 +2978,9 @@ export class SiteContentStore {
               : {}),
             ...(obj.styleOverrides && typeof obj.styleOverrides === 'object'
               ? { styleOverrides: obj.styleOverrides as Partial<SiteStyleOverrides> }
+              : {}),
+            ...(typeof obj.expectedRevision === 'number' && Number.isInteger(obj.expectedRevision)
+              ? { expectedRevision: obj.expectedRevision }
               : {}),
           },
           now,

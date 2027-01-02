@@ -1713,11 +1713,11 @@ export function runApprovedResponsiveAuditTool(
           if (
             prop === 'background' ||
             prop === 'background-color' ||
-            (isRootBlock && prop === '--site-bg')
+            (isRootBlock && (prop === '--site-bg' || prop === '--bg'))
           ) {
             blockBgHex = hex;
             if (blockColorLine === 0) blockColorLine = declLine;
-          } else if (prop === 'color' || (isRootBlock && prop === '--site-text')) {
+          } else if (prop === 'color' || (isRootBlock && (prop === '--site-text' || prop === '--text'))) {
             blockTextHex = hex;
             if (blockColorLine === 0) blockColorLine = declLine;
           }
