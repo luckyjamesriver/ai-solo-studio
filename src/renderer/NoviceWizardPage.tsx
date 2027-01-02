@@ -69,6 +69,7 @@ export interface NoviceWizardPageProps {
   initialTemplates?: readonly NoviceTemplate[];
   onSelectProject: (projectId: string) => void;
   onChooseProject: () => void;
+  onCreateBlankProject?: () => void;
   onOpenProjectBoard?: (projectId: string) => void;
   onOpenDemoStudio?: (projectId: string) => void;
   onBackToSetup?: () => void;
@@ -165,6 +166,7 @@ export function NoviceWizardPage({
   initialTemplates,
   onSelectProject,
   onChooseProject,
+  onCreateBlankProject,
   onOpenProjectBoard,
   onOpenDemoStudio,
   onBackToSetup,
@@ -642,8 +644,18 @@ export function NoviceWizardPage({
             需求向导草稿和冻结后的规格文档（<code>docs/requirements/spec.v1.0.json</code> 与 <code>.md</code>）都会安全保存在你选定的项目文件夹中。
           </p>
           <div className="row" style={{ marginTop: '12px' }}>
+            {onCreateBlankProject && (
+              <button
+                type="button"
+                data-testid="wizard-create-blank-project"
+                onClick={() => requestLeave(onCreateBlankProject)}
+              >
+                新建空白网站项目
+              </button>
+            )}
             <button
               type="button"
+              className={onCreateBlankProject ? 'secondary' : ''}
               data-testid="wizard-choose-project"
               onClick={() => requestLeave(onChooseProject)}
             >

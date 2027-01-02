@@ -29,6 +29,9 @@ const api = {
   publishRollback: (projectId: string, input: PublishRollbackInput) => ipcRenderer.invoke('novice:publishRollback', projectId, input),
   getBudgetGuard: () => ipcRenderer.invoke('budget:get'),
   saveBudgetGuard: (input: BudgetGuardPatchInput) => ipcRenderer.invoke('budget:save', input),
+  createBlankProject: () => ipcRenderer.invoke('project:createBlank'),
+  listResumeCards: () => ipcRenderer.invoke('project:listResumeCards'),
+  saveProjectSession: (id: string, input: ProjectSessionPatchInput) => ipcRenderer.invoke('project:saveSession', id, input),
   chooseProject: () => ipcRenderer.invoke('project:choose'),
   recentProjects: () => ipcRenderer.invoke('project:recent'),
   openRecent: (id: string) => ipcRenderer.invoke('project:openRecent', id),
@@ -161,6 +164,21 @@ interface BudgetGuardPatchInput {
   monthlyLimitCny?: number;
   monthlyRequestLimit?: number | null;
   warnThresholdRatio?: number;
+}
+
+interface ProjectSessionPatchInput {
+  entryMode?: 'novice' | 'pro';
+  lastScreen?: 'novice_wizard' | 'novice_demo' | 'novice_publish' | 'project';
+  lastWizardStep?: 1 | 2 | 3 | 4 | 5 | 6;
+  siteName?: string;
+  siteTypeLabel?: string;
+  templateName?: string | null;
+  stateKind?: 'blank' | 'processing' | 'error' | 'recovering' | 'needs_confirmation' | 'has_version';
+  latestDraftSummary?: string;
+  latestVerifiedVersion?: string | null;
+  lastVerifiedAt?: string | null;
+  onlineDeploymentVerified?: boolean;
+  errorHint?: string | null;
 }
 
 interface RequirementOpenQuestionInput {

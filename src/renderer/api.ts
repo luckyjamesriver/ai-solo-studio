@@ -104,8 +104,10 @@ export type {
 export type { ApiProtocol, ApiProviderPreset, BuiltinApiProviderId } from '../core/executor/api/catalog.js';
 export type { ProviderProfileView, SaveProviderProfileResult } from '../core/app/provider-profiles.js';
 export type {
+  CapabilityStageSummary,
   CheckState,
   ExternalCliPlatformSupport,
+  NoviceCapabilityMatrix,
   NoviceEnvSummary,
   PreviewPortProbeResult,
   PrimaryChannelSummary,
@@ -117,6 +119,13 @@ export type {
   TypeBSummary,
   TypeCSummary,
 } from '../core/env/runtime-tiers.js';
+export type {
+  ProjectLifecycleState,
+  ProjectResumeCardView,
+  ProjectResumeScreen,
+  ProjectSessionPatch,
+  ProjectSessionRecord,
+} from '../core/app/project-sessions.js';
 export type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
 export type { EntryMode, EntryModeState } from '../core/novice/entry-mode.js';
 export type {
@@ -255,6 +264,11 @@ import type { CloseProjectResult, OpenProjectSummary, WorkbenchView } from '../c
 import type { TaskView } from '../core/app/task-view.js';
 import type { NoviceEnvSummary } from '../core/env/runtime-tiers.js';
 import type { BudgetGuardPatch, BudgetGuardStatus } from '../core/app/budget-guard.js';
+import type {
+  ProjectResumeCardView,
+  ProjectSessionPatch,
+  ProjectSessionRecord,
+} from '../core/app/project-sessions.js';
 import type { EntryMode } from '../core/novice/entry-mode.js';
 import type { NoviceTemplate } from '../core/novice/template-catalog.js';
 import type { RequirementDraftPatch } from '../core/novice/requirements-schema.js';
@@ -368,6 +382,9 @@ interface StudioApi {
   publishRollback(projectId: string, input: PublishRollbackInput): Promise<PublishRollbackResult>;
   getBudgetGuard(): Promise<BudgetGuardStatus>;
   saveBudgetGuard(input: BudgetGuardPatch): Promise<BudgetGuardStatus>;
+  createBlankProject(): Promise<OpenResult>;
+  listResumeCards(): Promise<ProjectResumeCardView[]>;
+  saveProjectSession(id: string, input: ProjectSessionPatch): Promise<ProjectSessionRecord>;
   chooseProject(): Promise<OpenResult>;
   recentProjects(): Promise<RecentProject[]>;
   openRecent(id: string): Promise<OpenResult>;

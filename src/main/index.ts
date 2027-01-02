@@ -28,6 +28,8 @@ import { SubscriptionCliThinker } from '../core/thinking/subscription-cli-thinke
 import { ClaudeCliThinker, DEV_PERSONAL_ENV } from '../core/thinking/claude-cli.js';
 import { CodexThinker } from '../core/thinking/codex.js';
 import { RecentProjects } from '../core/app/recent.js';
+import { ProjectSessionStore, type ProjectSessionPatch } from '../core/app/project-sessions.js';
+import { inspectBlankProjectDirectory } from '../core/persistence/project-init.js';
 import { BudgetGuard } from '../core/app/budget-guard.js';
 import { EntryModeStore } from '../core/novice/entry-mode.js';
 import { listNoviceTemplates } from '../core/novice/template-catalog.js';
@@ -93,6 +95,7 @@ function showSaveDialogForMain(options: Electron.SaveDialogOptions, explicitPare
 
 const dataDir = () => app.getPath('userData');
 const recent = () => new RecentProjects(dataDir(), {}, STORE_OPTS);
+const projectSessions = () => new ProjectSessionStore(dataDir(), STORE_OPTS);
 const disclosureStore = () => new DisclosureStore(dataDir(), STORE_OPTS);
 const safeStorageVault: SecretVault = {
   async isAvailable() {
@@ -809,11 +812,12 @@ async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
     codex: null,
     verifiedCodexVersion: VERIFIED_CODEX_VERSION,
   });
-  const [profiles, subs] = await Promise.all([
+  const [profiles, subs, cfView] = await Promise.all([
     providerProfileStore().listProfiles().catch(() => null),
     subscriptionCliStore()
       .listViews((cliId) => probeSubscriptionCli(cliId, { onlyIfEnabled: true }))
       .catch(() => []),
+    getCloudflarePagesConfigStore().getView().catch(() => null),
   ]);
   const installedExternalClis = subs.filter((s) => s.enabled && s.installed).length;
   return buildNoviceEnvSummary({
@@ -822,6 +826,7 @@ async function noviceEnvSummary(): Promise<NoviceEnvSummary> {
     projectOpen: activeDir !== null,
     dataDir: dataDir(),
     installedExternalClis,
+    onlinePublishConfigured: Boolean(cfView?.configured && cfView?.available),
   });
 }
 
@@ -908,6 +913,77 @@ ipcMain.handle('acceptance:reworkConflict', (_e, projectId: unknown, id: unknown
 // 项目状态异常时的只读出口：在访达中显示当前项目。没有参数——位置永远是用户选定的项目，渲染进程不能指定。
 ipcMain.handle('project:reveal', () => {
   shell.showItemInFolder(requireProject());
+});
+ipcMain.handle('project:createBlank', async (_e): Promise<OpenResult> => {
+  const ownerWin = BrowserWindow.fromWebContents(_e.sender);
+  if (!ownerWin) return { kind: 'cancelled' };
+  const reqEpoch = windowState.beginPendingInitRequest(ownerWin);
+  if (reqEpoch === null) return { kind: 'cancelled' };
+  return openRequestContext.run({ ownerWin, reqEpoch }, async () => {
+    const r = await showOpenDialogForMain(
+      {
+        properties: ['openDirectory', 'createDirectory'],
+        title: '选择或新建一个空文件夹来存放新网站',
+      },
+      ownerWin,
+    );
+    if (r.canceled || !r.filePaths[0]) return { kind: 'cancelled' };
+    if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
+    const v = await validateProjectPath(r.filePaths[0]);
+    if (!v.ok) return { kind: 'rejected', reason: v.reason };
+    if (!(await resolveTool('git', {}))) {
+      return {
+        kind: 'rejected',
+        reason: '本机尚未安装 Git（用于自动保存每个修改版本并支持随时撤回）。安装 Git 后即可离线新建站点。',
+      };
+    }
+    const existingRoot = await G.repoRoot(v.path);
+    if (existingRoot) {
+      return {
+        kind: 'rejected',
+        reason:
+          existingRoot === v.path
+            ? '所选文件夹已经是一个现有项目。为保护既有项目不被覆盖，请新建一个空文件夹，或使用「打开已有项目」。原文件夹未做任何改动。'
+            : `这个文件夹位于另一个项目（${path.basename(existingRoot)}）的内部，请选择外部新建的空文件夹。原文件夹未做任何改动。`,
+      };
+    }
+    const blankCheck = await inspectBlankProjectDirectory(v.path);
+    if (!blankCheck.ok) {
+      return { kind: 'rejected', reason: blankCheck.reason };
+    }
+    if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
+    await G.initRepo(blankCheck.realPath);
+    if (!windowState.isCurrentPendingInitRequest(reqEpoch, ownerWin)) return { kind: 'cancelled' };
+    const opened = await registerOpenedRepo(blankCheck.realPath, { ownerWin, reqEpoch });
+    if (opened.kind === 'opened') {
+      await projectSessions()
+        .saveSessionPatch(
+          opened.status.id,
+          {
+            entryMode: 'novice',
+            lastScreen: 'novice_wizard',
+            lastWizardStep: 1,
+            siteName: opened.status.name,
+            stateKind: 'blank',
+            latestDraftSummary: '已创建空白站点，可离线填写建站想法与导入资料',
+          },
+          opened.status.name,
+        )
+        .catch(() => undefined);
+    }
+    return opened;
+  });
+});
+ipcMain.handle('project:listResumeCards', async () => {
+  const recList = await recent().list();
+  return projectSessions().buildResumeCards(recList);
+});
+ipcMain.handle('project:saveSession', async (_e, id: unknown, input: unknown) => {
+  if (typeof id !== 'string' || !id.trim()) throw new Error('无效的项目编号。');
+  const resolved = await recent().resolve(id);
+  const folderFallback = resolved.ok ? path.basename(resolved.path) : '未命名站点';
+  const patch = (input && typeof input === 'object' ? input : {}) as ProjectSessionPatch;
+  return projectSessions().saveSessionPatch(id, patch, folderFallback);
 });
 ipcMain.handle('project:choose', async (_e): Promise<OpenResult> => {
   const ownerWin = BrowserWindow.fromWebContents(_e.sender);

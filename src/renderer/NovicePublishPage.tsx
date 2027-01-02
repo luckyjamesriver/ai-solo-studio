@@ -847,7 +847,7 @@ export function NovicePublishPage({
 
                 {lastZipResult?.cancelled && (
                   <p className="muted" data-testid="publish-zip-cancelled">
-                    已取消导出：未向磁盘写入压缩包，也未新增 发布版本号。
+                    已取消导出：未向磁盘写入压缩包，也未新增发布版本号。
                   </p>
                 )}
 
