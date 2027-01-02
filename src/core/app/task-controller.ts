@@ -181,6 +181,12 @@ export interface ControllerOptions {
   getVerifiedExecutors?: (opts?: { strict?: boolean }) => Promise<VerifiedExecutorOption[]>;
   /** 保存前检查进度推送事件回调（主进程向渲染层推送实时步骤状态） */
   onSaveProgress?: (ev: SaveProgressEvent) => void;
+  /** 经营资料或站点名变更时同步至应用级首页恢复卡（零路径参数） */
+  onSiteSessionSynced?: (patch: {
+    siteName?: string;
+    stateKind?: 'blank' | 'processing' | 'error' | 'recovering' | 'needs_confirmation' | 'has_version';
+    latestDraftSummary?: string;
+  }) => Promise<void> | void;
 }
 
 const EDITABLE = ['draft', 'clarifying', 'planned', 'approved'];
@@ -334,7 +340,18 @@ export class TaskController {
 
   /** V3 A2–A4：执行零路径参数的经营内容、素材导入、CSV 校对、受控建议、推广草稿或备份恢复操作。 */
   async siteMutateContent(input: unknown): Promise<SiteContentMutationOutcome> {
-    return this.siteContentStore().executeMutation(input);
+    const out = await this.siteContentStore().executeMutation(input);
+    const title = out.workspace.record.brief.siteTitle.trim();
+    if (title && this.o.onSiteSessionSynced) {
+      await Promise.resolve(
+        this.o.onSiteSessionSynced({
+          siteName: title,
+          stateKind: 'needs_confirmation',
+          latestDraftSummary: `已整理 ${out.workspace.publicManifestSummary.publicItemCount} 项公开内容（v${out.workspace.record.contentVersion}）`,
+        }),
+      ).catch(() => undefined);
+    }
+    return out;
   }
 
   private projectInspirationStore(): ProjectInspirationStore {

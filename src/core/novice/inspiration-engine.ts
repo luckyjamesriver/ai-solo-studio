@@ -22,27 +22,27 @@ export const APPROVED_RESPONSIVE_AUDIT_TOOL_ID = 'studio-responsive-readability-
 const PURPOSE_QUERY_BY_CATEGORY: Record<InspirationCategory, { keywords: string; githubQuery: string; label: string }> = {
   service_pricing: {
     keywords: '服务价目与清晰对比列表',
-    githubQuery: 'pricing table responsive html css',
+    githubQuery: 'pricing table',
     label: '服务与价目排版',
   },
   gallery_portfolio: {
     keywords: '作品图集、放大查看与比例留白',
-    githubQuery: 'portfolio gallery lightbox static css',
+    githubQuery: 'photo gallery',
     label: '作品图集与标注',
   },
   editorial_notes: {
     keywords: '安静长文手记与目录导览',
-    githubQuery: 'minimal editorial blog typography css',
+    githubQuery: 'minimal blog',
     label: '图文手记与阅读节奏',
   },
   chinese_typography: {
     keywords: '中文段落行距、字号层级与窄屏可读性',
-    githubQuery: 'chinese cjk typography css layout',
+    githubQuery: 'chinese typography',
     label: '中文排版与字阶',
   },
   responsive_audit: {
     keywords: '手机端小屏溢出、对比度与可访问性检查',
-    githubQuery: 'responsive accessibility audit html css',
+    githubQuery: 'accessibility audit',
     label: '小屏可读性与体检工具',
   },
 };
@@ -361,6 +361,7 @@ export function rankInspirationLeaderboard(
 export async function discoverPublicGitHubTopN(opts: {
   category: InspirationCategory;
   topN: number;
+  perPage?: number;
   usableOnly?: boolean;
   language?: string | null;
   fetchFn?: typeof fetch;
@@ -382,7 +383,10 @@ export async function discoverPublicGitHubTopN(opts: {
     qParts.push(`language:${opts.language.trim()}`);
   }
   const fullQ = qParts.join(' ');
-  const perPage = Math.min(50, Math.max(15, topN * 2));
+  const perPage =
+    typeof opts.perPage === 'number' && Number.isFinite(opts.perPage)
+      ? Math.min(50, Math.max(5, Math.floor(opts.perPage)))
+      : Math.min(50, Math.max(15, topN * 2));
 
   const collected: InspirationCandidate[] = [];
   let totalRawItemsSeen = 0;
@@ -795,6 +799,11 @@ export function extractCandidatesFromPastedMaterial(opts: {
       .replace(/^-+|-+$/g, '')
       .slice(0, 56);
     const newId = `imp-${slug}-${(working.length + 1).toString(36)}`;
+    const isQuarantinedScriptUrl =
+      !stableRepoId.startsWith('github:') &&
+      (/\.(?:sh|bat|ps1|cmd|exe|pkg|dmg)(?:[?#]|$)/i.test(parsed.pathname) ||
+        /\b(?:curl|wget)\b[^;\n]*https?:\/\//i.test(paragraphLine));
+    const bucket = isQuarantinedScriptUrl ? 'ambiguous' : 'explicit';
     const card: InspirationCandidate = {
       id: newId,
       stableRepoId,
@@ -803,15 +812,23 @@ export function extractCandidatesFromPastedMaterial(opts: {
       author,
       category: opts.category,
       resourceClass: classified.resourceClass,
-      adaptStatus: quarantined.length > 0 && classified.adaptStatus === 'ready_to_apply' ? 'can_trial' : classified.adaptStatus,
-      extractionBucket: 'explicit',
-      plainImprovementSummary: repoSubpath
-        ? `从资料明确提取的仓库子路径资源（${repoSubpath}），已单独保留子目录用途说明。`
-        : `从资料明确提取的候选资源：${contextSlice.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 120) || displayTitle}`,
+      adaptStatus: isQuarantinedScriptUrl
+        ? 'unavailable'
+        : quarantined.length > 0 && classified.adaptStatus === 'ready_to_apply'
+          ? 'can_trial'
+          : classified.adaptStatus,
+      extractionBucket: bucket,
+      plainImprovementSummary: isQuarantinedScriptUrl
+        ? '检测到该链接处于命令行下载或执行指令中，已自动隔离并禁止执行，不列入明确推荐。'
+        : repoSubpath
+          ? `从资料明确提取的仓库子路径资源（${repoSubpath}），已单独保留子目录用途说明。`
+          : `从资料明确提取的候选资源：${contextSlice.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 120) || displayTitle}`,
       targetSitePart: opts.category === 'service_pricing' ? 'pricing' : 'whole_site',
-      suitableFor: '经核对授权与版式预览后，可借鉴其排版节奏或结构。',
+      suitableFor: isQuarantinedScriptUrl
+        ? '不可直接运行或套用。'
+        : '经核对授权与版式预览后，可借鉴其排版节奏或结构。',
       notSuitableFor:
-        quarantined.length > 0
+        isQuarantinedScriptUrl || quarantined.length > 0
           ? '原文附带命令行或运行指令，已由 AISS 自动隔离并禁止执行。'
           : classified.licenseAndCost.exitAndMigrationCostNote,
       stars: null,
@@ -840,7 +857,11 @@ export function extractCandidatesFromPastedMaterial(opts: {
     };
     working.push(card);
     addedIds.push(newId);
-    explicitIds.push(newId);
+    if (isQuarantinedScriptUrl) {
+      ambiguousIds.push(newId);
+    } else {
+      explicitIds.push(newId);
+    }
   }
 
   // 2. 提取提及但无确定链接的同名/歧义项目（如「某某组件」、《某某模板》、`SomeKit` 且不在已提取 repo 名中）

@@ -2332,6 +2332,13 @@ export class SiteContentStore {
       if (raw === null) return null;
       if (typeof raw !== 'object') throw new Error('无效的按钮配置。');
       const b = raw as Record<string, unknown>;
+      if (b.target && typeof b.target === 'object') {
+        return SiteActionButtonSchema.parse({
+          id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : createContentEntityId('cta'),
+          label: String(b.label ?? ''),
+          target: b.target,
+        });
+      }
       const targetKind = String(b.targetKind ?? '');
       let target: SiteActionButton['target'];
       if (targetKind === 'section') {

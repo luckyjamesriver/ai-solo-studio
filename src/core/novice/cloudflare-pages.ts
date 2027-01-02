@@ -691,10 +691,7 @@ export class CloudflarePagesConfigStore {
   }
 
   async getView(): Promise<CloudflareConfigView> {
-    const [cfg, vaultAvail] = await Promise.all([
-      this.readStoredConfig(),
-      this.vault.isAvailable(),
-    ]);
+    const cfg = await this.readStoredConfig();
     if (!cfg) {
       return {
         configured: false,
@@ -704,9 +701,10 @@ export class CloudflarePagesConfigStore {
         accountId: '',
         projectName: '',
         verifiedAt: null,
-        unavailableReason: vaultAvail.ok ? null : (vaultAvail.reason ?? '系统安全加密存储不可用。'),
+        unavailableReason: null,
       };
     }
+    const vaultAvail = await this.vault.isAvailable();
     const hasToken = cfg.hasToken && Boolean(cfg.cipherB64);
     const configured = hasToken && Boolean(cfg.accountId) && Boolean(cfg.projectName);
     const available = configured && vaultAvail.ok;

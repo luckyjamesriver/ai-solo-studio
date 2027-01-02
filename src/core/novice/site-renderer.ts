@@ -435,7 +435,7 @@ function renderDetailPageHtml(opts: {
 
     <dialog id="v3-lightbox-dialog" class="v3-modal-dialog" aria-labelledby="v3-lightbox-caption">
       <div class="v3-modal-inner">
-        <img id="v3-lightbox-img" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="放大预览图" class="v3-lightbox-img" />
+        <img id="v3-lightbox-img" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="放大预览图" class="v3-lightbox-img" />
         <p id="v3-lightbox-caption" class="card-text"></p>
         <div class="hero-actions">
           <button type="button" id="v3-lightbox-prev" class="secondary-btn">上一张</button>
@@ -1340,7 +1340,7 @@ export function renderV3SiteArtifacts(opts: {
 
     <dialog id="v3-lightbox-dialog" class="v3-modal-dialog" aria-labelledby="v3-lightbox-caption">
       <div class="v3-modal-inner">
-        <img id="v3-lightbox-img" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="放大预览图" class="v3-lightbox-img" />
+        <img id="v3-lightbox-img" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="放大预览图" class="v3-lightbox-img" />
         <p id="v3-lightbox-caption" class="card-text"></p>
         <div class="hero-actions">
           <button type="button" id="v3-lightbox-prev" class="secondary-btn">上一张</button>

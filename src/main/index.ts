@@ -654,6 +654,13 @@ async function createController(dir: string): Promise<TaskController> {
         });
       }
     },
+    onSiteSessionSynced: async (patch) => {
+      const entry = openProjects.findByPath(dir);
+      if (!entry) return;
+      await projectSessions()
+        .saveSessionPatch(entry.id, patch, entry.name)
+        .catch(() => undefined);
+    },
   });
 }
 

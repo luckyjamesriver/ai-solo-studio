@@ -434,7 +434,7 @@ export function ContentManagerPanel({
             </p>
           )}
 
-          {loading && !workspace ? (
+          {!workspace && !error ? (
             <p className="muted">正在加载本项目经营资料…</p>
           ) : (
             <>
