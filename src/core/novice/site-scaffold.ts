@@ -1215,12 +1215,24 @@ export async function scaffoldNoviceSite(
       throw new DemoScaffoldDirtyWorkspaceError(unexpectedDirty);
     }
 
-    // 首次初始化时若主项目已存在同名文件（即使已提交），默认拒绝静默覆盖，保护用户原有项目
+    // 首次初始化时若主项目已存在同名文件（含 details/* 与 assets/published/*，即使已提交），默认拒绝静默覆盖，保护用户原有项目
     const managedAlready = Boolean(opts.allowExistingManagedFiles || opts.preserveCustomizations);
     const beforeSha = await G.headSha(realRoot);
     if (!managedAlready) {
+      const candidateCheckPaths = new Set<string>(CONFLICT_SENSITIVE_SCAFFOLD_PATHS);
+      for (const subDir of ['details', path.join('assets', 'published')]) {
+        const absSub = path.join(realRoot, subDir);
+        const stSub = await fsp.lstat(absSub).catch(() => null);
+        if (stSub && stSub.isDirectory() && !stSub.isSymbolicLink()) {
+          const names = await fsp.readdir(absSub).catch(() => [] as string[]);
+          for (const name of names.sort()) {
+            const rel = `${subDir.replace(/\\/g, '/')}/${name}`;
+            candidateCheckPaths.add(rel);
+          }
+        }
+      }
       const conflicts: [string, string][] = [];
-      for (const rel of CONFLICT_SENSITIVE_SCAFFOLD_PATHS) {
+      for (const rel of [...candidateCheckPaths].sort()) {
         const bytes = await readSafeBytes(realRoot, rel);
         if (bytes !== null) conflicts.push([rel, sha256Hex(bytes)]);
       }
@@ -1329,7 +1341,8 @@ export async function scaffoldNoviceSite(
       label: string,
     ): Promise<Buffer> => {
       const pureSha = sha256Hex(pureBytes);
-      if (!opts.preserveCustomizations || !prevDigests) {
+      // B06：仅在明确非保留模式的首次受控写入时才直接采用新生成字节；只要 preserveCustomizations=true，即使历史 generatedFileDigests 缺失也必须先读取磁盘并默认保护既有文件！
+      if (!opts.preserveCustomizations) {
         nextGeneratedFileDigests[relPath] = pureSha;
         return pureBytes;
       }
@@ -1339,7 +1352,7 @@ export async function scaffoldNoviceSite(
         return pureBytes;
       }
       const diskSha = sha256Hex(diskBytes);
-      const prevSha = prevDigests[relPath] ?? null;
+      const prevSha = prevDigests?.[relPath] ?? null;
       if ((prevSha !== null && diskSha === prevSha) || diskSha === pureSha) {
         nextGeneratedFileDigests[relPath] = pureSha;
         return pureBytes;
@@ -1348,7 +1361,11 @@ export async function scaffoldNoviceSite(
       const prior = priorConflictByKey.get(conflictKey);
       const manualTag = `sha256:${diskSha}`;
       const suggestedTag = `sha256:${pureSha}`;
-      const baseTag = prevSha ? `sha256:${prevSha}` : 'user_created_file';
+      const baseTag = prevSha
+        ? `sha256:${prevSha}`
+        : prevDigests
+          ? 'user_created_file'
+          : 'missing_ownership_digest';
       const decision =
         prior && prior.manualValue === manualTag && prior.suggestedValue === suggestedTag
           ? prior.resolution

@@ -4,6 +4,7 @@ import net from 'node:net';
 import { sampleImageRegionVisuals } from '../persistence/project-assets.js';
 import { isBlockedPrivateOrSpecialIp } from './dns-probe.js';
 import type { LayoutVariant, SiteContentRecord, SiteStyleOverrides } from './content-schema.js';
+import { sha256Hex } from './requirements-schema.js';
 import type {
   AestheticDimension,
   AestheticPreferenceRule,
@@ -483,15 +484,26 @@ export async function discoverPublicGitHubTopN(opts: {
         stars: typeof raw.stargazers_count === 'number' ? Math.max(0, Math.floor(raw.stargazers_count)) : 0,
         language: typeof raw.language === 'string' ? raw.language : null,
         verifiedVersion: (() => {
-          const revStamp = String(
-            (raw as Record<string, unknown>).pushed_at ??
-              (raw as Record<string, unknown>).updated_at ??
-              nowIso,
-          )
-            .replace(/[^0-9]/g, '')
-            .slice(0, 14);
-          const repoKey = String(raw.id ?? fullName).replace(/[^a-zA-Z0-9._/-]/g, '');
-          return `gh-${repoKey}@${revStamp || 'snapshot'}`.slice(0, 64);
+          const rawRec = raw as Record<string, unknown>;
+          const explicitSha =
+            typeof rawRec.commit_sha === 'string' && /^[0-9a-f]{40}$/i.test(rawRec.commit_sha)
+              ? rawRec.commit_sha.toLowerCase()
+              : typeof rawRec.sha === 'string' && /^[0-9a-f]{40}$/i.test(rawRec.sha)
+                ? rawRec.sha.toLowerCase()
+                : null;
+          if (explicitSha) {
+            return `commit:${explicitSha.slice(0, 16)}`;
+          }
+          const canonicalSnapshot = JSON.stringify({
+            id: raw.id ?? fullName,
+            fullName,
+            defaultBranch: typeof raw.default_branch === 'string' ? raw.default_branch : '',
+            license: spdx,
+            pushedAt: String(rawRec.pushed_at ?? rawRec.updated_at ?? ''),
+            size: typeof rawRec.size === 'number' ? rawRec.size : 0,
+            desc,
+          });
+          return `sha256:${sha256Hex(canonicalSnapshot).slice(0, 16)}`;
         })(),
         availableUpdateVersion: null,
         pendingUpdateBreakingNote: null,
@@ -1120,7 +1132,7 @@ export async function fetchPublicInspirationPageSafely(
       return records.map((r) => r.address);
     });
 
-  let pinnedIp = '';
+  let pinnedEntries: Array<{ address: string; family: 4 | 6 }> = [];
   try {
     const addrs = await lookup(hostname);
     if (addrs.length === 0 || addrs.some((ip) => isBlockedPrivateOrSpecialIp(ip))) {
@@ -1130,7 +1142,10 @@ export async function fetchPublicInspirationPageSafely(
         finalOrigin: parsed.href,
       };
     }
-    pinnedIp = addrs[0]!;
+    pinnedEntries = addrs.map((ip) => ({
+      address: ip,
+      family: net.isIP(ip) === 6 ? 6 : 4,
+    }));
   } catch {
     return {
       ok: false,
@@ -1157,7 +1172,7 @@ export async function fetchPublicInspirationPageSafely(
         rawBody = (await res.text()).slice(0, 120_000);
       }
     } else {
-      // B04 SSRF 加固：生产网络请求直接绑定已校验的 pinnedIp 并保留 TLS SNI servername，彻底消除 DNS Rebinding 窗口
+      // B04 SSRF 加固：生产网络请求直接绑定已校验的 pinnedEntries（兼容 Node 26 autoSelectFamily 的 options.all === true 数组返回契约）并保留 TLS SNI servername
       const fetched = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
         const req = https.request(
           parsed,
@@ -1170,8 +1185,19 @@ export async function fetchPublicInspirationPageSafely(
               'User-Agent': 'AI-Solo-Studio-Public-Reader',
               Host: parsed.host,
             },
-            lookup: (_h, _o, cb) => {
-              cb(null, pinnedIp, net.isIP(pinnedIp) === 6 ? 6 : 4);
+            lookup: (_h, lookupOpts, cb) => {
+              const optsObj = typeof lookupOpts === 'object' && lookupOpts !== null ? lookupOpts : null;
+              if (optsObj && 'all' in optsObj && optsObj.all) {
+                (
+                  cb as unknown as (
+                    err: NodeJS.ErrnoException | null,
+                    addresses: Array<{ address: string; family: number }>,
+                  ) => void
+                )(null, pinnedEntries);
+                return;
+              }
+              const first = pinnedEntries[0]!;
+              cb(null, first.address, first.family);
             },
           },
           (res) => {
@@ -1490,18 +1516,21 @@ export function digestReferenceImageRegionToTrial(opts: {
         ? '首屏更显开阔，移动端完整浏览列表需多滑动约半屏。'
         : '列表更紧凑，同屏展示效率提高。';
   } else {
-    // 只提取圈选区域的主色调并自动保证 WCAG 4.5:1 正文可读对比度，绝不改动既有间距与图幅
+    // 只提取圈选区域的主色调并自动保证 WCAG 4.5:1 正文可读对比度，严格区分实测像素颜色与派生设计建议色
     const surfaceHex = sample.mode === 'dark' ? '#22272E' : '#F6F8FA';
     const checked = ensureReadablePalette({
-      background: sample.dominantBgHex,
+      background: sample.measuredDominantHex,
       surface: surfaceHex,
-      accent: sample.dominantAccentHex,
-      text: sample.dominantTextHex,
+      accent: sample.measuredSecondaryHex ?? sample.recommendedAccentHex,
+      text: sample.recommendedTextHex,
     });
     afterStyle.customPalette = checked.palette;
     contrast = checked.contrastRatio;
-    changedNote = `仅从圈选区域（PNG 逐像素实测 ${sample.sampledPixelCount} px，范围 ${sample.cropPixelBounds.width}×${sample.cropPixelBounds.height}）提取背景色 ${checked.palette.background}、强调色 ${checked.palette.accent} 与文字色 ${checked.palette.text}${checked.adjustedForReadability ? '（已自动提亮/加深文字以确保手机清晰可读）' : ''}；完全保留原有间距与布局顺序不动。`;
-    tradeoffNote = `实测正文与背景对比度为 ${contrast}:1（符合 >= 4.5:1 可读标准）。`;
+    const accentProvenance = sample.measuredSecondaryHex
+      ? `实测次色 ${sample.measuredSecondaryHex}`
+      : `无第二实测色，派生建议强调色 ${checked.palette.accent}`;
+    changedNote = `仅从圈选区域（PNG 逐像素实测 ${sample.sampledPixelCount} px，范围 ${sample.cropPixelBounds.width}×${sample.cropPixelBounds.height}）提取实测主色 ${sample.measuredDominantHex}（${accentProvenance}；建议可读正文色 ${checked.palette.text}${checked.adjustedForReadability ? '，已自动提亮/加深以确保手机清晰可读' : ''}）；完全保留原有间距与布局顺序不动。`;
+    tradeoffNote = `实测背景与建议正文色对比度为 ${contrast}:1（符合 >= 4.5:1 可读标准）。`;
   }
 
   if (!afterStyle.appliedInspirationIds.includes(opts.sourceCandidateId)) {
@@ -1541,9 +1570,98 @@ export function digestReferenceImageRegionToTrial(opts: {
   };
 }
 
+function stripCssCommentsPreservingNewlines(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\r\n]/g, ' '));
+}
+
+function buildLineOffsetTable(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n') starts.push(i + 1);
+  }
+  return starts;
+}
+
+function lineNumberAtOffset(lineStarts: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid]! <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(1, hi + 1);
+}
+
+interface ParsedCssRuleBlock {
+  selector: string;
+  body: string;
+  bodyStartOffset: number;
+  appliesAt320Px: boolean;
+}
+
+function parseCssLeafRuleBlocks(
+  cleanCss: string,
+  baseOffset = 0,
+  appliesAt320Px = true,
+): ParsedCssRuleBlock[] {
+  const out: ParsedCssRuleBlock[] = [];
+  let cursor = 0;
+  while (cursor < cleanCss.length) {
+    const openBrace = cleanCss.indexOf('{', cursor);
+    if (openBrace < 0) break;
+    const rawHeader = cleanCss.slice(cursor, openBrace).trim();
+    let depth = 1;
+    let i = openBrace + 1;
+    while (i < cleanCss.length && depth > 0) {
+      const ch = cleanCss[i];
+      if (ch === '{') depth += 1;
+      else if (ch === '}') depth -= 1;
+      i += 1;
+    }
+    if (depth !== 0) break;
+    const closeBrace = i - 1;
+    const inner = cleanCss.slice(openBrace + 1, closeBrace);
+    const innerOffset = baseOffset + openBrace + 1;
+
+    if (/^@keyframes\b/i.test(rawHeader)) {
+      cursor = closeBrace + 1;
+      continue;
+    }
+    if (/^@(?:media|supports|container)\b/i.test(rawHeader)) {
+      let innerAppliesAt320 = appliesAt320Px;
+      const minWMatch = rawHeader.match(/\bmin-width\s*:\s*(\d+)px\b/i);
+      if (minWMatch?.[1] && Number(minWMatch[1]) > 320) {
+        innerAppliesAt320 = false;
+      }
+      out.push(...parseCssLeafRuleBlocks(inner, innerOffset, innerAppliesAt320));
+      cursor = closeBrace + 1;
+      continue;
+    }
+    const cleanSelector = rawHeader.replace(/\s+/g, ' ').trim();
+    if (cleanSelector && !cleanSelector.startsWith('@')) {
+      out.push({
+        selector: cleanSelector,
+        body: inner,
+        bodyStartOffset: innerOffset,
+        appliesAt320Px,
+      });
+    }
+    cursor = closeBrace + 1;
+  }
+  return out;
+}
+
+function isPageRootSelector(selector: string): boolean {
+  return selector
+    .split(',')
+    .map((s) => s.trim())
+    .some((s) => s === ':root' || s === 'html' || s === 'body');
+}
+
 /**
  * 消化链路 3（APP-21）：经已核准且版本固定的工具适配器 `studio-responsive-readability-audit@1.0.0`
- * 对站点测试副本的真实 HTML / CSS 文件逐行执行检查，输出精确到文件、行号、选择器与实测值的可定位结果。
+ * 对站点测试副本的真实 HTML / CSS 文件按选择器块执行检查，输出精确到文件、行号、选择器与实测值的可定位结果。
  */
 export function runApprovedResponsiveAuditTool(
   trialFiles: Readonly<Record<string, string>>,
@@ -1554,63 +1672,104 @@ export function runApprovedResponsiveAuditTool(
     const lines = content.split(/\r?\n/);
 
     if (fileName.endsWith('.css')) {
-      let bgHex: string | null = null;
-      let textHex: string | null = null;
-      let colorDeclLine = 0;
+      const cleanCss = stripCssCommentsPreservingNewlines(content);
+      const lineStarts = buildLineOffsetTable(cleanCss);
+      const ruleBlocks = parseCssLeafRuleBlocks(cleanCss);
 
-      lines.forEach((line, idx) => {
-        const lineNo = idx + 1;
-        const trimmedLine = line.trim();
-        // M05：排除 @media / @container / @supports 查询条件头，仅检查样式声明中的固定元素宽度
-        if (/^@(?:media|container|supports|keyframes)\b/i.test(trimmedLine)) {
-          return;
+      let pageRootBgHex: string | null = null;
+      let pageRootTextHex: string | null = null;
+      let pageRootDeclLine = 0;
+      const pageRootSelectors = new Set<string>();
+
+      for (const block of ruleBlocks) {
+        const isRootBlock = isPageRootSelector(block.selector);
+        let blockBgHex: string | null = null;
+        let blockTextHex: string | null = null;
+        let blockColorLine = 0;
+
+        const declRegex = /([a-zA-Z-]+|--[a-zA-Z0-9_-]+)\s*:\s*([^;]+)(?:;|$)/g;
+        for (const match of block.body.matchAll(declRegex)) {
+          const prop = match[1]!.toLowerCase();
+          const val = match[2]!.trim();
+          const declLine = lineNumberAtOffset(lineStarts, block.bodyStartOffset + (match.index ?? 0));
+
+          if (block.appliesAt320Px && (prop === 'width' || prop === 'min-width')) {
+            const pxMatch = val.match(/^(\d{3,4})px\b/);
+            if (pxMatch?.[1]) {
+              const px = Number(pxMatch[1]);
+              const hasMaxWidthInSameBlock = /\bmax-width\s*:/i.test(block.body);
+              if (px > 320 && !hasMaxWidthInSameBlock) {
+                findings.push({
+                  ruleId: 'mobile-320-overflow',
+                  severity: 'warn',
+                  file: fileName,
+                  line: declLine,
+                  selector: block.selector.slice(0, 80),
+                  measuredValue: `固定宽度 ${px}px > 320px 小屏视口`,
+                  plainExplanation: `选择器 ${block.selector} 在第 ${declLine} 行存在 ${px}px 固定宽度声明，在 320px 窄屏手机上会出现横向滚动条。`,
+                  plainFix: '改为 width: 100% 配合 max-width，让窄屏手机自动收缩。',
+                });
+              }
+            }
+          }
+
+          const hexMatch = val.match(/^(#[0-9a-fA-F]{6})\b/);
+          if (!hexMatch?.[1]) continue;
+          const hex = hexMatch[1];
+
+          if (isRootBlock) {
+            if (prop === '--site-bg' || prop === 'background' || prop === 'background-color') {
+              pageRootBgHex = hex;
+              pageRootSelectors.add(block.selector);
+              if (pageRootDeclLine === 0) pageRootDeclLine = declLine;
+            } else if (prop === '--site-text' || prop === 'color') {
+              pageRootTextHex = hex;
+              pageRootSelectors.add(block.selector);
+              if (pageRootDeclLine === 0) pageRootDeclLine = declLine;
+            }
+          } else {
+            if (prop === 'background' || prop === 'background-color') {
+              blockBgHex = hex;
+              if (blockColorLine === 0) blockColorLine = declLine;
+            } else if (prop === 'color') {
+              blockTextHex = hex;
+              if (blockColorLine === 0) blockColorLine = declLine;
+            }
+          }
         }
-        const bgMatch =
-          line.match(/--site-bg:\s*(#[0-9a-fA-F]{6})/) ??
-          line.match(/\bbackground(?:-color)?:\s*(#[0-9a-fA-F]{6})\b/);
-        if (bgMatch?.[1]) {
-          bgHex = bgMatch[1];
-          if (colorDeclLine === 0) colorDeclLine = lineNo;
-        }
-        const txtMatch =
-          line.match(/--site-text:\s*(#[0-9a-fA-F]{6})/) ??
-          line.match(/(?:^|[;{]\s*)color:\s*(#[0-9a-fA-F]{6})\b/);
-        if (txtMatch?.[1]) {
-          textHex = txtMatch[1];
-          if (colorDeclLine === 0) colorDeclLine = lineNo;
-        }
-        const fixedWidthMatch = line.match(/(?:^|[;{]\s*)(?:min-width|width):\s*(\d{3,4})px\b/);
-        if (fixedWidthMatch?.[1]) {
-          const px = Number(fixedWidthMatch[1]);
-          if (px > 320 && !line.includes('max-width')) {
+
+        // 非页面根选择器：仅当同一选择器规则块内同时显式声明了背景色与前景色时，才计算该选择器自身的对比度（严禁跨 .a / .b 合并！）
+        if (!isRootBlock && blockBgHex && blockTextHex && blockColorLine > 0) {
+          const ratio = measureContrastRatio(blockBgHex, blockTextHex);
+          if (ratio < 4.5) {
             findings.push({
-              ruleId: 'mobile-320-overflow',
+              ruleId: 'wcag-element-contrast',
               severity: 'warn',
               file: fileName,
-              line: lineNo,
-              selector: trimmedLine.slice(0, 80),
-              measuredValue: `固定宽度 ${px}px > 320px 小屏视口`,
-              plainExplanation: `第 ${lineNo} 行存在 ${px}px 固定宽度声明，在 320px 窄屏手机上会出现横向滚动条。`,
-              plainFix: '改为 width: 100% 配合 max-width，让窄屏手机自动收缩。',
+              line: blockColorLine,
+              selector: block.selector.slice(0, 80),
+              measuredValue: `${ratio}:1（背景 ${blockBgHex} / 文字 ${blockTextHex}）`,
+              plainExplanation: `选择器 ${block.selector}（第 ${blockColorLine} 行）前景色与自身背景色对比度仅 ${ratio}:1，低于 4.5:1 可读标准。`,
+              plainFix: '调整该元素自身的前景色或背景色，使对比度 >= 4.5:1。',
             });
           }
         }
-      });
+      }
 
-      // 仅当该 CSS 文件确实显式定义了背景色与文字色时才报告该文件的正文对比度与真实定义行号（绝不拿默认色冒充文件实测）
-      if (bgHex && textHex && colorDeclLine > 0) {
-        const ratio = measureContrastRatio(bgHex, textHex);
+      // 页面根选择器（:root / html / body）：仅在同时显式定义了页面背景色与正文色时才输出正文对比度
+      if (pageRootBgHex && pageRootTextHex && pageRootDeclLine > 0) {
+        const ratio = measureContrastRatio(pageRootBgHex, pageRootTextHex);
         findings.push({
           ruleId: 'wcag-body-contrast',
           severity: ratio < 4.5 ? 'warn' : 'info',
           file: fileName,
-          line: colorDeclLine,
-          selector: ':root / body color declarations',
-          measuredValue: `${ratio}:1（背景 ${bgHex} / 正文 ${textHex}）`,
+          line: pageRootDeclLine,
+          selector: [...pageRootSelectors].join(', ').slice(0, 80) || ':root / body',
+          measuredValue: `${ratio}:1（背景 ${pageRootBgHex} / 正文 ${pageRootTextHex}）`,
           plainExplanation:
             ratio < 4.5
-              ? `正文字体与背景对比度实测仅 ${ratio}:1，在户外手机屏幕下不易看清。`
-              : `正文字体与背景对比度实测达 ${ratio}:1，满足手机端清晰阅读标准（>= 4.5:1）。`,
+              ? `正文字体与页面背景对比度实测仅 ${ratio}:1，在户外手机屏幕下不易看清。`
+              : `正文字体与页面背景对比度实测达 ${ratio}:1，满足手机端清晰阅读标准（>= 4.5:1）。`,
           plainFix: ratio < 4.5 ? '加深文字颜色或调亮背景底色至对比度 >= 4.5:1。' : '当前对比度良好，无需修改。',
         });
       }

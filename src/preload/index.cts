@@ -363,6 +363,15 @@ interface SiteStylePatchInput {
   appliedInspirationIds?: string[];
 }
 
+interface SiteVisionVerifiedRowInput {
+  rowId?: string;
+  decision: 'accept' | 'discard' | 'added_missed';
+  title: string;
+  group?: string;
+  rawPriceYuan?: string;
+  summary?: string;
+}
+
 interface SiteContentMutationInput {
   action:
     | 'save_brief'
@@ -385,7 +394,10 @@ interface SiteContentMutationInput {
     | 'restore_by_scope'
     | 'resolve_manual_conflict'
     | 'export_sanitized_backup'
-    | 'restore_sanitized_backup';
+    | 'restore_sanitized_backup'
+    | 'extract_vision_candidates'
+    | 'commit_vision_proofread'
+    | 'cancel_vision_batch';
   siteTitle?: string;
   whatWeDo?: string;
   whoReads?: string;
@@ -441,6 +453,9 @@ interface SiteContentMutationInput {
   snapshotId?: string;
   slotKey?: string;
   resolution?: 'keep_manual' | 'accept_suggested';
+  allowOverwriteExisting?: boolean;
+  batchId?: string;
+  verifiedRows?: SiteVisionVerifiedRowInput[];
 }
 
 interface InspirationCropBoxInput {
@@ -455,6 +470,7 @@ interface InspirationGlobalMutationInput {
     | 'update_settings'
     | 'discover_category'
     | 'import_material'
+    | 'import_from_clipboard'
     | 'supplement_restricted_body'
     | 'pick_reference_screenshot'
     | 'toggle_bookmark'
@@ -491,6 +507,7 @@ interface InspirationProjectMutationInput {
     | 'delete_preference'
     | 'reset_preferences'
     | 'run_principle_digest'
+    | 'run_model_design_digest'
     | 'run_image_region_digest'
     | 'run_approved_tool_audit'
     | 'generate_just_change_one'
@@ -520,6 +537,9 @@ interface InspirationProjectMutationInput {
   preferenceId?: string;
   alsoClearGlobal?: boolean;
   principleText?: string;
+  designMaterialText?: string;
+  rebuttalOfTrialId?: string | null;
+  userRebuttal?: string;
   targetScope?: 'whole_site' | 'hero' | 'content_list' | 'pricing' | 'hotspot_showcase';
   cropBox?: InspirationCropBoxInput;
   selectedDimension?: 'spacing' | 'palette';
@@ -535,6 +555,9 @@ interface InspirationProjectMutationInput {
   styleId?: string;
   newVersion?: string;
   newCodeLicense?: string;
+  newStylePatch?: SiteStylePatchInput;
+  breakingChangeNote?: string | null;
+  upgradeCheckMode?: 'upgrade_if_available' | 'detect_only' | 'recheck_only';
 }
 
 interface SaveProgressEvent {

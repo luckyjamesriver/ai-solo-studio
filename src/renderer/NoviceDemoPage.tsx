@@ -956,6 +956,7 @@ export function NoviceDemoPage({
                 className="demo-preview-stage"
                 data-testid="demo-preview-stage"
                 data-viewport={viewport}
+                data-refresh-seq={previewReloadKey}
               >
                 <div
                   className={`demo-preview-frame ${viewport === 'desktop' ? 'is-desktop' : 'is-mobile'}`}

@@ -1335,7 +1335,7 @@ export function renderV3SiteArtifacts(opts: {
     <main class="site-main">
       ${orderedSectionsHtml}
       ${postContentActionSection}
-      <!-- __AISS_USER_CUSTOM_START__ -->${preservedUserCustomInner}<!-- __AISS_USER_CUSTOM_END__ -->
+      <!-- __AISS_USER_CUSTOM_START__ --><!-- __AISS_USER_CUSTOM_END__ -->
       ${contactHtml}
     </main>
 
@@ -1376,10 +1376,15 @@ export function renderV3SiteArtifacts(opts: {
 </html>
 `;
 
-  // APP-34（B02 根因修复）：严格分离「纯生成基线 pureGeneratedIndexHtml」与「合入人工保留槽位的磁盘输出 mergedIndexHtml」，
-  // 且冲突裁决必须同时匹配 (slotKey, manualValue, suggestedValue)，防止连续二次再生成误吞人工修改或沿用过期裁决。
+  // APP-34（B02 根因修复）：严格分离「纯生成基线 pureGeneratedIndexHtml」（绝不混入用户自定义区或人工槽位）
+  // 与「合入人工保留槽位及用户自定义区的磁盘输出 mergedIndexHtml」，且冲突裁决绑定具体三方内容指纹。
   const pureGeneratedIndexHtml = freshIndexHtml;
-  let mergedIndexHtml = freshIndexHtml;
+  let mergedIndexHtml = preservedUserCustomInner
+    ? freshIndexHtml.replace(
+        '<!-- __AISS_USER_CUSTOM_START__ --><!-- __AISS_USER_CUSTOM_END__ -->',
+        `<!-- __AISS_USER_CUSTOM_START__ -->${preservedUserCustomInner}<!-- __AISS_USER_CUSTOM_END__ -->`,
+      )
+    : freshIndexHtml;
   const detectedConflicts: ManualEditConflict[] = [];
   if (opts.previousRenderedIndexHtml && opts.currentDiskIndexHtml) {
     const prevSlots = extractManagedSlotsFromHtml(opts.previousRenderedIndexHtml);

@@ -9,15 +9,24 @@ import { supportsVisionRecognition } from '../src/core/env/runtime-tiers.js';
 import { FakeExecutor } from '../src/core/executor/adapters/fake.js';
 import { callProviderModel } from '../src/core/executor/api/client.js';
 import * as G from '../src/core/git/git.js';
+import https from 'node:https';
 import { computeApprovedPublicManifest } from '../src/core/novice/content-schema.js';
 import { SiteContentStore } from '../src/core/novice/content-store.js';
 import { DemoStore } from '../src/core/novice/demo-store.js';
-import { runApprovedResponsiveAuditTool } from '../src/core/novice/inspiration-engine.js';
+import {
+  discoverPublicGitHubTopN,
+  fetchPublicInspirationPageSafely,
+  runApprovedResponsiveAuditTool,
+} from '../src/core/novice/inspiration-engine.js';
+import { DigestTrialRecordSchema, type InspirationCandidate } from '../src/core/novice/inspiration-schema.js';
 import {
   GlobalInspirationStore,
   ProjectInspirationStore,
 } from '../src/core/novice/inspiration-store.js';
 import { RequirementsStore } from '../src/core/novice/requirements-store.js';
+import { renderV3SiteArtifacts } from '../src/core/novice/site-renderer.js';
+import { scaffoldNoviceSite } from '../src/core/novice/site-scaffold.js';
+import { listNoviceTemplates } from '../src/core/novice/template-catalog.js';
 import { RecordStore } from '../src/core/persistence/index.js';
 import {
   AssetValidationError,
@@ -42,7 +51,12 @@ afterEach(async () => {
   }
 });
 
-function makeValidPngBuffer(width: number, height: number, rgb: [number, number, number]): Buffer {
+function makePngBufferWithFilter(
+  width: number,
+  height: number,
+  rgb: [number, number, number],
+  filterByte: number,
+): Buffer {
   const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const crcTable = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -71,7 +85,7 @@ function makeValidPngBuffer(width: number, height: number, rgb: [number, number,
   const raw = Buffer.alloc(height * (1 + width * 3));
   for (let y = 0; y < height; y++) {
     const row = y * (1 + width * 3);
-    raw[row] = 0;
+    raw[row] = filterByte;
     for (let x = 0; x < width; x++) {
       raw[row + 1 + x * 3] = rgb[0];
       raw[row + 1 + x * 3 + 1] = rgb[1];
@@ -80,6 +94,10 @@ function makeValidPngBuffer(width: number, height: number, rgb: [number, number,
   }
   const idat = zlib.deflateSync(raw);
   return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', idat), chunk('IEND', Buffer.alloc(0))]);
+}
+
+function makeValidPngBuffer(width: number, height: number, rgb: [number, number, number]): Buffer {
+  return makePngBufferWithFilter(width, height, rgb, 0);
 }
 
 describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模型设计消化反驳重排（APP-50）与三问直达冻结闭环', () => {
@@ -762,5 +780,374 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
     await inspStore.undoAppliedTrial(trialB.trial.id);
     const restoredOrigin = await inspStore.undoAppliedTrial(trialA.trial.id);
     expect(restoredOrigin.contentWorkspace.record.styleOverrides.spacingScale).toBe('balanced');
+  });
+
+  it('Codex 第 2 轮独审全部 11 项反例微探针（B02 纯基线自定义区分离 / B04 运行时严格拒绝与 Node 26 lookup({all:true}) / B05 非法滤波与单色实测分列 / B06 无历史摘要默认保护与删图零误删 / M01 无更新绝不伪造 -recheck / M02 同样式异资源乱序撤销阻断 / M04 严格来源校验 / M05 跨选择器零误合 / M06 空快照零回退 / N02 1% 边缘圈选）', async () => {
+    // ── 1. M04：DigestTrialRecordSchema 严格拒绝缺失 recommendationOrigin ──
+    expect(DigestTrialRecordSchema.shape.recommendationOrigin.safeParse(undefined).success).toBe(false);
+
+    // ── 2. B05 + N02：1×1 纯红 PNG 无第二实测色（measuredSecondaryHex === null）、非法 filter=5 严格拒绝、100×100 最右侧 1% 精确采样 100 像素 ──
+    const red1x1 = makePngBufferWithFilter(1, 1, [255, 0, 0], 0);
+    const redSample = sampleImageRegionVisuals(red1x1, {
+      xRatio: 0,
+      yRatio: 0,
+      widthRatio: 1,
+      heightRatio: 1,
+    });
+    expect(redSample.measuredDominantHex).toBe('#FF0000');
+    expect(redSample.measuredSecondaryHex).toBeNull();
+    expect(redSample.measuredDistinctColorCount).toBe(1);
+    expect(redSample.sampledPixelCount).toBe(1);
+
+    const invalidFilter5Png = makePngBufferWithFilter(1, 1, [255, 0, 0], 5);
+    expect(() =>
+      sampleImageRegionVisuals(invalidFilter5Png, {
+        xRatio: 0,
+        yRatio: 0,
+        widthRatio: 1,
+        heightRatio: 1,
+      }),
+    ).toThrow(/filter=5/);
+
+    const edge100x100 = makePngBufferWithFilter(100, 100, [32, 64, 96], 0);
+    const edgeSample = sampleImageRegionVisuals(edge100x100, {
+      xRatio: 0.99,
+      yRatio: 0,
+      widthRatio: 0.01,
+      heightRatio: 1,
+    });
+    expect(edgeSample.cropPixelBounds).toEqual({ x: 99, y: 0, width: 1, height: 100 });
+    expect(edgeSample.sampledPixelCount).toBe(100);
+
+    // ── 3. M05：不同选择器 .a 与 .b 严禁跨块拼凑正文对比度；同块低对比准确检出；@media (min-width: 768px) 内桌面宽度不误报 320px 溢出 ──
+    expect(
+      runApprovedResponsiveAuditTool({
+        'cross.css': '.a { color: #ffffff; }\n.b { background: #ffffff; }',
+      }),
+    ).toEqual([]);
+    expect(
+      runApprovedResponsiveAuditTool({
+        'desktop-media.css': '@media (min-width: 768px) {\n  .desktop-panel { width: 640px; }\n}',
+      }),
+    ).toEqual([]);
+    const sameBlockLowContrast = runApprovedResponsiveAuditTool({
+      'same.css': '.badge { color: #ffffff; background: #ffffff; }',
+    });
+    expect(sameBlockLowContrast).toHaveLength(1);
+    expect(sameBlockLowContrast[0]!.selector).toBe('.badge');
+
+    // ── 4. B02：用户自定义区域插入 UNIQUE_CUSTOM 时，磁盘输出保留但 pureGeneratedIndexHtml 严格不包含 UNIQUE_CUSTOM ──
+    const tpl = listNoviceTemplates()[0]!;
+    const repo = await makeTmp('repo-r2-all');
+    await G.initRepo(repo);
+    const store = await RecordStore.open(path.join(repo, '.studio'));
+    const reqStore = new RequirementsStore({ projectRoot: repo, getRecordStore: async () => store });
+    const imgDir = await makeTmp('imgs-r2');
+    const photoPath = path.join(imgDir, 'sample.png');
+    await fs.writeFile(photoPath, makeValidPngBuffer(20, 20, [80, 100, 120]));
+    const contentStore = new SiteContentStore({
+      projectId: 'proj-r2',
+      projectRoot: repo,
+      getRecordStore: async () => store,
+      pickImageFiles: async () => [photoPath],
+    });
+    await contentStore.saveBriefQuestions({ siteTitle: '澄怀暗房', whatWeDo: '银盐放大' });
+    const imp = await contentStore.executeMutation({
+      action: 'pick_and_import_images',
+      publicApproved: true,
+    });
+    const asset = imp.workspace.record.assets[0]!;
+    await contentStore.upsertItem({
+      id: 'abc',
+      title: '手工银盐',
+      summary: '馆藏级相纸',
+      body: '详情介绍',
+      hasDetailPage: true,
+      assetIds: [asset.id],
+    });
+    const rec = (await contentStore.getWorkspace()).record;
+
+    const firstRender = renderV3SiteArtifacts({
+      record: rec,
+      fallbackSiteName: '澄怀暗房',
+      fallbackPositioning: '银盐放大',
+      privacyNote: '无',
+      template: tpl,
+      stage: 'demo_1_visual',
+      specContactFormEnabled: false,
+      specContactFormDelivery: '',
+      baseStylesCss: ':root { --bg: #fff; }',
+      previousRenderedIndexHtml: null,
+      currentDiskIndexHtml: null,
+    });
+    const diskWithCustomZone = firstRender.indexHtml.replace(
+      '<!-- __AISS_USER_CUSTOM_START__ --><!-- __AISS_USER_CUSTOM_END__ -->',
+      '<!-- __AISS_USER_CUSTOM_START__ --><section>UNIQUE_CUSTOM_ZONE_99</section><!-- __AISS_USER_CUSTOM_END__ -->',
+    );
+    const secondRender = renderV3SiteArtifacts({
+      record: rec,
+      fallbackSiteName: '澄怀暗房',
+      fallbackPositioning: '银盐放大',
+      privacyNote: '无',
+      template: tpl,
+      stage: 'demo_1_visual',
+      specContactFormEnabled: false,
+      specContactFormDelivery: '',
+      baseStylesCss: ':root { --bg: #fff; }',
+      previousRenderedIndexHtml: firstRender.pureGeneratedIndexHtml,
+      currentDiskIndexHtml: diskWithCustomZone,
+    });
+    expect(secondRender.indexHtml.includes('UNIQUE_CUSTOM_ZONE_99')).toBe(true);
+    expect(secondRender.pureGeneratedIndexHtml.includes('UNIQUE_CUSTOM_ZONE_99')).toBe(false);
+
+    // ── 5. B06 反例一 & 二：缺失历史 generatedFileDigests 时默认保留磁盘 styles.css / details / assets/published；deleteAsset 绝不删除工作区 assets/published/* ──
+    await reqStore.saveDraftPatch({
+      step1: {
+        siteName: '澄怀暗房',
+        oneLinePositioning: '银盐放大',
+        coreGoals: ['作品展示'],
+        targetVisitors: '摄影师',
+      },
+      step2: { visitorRoles: ['访客'], coreUserJourney: '查看说明', contactFormEnabled: false },
+      step3: { pages: ['首页'], mustHaveFeatures: ['展示'], outOfScope: ['支付'] },
+      step4: { visualStyle: '极简', templateId: 'astro-portfolio-minimal' },
+      step6: {
+        assumptions: [
+          { id: 'A1', statement: '静态', confirmed: true },
+          { id: 'A2', statement: 'ZIP', confirmed: true },
+        ],
+      },
+    });
+    await reqStore.freezeSpec();
+
+    await scaffoldNoviceSite({
+      projectRoot: repo,
+      stage: 'demo_1_visual',
+      siteContent: (await contentStore.getWorkspace()).record,
+    });
+    const pubAssetRel = path.join('assets', 'published', `${asset.id}${asset.ext}`);
+    await fs.writeFile(path.join(repo, 'styles.css'), '/* MANUAL_CSS_LEGACY */ body { margin: 0; }', 'utf8');
+    await fs.writeFile(path.join(repo, 'details', 'abc.html'), '<!doctype html><title>MANUAL_DETAIL_LEGACY</title>', 'utf8');
+    const manualPubBytes = makeValidPngBuffer(12, 12, [10, 200, 30]);
+    await fs.writeFile(path.join(repo, pubAssetRel), manualPubBytes);
+    await G.commitPaths(repo, ['styles.css', 'details/abc.html', pubAssetRel], 'legacy manual edits without digest');
+
+    // 传入 previousGeneratedFileDigests: null 模拟旧版本升级无历史摘要记录！
+    await scaffoldNoviceSite({
+      projectRoot: repo,
+      stage: 'demo_2_interactive',
+      preserveCustomizations: true,
+      allowExistingManagedFiles: true,
+      siteContent: (await contentStore.getWorkspace()).record,
+      previousGeneratedFileDigests: null,
+    });
+    expect(await fs.readFile(path.join(repo, 'styles.css'), 'utf8')).toContain('MANUAL_CSS_LEGACY');
+    expect(await fs.readFile(path.join(repo, 'details', 'abc.html'), 'utf8')).toContain('MANUAL_DETAIL_LEGACY');
+    expect(Buffer.compare(await fs.readFile(path.join(repo, pubAssetRel)), manualPubBytes)).toBe(0);
+
+    // B06 反例二：调用 deleteAsset 仅清理 .studio/assets/originals，绝不触碰工作区 assets/published/*
+    await contentStore.deleteAsset(asset.id, { confirmReferencedDelete: true });
+    await expect(
+      fs.stat(path.join(repo, '.studio', 'assets', 'originals', `${asset.id}${asset.ext}`)),
+    ).rejects.toThrow();
+    expect(Buffer.compare(await fs.readFile(path.join(repo, pubAssetRel)), manualPubBytes)).toBe(0);
+
+    // ── 6. B04 / 6.1：运行时 .strict() 拒绝已删除字段；rawText 零外部请求；Node 26 lookup({all:true}) 返回地址数组 ──
+    const gDir = await makeTmp('global-r2');
+    let networkCalls = 0;
+    const gStore = new GlobalInspirationStore({
+      dataDir: gDir,
+      fetchFn: (async () => {
+        networkCalls += 1;
+        return new Response('ok', { status: 200 });
+      }) as typeof fetch,
+    });
+    await gStore.updateSettings({ onlineDiscoveryMode: 'consented_online' });
+
+    await expect(
+      gStore.executeGlobalMutation({
+        action: 'import_material',
+        category: 'service_pricing',
+        publicLinkText: 'https://example.invalid',
+      }),
+    ).rejects.toThrow();
+
+    const pasteBareUrl = await gStore.executeGlobalMutation({
+      action: 'import_material',
+      category: 'service_pricing',
+      rawText: 'https://example.com/some-external-article',
+    });
+    expect(networkCalls).toBe(0);
+    expect(pasteBareUrl.restrictedCandidateId).toBeTruthy();
+
+    // 验证 fetchPublicInspirationPageSafely 的 https.request lookup 回调在 options.all === true（Node 26 默认）下返回数组
+    let capturedLookupAllResult: unknown = null;
+    let capturedLookupSingleResult: unknown = null;
+    const origHttpsRequest = https.request;
+    (https as unknown as { request: typeof https.request }).request = ((
+      _url: unknown,
+      options: { lookup?: (h: string, o: unknown, cb: (...args: unknown[]) => void) => void },
+    ) => {
+      if (options?.lookup) {
+        options.lookup('public.example.com', { all: true, family: 0 }, (_err, addrs) => {
+          capturedLookupAllResult = addrs;
+        });
+        options.lookup('public.example.com', { all: false, family: 4 }, (_err, addr, fam) => {
+          capturedLookupSingleResult = { addr, fam };
+        });
+      }
+      throw new Error('abort_after_lookup_contract_probe');
+    }) as unknown as typeof https.request;
+    try {
+      await fetchPublicInspirationPageSafely('https://public.example.com/article', {
+        lookupFn: async () => ['93.184.216.34'],
+      });
+    } finally {
+      (https as unknown as { request: typeof https.request }).request = origHttpsRequest;
+    }
+    expect(Array.isArray(capturedLookupAllResult)).toBe(true);
+    expect(capturedLookupAllResult).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    expect(capturedLookupSingleResult).toEqual({ addr: '93.184.216.34', fam: 4 });
+
+    // ── 7. M06：空快照（leaderboardIds = []）在 getView 中严格保持 popularLeaderboard = []，绝不回退全库 ──
+    const baseCandidate = (id: string, stars: number | null): InspirationCandidate => ({
+      id,
+      stableRepoId: stars !== null ? `github:test/${id}` : null,
+      repoSubpath: '',
+      title: id,
+      author: 'tester',
+      category: 'service_pricing',
+      resourceClass: 'design_principle',
+      adaptStatus: 'ready_to_apply',
+      extractionBucket: 'explicit',
+      plainImprovementSummary: '留白呼吸感测试候选',
+      targetSitePart: 'whole_site',
+      suitableFor: '测试',
+      notSuitableFor: '无',
+      stars,
+      language: 'TypeScript',
+      verifiedVersion: '1.0.0',
+      availableUpdateVersion: null,
+      pendingUpdateBreakingNote: null,
+      licenseAndCost: {
+        codeLicense: 'MIT',
+        assetLicense: 'included_open',
+        commercialRedistributionStatus: 'verified_allowed',
+        serviceCostStatus: 'free_local',
+        exitAndMigrationCostNote: '零锁定',
+      },
+      originKind: 'test_fixture',
+      fetchStatus: 'ok',
+      restrictedBodyNote: null,
+      supplementedBodyText: null,
+      referenceAssetId: null,
+      referenceAssetExt: null,
+      referenceCropBox: null,
+      userNote: '',
+      bookmarked: false,
+      isPersonalBookmarkOnly: false,
+      principleRuleText: '保持舒展留白 airy',
+      suggestedStylePatch: { spacingScale: 'airy' },
+      approvedToolAdapterId: null,
+      quarantinedCommands: [],
+      evidenceMentions: [
+        {
+          sourceTitle: '测试源',
+          sourceOrigin: `https://github.com/test/${id}`,
+          excerpt: '测试',
+          recordedAt: '2027-01-02T00:00:00.000Z',
+        },
+      ],
+      reversibleScopeNote: '可一键撤销',
+      checkedAt: '2027-01-02T00:00:00.000Z',
+    });
+
+    await gStore.seedCandidatesForVerification([baseCandidate('res-alpha', 50), baseCandidate('res-beta', 40)]);
+    const emptyFetchStore = new GlobalInspirationStore({
+      dataDir: gDir,
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ total_count: 0, incomplete_results: false, items: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })) as typeof fetch,
+    });
+    const emptyView = await emptyFetchStore.discoverCategory({
+      category: 'service_pricing',
+      language: 'Haskell',
+      forceRefresh: true,
+    });
+    expect(emptyView.latestQuerySnapshot?.leaderboardIds).toEqual([]);
+    expect(emptyView.popularLeaderboard).toEqual([]);
+
+    // ── 8. M01 & M02：不可变 sha256 版本身份；无新版本时绝不伪造 -recheck；相同样式绑定不同资源时严格阻断乱序撤销 ──
+    const ghDiscovered = await discoverPublicGitHubTopN({
+      category: 'service_pricing',
+      topN: 5,
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            total_count: 1,
+            incomplete_results: false,
+            items: [
+              {
+                id: 9001,
+                full_name: 'acme/immutable-grid',
+                html_url: 'https://github.com/acme/immutable-grid',
+                description: 'Minimal pricing layout',
+                stargazers_count: 88,
+                language: 'CSS',
+                default_branch: 'main',
+                pushed_at: '2026-12-01T00:00:00Z',
+                size: 120,
+                license: { spdx_id: 'MIT' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )) as typeof fetch,
+    });
+    expect(ghDiscovered.candidates[0]!.verifiedVersion).toMatch(/^sha256:[0-9a-f]{16}$/);
+
+    const pInsp = new ProjectInspirationStore({
+      projectId: 'proj-r2',
+      projectRoot: repo,
+      getRecordStore: async () => store,
+      globalStore: gStore,
+      siteContentStore: contentStore,
+    });
+
+    await expect(
+      pInsp.executeProjectMutation({
+        action: 'trial_upgrade_pinned_resource',
+        candidateId: 'res-alpha',
+        simulateIncompatibleBreakingChange: true,
+      }),
+    ).rejects.toThrow();
+
+    const tA = await pInsp.runPrincipleDigest({
+      candidateId: 'res-alpha',
+      principleText: '舒展留白 airy',
+    });
+    await pInsp.applyTrialToSite(tA.trial.id);
+
+    const noUpdateRes = await pInsp.trialUpgradePinnedResource({ candidateId: 'res-alpha' });
+    expect(noUpdateRes.upgraded).toBe(false);
+    expect(noUpdateRes.checkStatus).toBe('no_update_available');
+    expect(noUpdateRes.binding.pinnedVersion).toBe('1.0.0');
+    expect(noUpdateRes.binding.lastUpgradeStatus).toBe('no_update_available');
+
+    const tB = await pInsp.runMixAndMatchTrial({
+      spacingCandidateId: 'res-beta',
+    });
+    await pInsp.applyTrialToSite(tB.trial.id);
+    expect((await pInsp.getView()).projectRecord.pinnedResources).toHaveLength(2);
+
+    await expect(pInsp.undoAppliedTrial(tA.trial.id)).rejects.toThrow(/倒序撤销/);
+    expect((await pInsp.getView()).projectRecord.pinnedResources).toHaveLength(2);
+
+    await pInsp.undoAppliedTrial(tB.trial.id);
+    expect((await pInsp.getView()).projectRecord.pinnedResources).toHaveLength(1);
+    await pInsp.undoAppliedTrial(tA.trial.id);
+    expect((await pInsp.getView()).projectRecord.pinnedResources).toHaveLength(0);
   });
 });

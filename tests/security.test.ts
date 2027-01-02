@@ -359,6 +359,7 @@ describe('安全基线（防回归）', () => {
       'SiteHotspotInput',
       'SiteActionButtonInput',
       'SiteStylePatchInput',
+      'SiteVisionVerifiedRowInput',
       'SiteContentMutationInput',
       'InspirationCropBoxInput',
       'InspirationGlobalMutationInput',
@@ -373,10 +374,22 @@ describe('安全基线（防回归）', () => {
         /apiKey|api_key|cipherB64|getSecret|decrypt/i,
       );
     }
+    // B04 / 6.1 / M01 防回退：严禁在生产代码中重新引入已废弃的 URL 字段 publicLinkText 或模拟升级失败字段 simulateIncompatibleBreakingChange，
+    // 且全局/项目灵感库 IPC 入口必须在运行时强制经 .strict() Zod Schema 拒绝任何未声明字段。
+    for (const [f, rawSrc] of sources) {
+      expect(
+        stripComments(rawSrc),
+        `${f} 严禁包含 publicLinkText 或 simulateIncompatibleBreakingChange`,
+      ).not.toMatch(/\b(?:publicLinkText|simulateIncompatibleBreakingChange)\b/);
+    }
+    const inspStoreSrc = read('src/core/novice/inspiration-store.ts');
+    expect(inspStoreSrc).toContain('InspirationGlobalMutationInputSchema.parse(rawInput)');
+    expect(inspStoreSrc).toContain('InspirationProjectMutationInputSchema.parse(rawInput)');
+
     // 每个 IPC 通道在主进程中都有处理函数，且主进程处理函数的参数形态同样固定
     const main = read('src/main/index.ts');
     for (const e of entries) expect(main, e.channel).toContain(`ipcMain.handle('${e.channel}'`);
-    const MAIN_SHAPES = ['', '_e', '_e, category: unknown', '_e, id: unknown', '_e, id: unknown, input: unknown', '_e, mode: unknown', '_e, input: unknown', '_e, chief: unknown, reviewer: unknown', '_e, projectId: unknown', '_e, projectId: unknown, category: unknown', '_e, projectId: unknown, brief: unknown', '_e, projectId: unknown, patch: unknown', '_e, projectId: unknown, input: unknown', '_e, projectId: unknown, mode: unknown, chief: unknown, reviewer: unknown', '_e, projectId: unknown, mode: unknown, id: unknown', '_e, consent: unknown', '_e, projectId: unknown, request: unknown', '_e, projectId: unknown, id: unknown', '_e, projectId: unknown, id: unknown, executorId: unknown', '_e, projectId: unknown, id: unknown, feedback: unknown', '_e, projectId: unknown, id: unknown, plan: unknown', '_e, projectId: unknown, id: unknown, key: unknown', '_e, projectId: unknown, id: unknown, ack: unknown', '_e, projectId: unknown, id: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, preset: unknown', '_e, projectId: unknown, id: unknown, service: unknown, allow: unknown', '_e, projectId: unknown, id: unknown, edits: unknown', '_e, projectId: unknown, id: unknown, choice: unknown, note: unknown', '_e, projectId: unknown, id: unknown, kind: unknown, key: unknown, decision: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, decision: unknown', '_e, projectId: unknown, id: unknown, newRequest: unknown', '_e, projectId: unknown, id: unknown, target: string, message: unknown', '_e, projectId: unknown, id: unknown, target: unknown'].map((x) => x.replace('target: string, message', 'target: unknown, message'));
+    const MAIN_SHAPES = ['', '_e', '_e, category: unknown', '_e, id: unknown', '_e, id: unknown, input: unknown', '_e, mode: unknown', '_e, input: unknown', '_e, chief: unknown, reviewer: unknown', '_e, projectId: unknown', '_e, projectId: unknown, category: unknown', '_e, projectId: unknown, brief: unknown', '_e, projectId: unknown, patch: unknown', '_e, projectId: unknown, input: unknown', '_e, projectId: unknown, mode: unknown, chief: unknown, reviewer: unknown', '_e, projectId: unknown, mode: unknown, id: unknown', '_e, consent: unknown', '_e, projectId: unknown, request: unknown', '_e, projectId: unknown, id: unknown', '_e, projectId: unknown, id: unknown, executorId: unknown', '_e, projectId: unknown, id: unknown, feedback: unknown', '_e, projectId: unknown, id: unknown, plan: unknown', '_e, projectId: unknown, id: unknown, key: unknown', '_e, projectId: unknown, id: unknown, ack: unknown', '_e, projectId: unknown, id: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown', '_e, projectId: unknown, id: unknown, itemId: unknown, version: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, preset: unknown', '_e, projectId: unknown, id: unknown, service: unknown, allow: unknown', '_e, projectId: unknown, id: unknown, edits: unknown', '_e, projectId: unknown, id: unknown, choice: unknown, note: unknown', '_e, projectId: unknown, id: unknown, kind: unknown, key: unknown, decision: unknown, reason: unknown', '_e, projectId: unknown, id: unknown, decision: unknown', '_e, projectId: unknown, id: unknown, newRequest: unknown', '_e, projectId: unknown, id: unknown, target: unknown, message: unknown', '_e, projectId: unknown, id: unknown, target: unknown'];
     for (const m of main.matchAll(/ipcMain\.handle\('[^']+',\s*(?:async\s*)?\(([^)]*)\)/g)) {
       expect(MAIN_SHAPES, m[1]).toContain(m[1]);
     }

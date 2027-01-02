@@ -461,9 +461,16 @@ export function buildSanitizedPublicImageBuffer(original: Buffer, format: Suppor
 }
 
 export interface RegionVisualSample {
-  dominantBgHex: string;
-  dominantAccentHex: string;
-  dominantTextHex: string;
+  /** 实测圈选区内像素占比最高的真实主色（必然来自图像真实像素桶） */
+  measuredDominantHex: string;
+  /** 实测圈选区内第二真实颜色（纯单色图像无第二实测色时严格为 null，绝不填入图像中不存在的颜色） */
+  measuredSecondaryHex: string | null;
+  /** 实测圈选区内不同量化色桶数量 */
+  measuredDistinctColorCount: number;
+  /** 基于实测明暗度派生的设计建议强调色（明确作为建议值与实测像素分列） */
+  recommendedAccentHex: string;
+  /** 基于 WCAG 可读对比度派生的设计建议正文色（明确作为建议值与实测像素分列） */
+  recommendedTextHex: string;
   lightnessRatio: number;
   whitespaceRatio: number;
   mode: 'light' | 'dark';
@@ -498,11 +505,11 @@ export function sampleImageRegionVisuals(
   cropBox: { xRatio: number; yRatio: number; widthRatio: number; heightRatio: number },
 ): RegionVisualSample {
   const info = inspectImageBuffer(buf);
-  const x0 = Math.max(0, Math.min(0.95, cropBox.xRatio));
-  const y0 = Math.max(0, Math.min(0.95, cropBox.yRatio));
-  const wR = Math.max(0.05, Math.min(1 - x0, cropBox.widthRatio));
-  const hR = Math.max(0.05, Math.min(1 - y0, cropBox.heightRatio));
-  const croppedAspectRatio = Number(((info.width * wR) / Math.max(1, info.height * hR)).toFixed(2));
+  const x0 = Math.max(0, Math.min(0.9999, cropBox.xRatio));
+  const y0 = Math.max(0, Math.min(0.9999, cropBox.yRatio));
+  const wR = Math.max(0.0001, Math.min(1 - x0, cropBox.widthRatio));
+  const hR = Math.max(0.0001, Math.min(1 - y0, cropBox.heightRatio));
+  const croppedAspectRatio = Number(((info.width * wR) / Math.max(0.0001, info.height * hR)).toFixed(2));
 
   if (info.format === 'png') {
     let offset = 8;
@@ -532,120 +539,158 @@ export function sampleImageRegionVisuals(
     const channelsByColorType: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
     const bpp = channelsByColorType[colorType];
     if (interlace === 0 && bitDepth === 8 && bpp !== undefined && idatChunks.length > 0 && (colorType !== 3 || palette !== null)) {
-      const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+      let raw: Buffer;
+      try {
+        raw = zlib.inflateSync(Buffer.concat(idatChunks));
+      } catch {
+        throw new AssetValidationError(
+          'CORRUPT_OR_UNSUPPORTED_IMAGE',
+          'PNG 压缩像素流损坏，无法完成真实逐像素解码。',
+        );
+      }
       const stride = info.width * bpp;
-      if (raw.length >= (stride + 1) * info.height) {
-        const recon = new Uint8Array(info.height * stride);
-        for (let y = 0; y < info.height; y++) {
-          const filter = raw[y * (stride + 1)]!;
-          const rowIn = y * (stride + 1) + 1;
-          const rowOut = y * stride;
-          const prevOut = (y - 1) * stride;
-          for (let i = 0; i < stride; i++) {
-            const x = raw[rowIn + i]!;
-            const a = i >= bpp ? recon[rowOut + i - bpp]! : 0;
-            const b = y > 0 ? recon[prevOut + i]! : 0;
-            const c = y > 0 && i >= bpp ? recon[prevOut + i - bpp]! : 0;
-            let val = x;
-            if (filter === 1) val = (x + a) & 0xff;
-            else if (filter === 2) val = (x + b) & 0xff;
-            else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
-            else if (filter === 4) val = (x + paethPredictor(a, b, c)) & 0xff;
-            recon[rowOut + i] = val;
-          }
+      if (raw.length < (stride + 1) * info.height) {
+        throw new AssetValidationError(
+          'CORRUPT_OR_UNSUPPORTED_IMAGE',
+          'PNG 扫描线字节长度不足，图像数据已截断。',
+        );
+      }
+
+      const recon = new Uint8Array(info.height * stride);
+      for (let y = 0; y < info.height; y++) {
+        const filter = raw[y * (stride + 1)]!;
+        if (filter > 4) {
+          throw new AssetValidationError(
+            'CORRUPT_OR_UNSUPPORTED_IMAGE',
+            `PNG 第 ${y} 行扫描线滤波类型非法（filter=${filter}，标准仅允许 0..4），拒绝返回伪造采样结果。`,
+          );
         }
+        const rowIn = y * (stride + 1) + 1;
+        const rowOut = y * stride;
+        const prevOut = (y - 1) * stride;
+        for (let i = 0; i < stride; i++) {
+          const x = raw[rowIn + i]!;
+          const a = i >= bpp ? recon[rowOut + i - bpp]! : 0;
+          const b = y > 0 ? recon[prevOut + i]! : 0;
+          const c = y > 0 && i >= bpp ? recon[prevOut + i - bpp]! : 0;
+          let val = x;
+          if (filter === 1) val = (x + a) & 0xff;
+          else if (filter === 2) val = (x + b) & 0xff;
+          else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
+          else if (filter === 4) val = (x + paethPredictor(a, b, c)) & 0xff;
+          recon[rowOut + i] = val;
+        }
+      }
 
-        const pxStart = Math.floor(x0 * info.width);
-        const pxEnd = Math.max(pxStart + 1, Math.min(info.width, Math.ceil((x0 + wR) * info.width)));
-        const pyStart = Math.floor(y0 * info.height);
-        const pyEnd = Math.max(pyStart + 1, Math.min(info.height, Math.ceil((y0 + hR) * info.height)));
+      const pxStart = Math.min(
+        info.width - 1,
+        Math.max(0, Math.floor(Math.round(x0 * info.width * 1e6) / 1e6)),
+      );
+      const pxEnd = Math.max(
+        pxStart + 1,
+        Math.min(info.width, Math.ceil(Math.round((x0 + wR) * info.width * 1e6) / 1e6)),
+      );
+      const pyStart = Math.min(
+        info.height - 1,
+        Math.max(0, Math.floor(Math.round(y0 * info.height * 1e6) / 1e6)),
+      );
+      const pyEnd = Math.max(
+        pyStart + 1,
+        Math.min(info.height, Math.ceil(Math.round((y0 + hR) * info.height * 1e6) / 1e6)),
+      );
 
-        const buckets = new Map<string, { count: number; r: number; g: number; b: number; sat: number; lum: number }>();
-        let totalPixels = 0;
-        let lumSum = 0;
+      const buckets = new Map<string, { count: number; r: number; g: number; b: number; sat: number; lum: number }>();
+      let totalPixels = 0;
+      let lumSum = 0;
 
-        for (let py = pyStart; py < pyEnd; py++) {
-          for (let px = pxStart; px < pxEnd; px++) {
-            const idx = py * stride + px * bpp;
-            let r = 0;
-            let g = 0;
-            let b = 0;
-            if (colorType === 0 || colorType === 4) {
-              r = g = b = recon[idx]!;
-            } else if (colorType === 3 && palette) {
-              const pIdx = recon[idx]! * 3;
-              r = palette[pIdx] ?? 0;
-              g = palette[pIdx + 1] ?? 0;
-              b = palette[pIdx + 2] ?? 0;
-            } else {
-              r = recon[idx]!;
-              g = recon[idx + 1]!;
-              b = recon[idx + 2]!;
+      for (let py = pyStart; py < pyEnd; py++) {
+        for (let px = pxStart; px < pxEnd; px++) {
+          const idx = py * stride + px * bpp;
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          if (colorType === 0 || colorType === 4) {
+            r = g = b = recon[idx]!;
+          } else if (colorType === 3 && palette) {
+            const pIdx = recon[idx]! * 3;
+            if (pIdx + 2 >= palette.length) {
+              throw new AssetValidationError(
+                'CORRUPT_OR_UNSUPPORTED_IMAGE',
+                'PNG 调色板索引越界，拒绝返回不可靠像素结果。',
+              );
             }
-            const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-            const maxC = Math.max(r, g, b);
-            const minC = Math.min(r, g, b);
-            const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
-            const key = `${r >> 4}-${g >> 4}-${b >> 4}`;
-            const prev = buckets.get(key);
-            if (prev) {
-              prev.count += 1;
-              prev.r += r;
-              prev.g += g;
-              prev.b += b;
-            } else {
-              buckets.set(key, { count: 1, r, g, b, sat, lum });
-            }
-            totalPixels += 1;
-            lumSum += lum;
+            r = palette[pIdx]!;
+            g = palette[pIdx + 1]!;
+            b = palette[pIdx + 2]!;
+          } else {
+            r = recon[idx]!;
+            g = recon[idx + 1]!;
+            b = recon[idx + 2]!;
           }
+          const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
+          const key = `${r >> 4}-${g >> 4}-${b >> 4}`;
+          const prev = buckets.get(key);
+          if (prev) {
+            prev.count += 1;
+            prev.r += r;
+            prev.g += g;
+            prev.b += b;
+          } else {
+            buckets.set(key, { count: 1, r, g, b, sat, lum });
+          }
+          totalPixels += 1;
+          lumSum += lum;
         }
+      }
 
-        if (totalPixels > 0 && buckets.size > 0) {
-          const sorted = [...buckets.values()].sort((a, b) => b.count - a.count);
-          const topBg = sorted[0]!;
-          const bgR = topBg.r / topBg.count;
-          const bgG = topBg.g / topBg.count;
-          const bgB = topBg.b / topBg.count;
-          const dominantBgHex = rgbToHex(bgR, bgG, bgB);
-          const whitespaceRatio = Number((topBg.count / totalPixels).toFixed(2));
-          const lightnessRatio = Number((lumSum / totalPixels).toFixed(2));
-          const mode: 'light' | 'dark' = lightnessRatio >= 0.45 ? 'light' : 'dark';
+      if (totalPixels > 0 && buckets.size > 0) {
+        const sorted = [...buckets.values()].sort((a, b) => b.count - a.count);
+        const topBg = sorted[0]!;
+        const bgR = topBg.r / topBg.count;
+        const bgG = topBg.g / topBg.count;
+        const bgB = topBg.b / topBg.count;
+        const measuredDominantHex = rgbToHex(bgR, bgG, bgB);
+        const whitespaceRatio = Number((topBg.count / totalPixels).toFixed(2));
+        const lightnessRatio = Number((lumSum / totalPixels).toFixed(2));
+        const mode: 'light' | 'dark' = lightnessRatio >= 0.45 ? 'light' : 'dark';
 
-          const accentCandidate =
-            [...buckets.values()]
-              .filter((b) => b !== topBg)
-              .sort((a, b) => b.sat * Math.sqrt(b.count) - a.sat * Math.sqrt(a.count))[0] ?? topBg;
-          const dominantAccentHex =
-            accentCandidate === topBg
-              ? mode === 'light'
-                ? '#2F5C49'
-                : '#D4A373'
-              : rgbToHex(
-                  accentCandidate.r / accentCandidate.count,
-                  accentCandidate.g / accentCandidate.count,
-                  accentCandidate.b / accentCandidate.count,
-                );
-          const dominantTextHex = mode === 'light' ? '#1F2328' : '#F9FAFB';
+        const secondaryBucket =
+          [...buckets.values()]
+            .filter((b) => b !== topBg)
+            .sort((a, b) => b.sat * Math.sqrt(b.count) - a.sat * Math.sqrt(a.count))[0] ?? null;
+        const measuredSecondaryHex = secondaryBucket
+          ? rgbToHex(
+              secondaryBucket.r / secondaryBucket.count,
+              secondaryBucket.g / secondaryBucket.count,
+              secondaryBucket.b / secondaryBucket.count,
+            )
+          : null;
+        const recommendedAccentHex =
+          measuredSecondaryHex ?? (mode === 'light' ? '#2F5C49' : '#D4A373');
+        const recommendedTextHex = mode === 'light' ? '#1F2328' : '#F9FAFB';
 
-          return {
-            dominantBgHex,
-            dominantAccentHex,
-            dominantTextHex,
-            lightnessRatio,
-            whitespaceRatio,
-            mode,
-            croppedAspectRatio,
-            sampledFormat: 'png',
-            sampledPixelCount: totalPixels,
-            cropPixelBounds: {
-              x: pxStart,
-              y: pyStart,
-              width: pxEnd - pxStart,
-              height: pyEnd - pyStart,
-            },
-          };
-        }
+        return {
+          measuredDominantHex,
+          measuredSecondaryHex,
+          measuredDistinctColorCount: buckets.size,
+          recommendedAccentHex,
+          recommendedTextHex,
+          lightnessRatio,
+          whitespaceRatio,
+          mode,
+          croppedAspectRatio,
+          sampledFormat: 'png',
+          sampledPixelCount: totalPixels,
+          cropPixelBounds: {
+            x: pxStart,
+            y: pyStart,
+            width: pxEnd - pxStart,
+            height: pyEnd - pyStart,
+          },
+        };
       }
     }
   }
@@ -775,16 +820,13 @@ export async function removeStoredAssetFiles(
 ): Promise<void> {
   if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(assetId)) return;
   const realRoot = await fs.realpath(projectRoot);
-  for (const rel of [
-    path.join('.studio', 'assets', 'originals', `${assetId}${ext}`),
-    path.join('assets', 'published', `${assetId}${ext}`),
-  ]) {
-    const targetAbs = path.join(realRoot, rel);
-    if (isInsideRoot(targetAbs, realRoot) && !containsDotGit(targetAbs)) {
-      const st = await fs.lstat(targetAbs).catch(() => null);
-      if (st && st.isFile() && !st.isSymbolicLink()) {
-        await fs.unlink(targetAbs).catch(() => undefined);
-      }
+  // B06：仅清理 .studio/assets/originals 下的内部持久原件，绝不绕过 generatedFileDigests 直接删除工作区 assets/published/*
+  const rel = path.join('.studio', 'assets', 'originals', `${assetId}${ext}`);
+  const targetAbs = path.join(realRoot, rel);
+  if (isInsideRoot(targetAbs, realRoot) && !containsDotGit(targetAbs)) {
+    const st = await fs.lstat(targetAbs).catch(() => null);
+    if (st && st.isFile() && !st.isSymbolicLink()) {
+      await fs.unlink(targetAbs).catch(() => undefined);
     }
   }
 }

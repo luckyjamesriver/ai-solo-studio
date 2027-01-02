@@ -43,6 +43,8 @@ import {
   GlobalInspirationLibrarySchema,
   ImageCropBoxSchema,
   InspirationCategorySchema,
+  InspirationGlobalMutationInputSchema,
+  InspirationProjectMutationInputSchema,
   ProjectInspirationRecordSchema,
   type AestheticDimension,
   type AestheticPreferenceRule,
@@ -129,6 +131,7 @@ export interface GlobalInspirationStoreOptions {
   storeOptions?: AppStoreOptions;
   isDisclosureAccepted?: () => Promise<boolean>;
   pickReferenceImage?: () => Promise<string | null>;
+  readApprovedClipboardLink?: () => Promise<string | null>;
   fetchFn?: typeof fetch;
   lookupFn?: (hostname: string) => Promise<string[]>;
 }
@@ -138,6 +141,7 @@ export class GlobalInspirationStore {
   private readonly app: AppStore;
   private readonly isDisclosureAccepted: (() => Promise<boolean>) | undefined;
   private readonly pickReferenceImage: (() => Promise<string | null>) | undefined;
+  private readonly readApprovedClipboardLink: (() => Promise<string | null>) | undefined;
   private readonly fetchFn: typeof fetch | undefined;
   private readonly lookupFn: ((hostname: string) => Promise<string[]>) | undefined;
   private readonly gate = new SerialGate();
@@ -147,6 +151,7 @@ export class GlobalInspirationStore {
     this.app = new AppStore(opts.dataDir, opts.storeOptions ?? {});
     this.isDisclosureAccepted = opts.isDisclosureAccepted;
     this.pickReferenceImage = opts.pickReferenceImage;
+    this.readApprovedClipboardLink = opts.readApprovedClipboardLink;
     this.fetchFn = opts.fetchFn;
     this.lookupFn = opts.lookupFn;
   }
@@ -206,39 +211,42 @@ export class GlobalInspirationStore {
   ): Promise<GlobalInspirationView> {
     const cat = InspirationCategorySchema.parse(category);
     const lib = await this.readLibrary(now);
-    const latestSnap =
-      [...lib.querySnapshots].reverse().find((s) => s.category === cat) ??
-      lib.querySnapshots[lib.querySnapshots.length - 1] ??
-      null;
+    const catSnap = [...lib.querySnapshots].reverse().find((s) => s.category === cat) ?? null;
 
-    // M06：若当前分类存在参数一致的最近查询快照，热门榜严格绑定该快照的候选 ID 集合，防止其他语言/历史筛选缓存混入当前榜单
+    // M06：若当前分类存在参数一致的最近查询快照，热门榜严格绑定该快照的候选 ID 集合：
+    // - 合法空快照（leaderboardIds === []）严格保持为空数组，绝不回退全库；
+    // - 若非空快照引用的候选已缺失，显式标记该快照为 expired_cache 失效，不静默混用其他历史候选集合。
     let leaderboardItems: InspirationCandidate[];
+    let effectiveSnap: DiscoveryQuerySnapshot | null = catSnap;
     if (
-      latestSnap &&
-      latestSnap.category === cat &&
-      latestSnap.usableOnly === lib.usableOnlyFilter &&
-      latestSnap.requestedTopN === lib.topN &&
-      latestSnap.leaderboardIds.length > 0
+      catSnap &&
+      catSnap.usableOnly === lib.usableOnlyFilter &&
+      catSnap.requestedTopN === lib.topN
     ) {
-      const byId = new Map(lib.candidates.map((c) => [c.id, c]));
-      const snapMatched = latestSnap.leaderboardIds
-        .map((id) => byId.get(id))
-        .filter((c): c is InspirationCandidate => c !== undefined);
-      leaderboardItems =
-        snapMatched.length > 0
-          ? snapMatched
-          : rankInspirationLeaderboard(lib.candidates, {
-              category: cat,
-              topN: lib.topN,
-              usableOnly: lib.usableOnlyFilter,
-              language: latestSnap.languageFilter,
-            }).ranked;
+      if (catSnap.leaderboardIds.length === 0) {
+        leaderboardItems = [];
+      } else {
+        const byId = new Map(lib.candidates.map((c) => [c.id, c]));
+        const allPresent = catSnap.leaderboardIds.every((id) => byId.has(id));
+        if (allPresent) {
+          leaderboardItems = catSnap.leaderboardIds.map((id) => byId.get(id)!);
+        } else {
+          leaderboardItems = [];
+          effectiveSnap = {
+            ...catSnap,
+            completeness: 'expired_cache',
+            completenessPlainNote:
+              '原查询快照引用的部分候选条目已被清理失效，未静默混用其他历史缓存；请重新检索以刷新榜单。',
+            leaderboardIds: [],
+          };
+        }
+      }
     } else {
       leaderboardItems = rankInspirationLeaderboard(lib.candidates, {
         category: cat,
         topN: lib.topN,
         usableOnly: lib.usableOnlyFilter,
-        language: latestSnap?.category === cat ? latestSnap.languageFilter : null,
+        language: catSnap ? catSnap.languageFilter : null,
       }).ranked;
     }
 
@@ -274,7 +282,7 @@ export class GlobalInspirationStore {
       popularLeaderboard: leaderboardItems,
       myBookmarks: bookmarks,
       pendingVerification,
-      latestQuerySnapshot: latestSnap,
+      latestQuerySnapshot: effectiveSnap,
       referenceImagePreviews,
     };
   }
@@ -530,14 +538,14 @@ export class GlobalInspirationStore {
   }
 
   /**
-   * APP-15 / APP-16：粘贴未预置文章、纯文本、混合链接或读取单个公开链接。
-   * 链接访问受限时保留线索，支持后续调用 `supplementRestrictedBody` 补正文。
+   * APP-15 / B04 / 6.1：纯本地解析用户粘贴的文章正文、设计手记或混合 GitHub 仓库提及。
+   * 严格遵守 preload / IPC 零 URL 网络抓取边界：渲染层传入的 `rawText` 绝不触发任何主进程外部 HTTP 请求；
+   * 若仅粘贴了单个非 GitHub 网页地址且无正文，直接零请求记录为待补正文线索（可点「补正文」或经主进程剪贴板弹窗确认读取）。
    */
   async importPastedMaterial(
     opts: {
       sourceTitle?: string;
       rawText?: string;
-      publicLinkText?: string;
       category?: InspirationCategory;
     },
     now: Date = new Date(),
@@ -554,183 +562,85 @@ export class GlobalInspirationStore {
     const iso = now.toISOString();
 
     return this.gate.run(async () => {
-      const curLib = await this.readLibrary(now);
-      let restrictedCandidateId: string | null = null;
-      let effectiveRawText = opts.rawText?.trim() ?? '';
-      let effectiveTitle = opts.sourceTitle?.trim() || '用户导入灵感资料';
-      let effectiveOrigin = 'user-paste://manual';
-
-      // 支持从单行粘贴的公开非 GitHub 网页链接触发受控读取（消除 preload 独立 URL 参数，同时严格受灵感库专属联网授权门禁约束）
-      let linkCandidate = opts.publicLinkText?.trim() || '';
-      if (
-        !linkCandidate &&
-        /^https:\/\/[^\s]+$/i.test(effectiveRawText) &&
-        !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/i.test(effectiveRawText)
-      ) {
-        linkCandidate = effectiveRawText;
-        effectiveRawText = '';
-      }
-      if (linkCandidate) {
-        effectiveOrigin = linkCandidate;
-        const disclosureOk = this.isDisclosureAccepted ? await this.isDisclosureAccepted() : true;
-        const dedicatedInspirationConsentOk =
-          curLib.onlineDiscoveryMode === 'consented_online' &&
-          Boolean(curLib.inspirationOnlineConsentAt);
-        if (!disclosureOk || !dedicatedInspirationConsentOk) {
-          const clueId = makeInspirationId('restricted');
-          restrictedCandidateId = clueId;
-          const clue: InspirationCandidate = {
-            id: clueId,
-            stableRepoId: null,
-            repoSubpath: '',
-            title: `${effectiveTitle}（待补正文）`,
-            author: '受限/离线线索',
-            category: cat,
-            resourceClass: 'design_principle',
-            adaptStatus: 'inspiration_only',
-            extractionBucket: 'ambiguous',
-            plainImprovementSummary: '当前处于仅本地模式或尚未确认联网说明，未自动抓取外部页面；已保留来源线索，可随时粘贴正文补充分析。',
-            targetSitePart: 'whole_site',
-            suitableFor: '手动粘贴正文或截图说明后提取设计建议。',
-            notSuitableFor: '未补充正文前不假装已读。',
-            stars: null,
-            language: null,
-            verifiedVersion: 'clue-v1',
-            availableUpdateVersion: null,
-            pendingUpdateBreakingNote: null,
-            licenseAndCost: {
-              codeLicense: 'unverified',
-              assetLicense: 'unverified',
-              commercialRedistributionStatus: 'unverified',
-              serviceCostStatus: 'unknown_cost',
-              exitAndMigrationCostNote: '仅保存线索记录。',
-            },
-            originKind: 'user_imported',
-            fetchStatus: 'restricted_needs_supplement',
-            restrictedBodyNote: '未联网抓取页面原文，请点击「补正文」粘贴关键内容。',
-            supplementedBodyText: null,
-            referenceAssetId: null,
-            referenceAssetExt: null,
-            referenceCropBox: null,
-            userNote: '',
-            bookmarked: true,
-            isPersonalBookmarkOnly: true,
-            principleRuleText: null,
-            suggestedStylePatch: null,
-            approvedToolAdapterId: null,
-            quarantinedCommands: [],
-            evidenceMentions: [
-              {
-                sourceTitle: effectiveTitle,
-                sourceOrigin: linkCandidate.slice(0, 280),
-                excerpt: '离线或未开启联网时保留的来源线索',
-                recordedAt: iso,
-              },
-            ],
-            reversibleScopeNote: '仅线索记录。',
-            checkedAt: iso,
-          };
-          await this.updateLibrary(
-            (c) => ({ ...c, candidates: [...c.candidates, clue].slice(-400), updatedAt: iso }),
-            'inspiration_save_offline_clue',
-            now,
-          );
-          if (!effectiveRawText) {
-            return {
-              view: await this.getView(cat, now),
-              addedIds: [clueId],
-              mergedDuplicateIds: [],
-              explicitIds: [],
-              ambiguousIds: [clueId],
-              extendedIds: [],
-              restrictedCandidateId,
-            };
-          }
-        } else {
-          const fetched = await fetchPublicInspirationPageSafely(linkCandidate, {
-            ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
-            ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
-          });
-          if (fetched.ok) {
-            effectiveTitle = opts.sourceTitle?.trim() || fetched.title;
-            effectiveRawText = [effectiveRawText, fetched.extractedText].filter(Boolean).join('\n\n');
-            effectiveOrigin = fetched.finalOrigin;
-          } else {
-            const clueId = makeInspirationId('restricted');
-            restrictedCandidateId = clueId;
-            const clue: InspirationCandidate = {
-              id: clueId,
-              stableRepoId: null,
-              repoSubpath: '',
-              title: `${effectiveTitle}（访问受限，可补正文）`,
-              author: '受限外部页面',
-              category: cat,
-              resourceClass: 'design_principle',
-              adaptStatus: 'inspiration_only',
-              extractionBucket: 'ambiguous',
-              plainImprovementSummary: fetched.restrictedReason,
-              targetSitePart: 'whole_site',
-              suitableFor: '点击「补正文」粘贴你看到的文字或上传截图备注，即可继续提取建议。',
-              notSuitableFor: '绝不读取本机浏览器 Cookie，也绝不假装已读受限正文。',
-              stars: null,
-              language: null,
-              verifiedVersion: 'clue-v1',
-              availableUpdateVersion: null,
-              pendingUpdateBreakingNote: null,
-              licenseAndCost: {
-                codeLicense: 'unverified',
-                assetLicense: 'unverified',
-                commercialRedistributionStatus: 'unverified',
-                serviceCostStatus: 'unknown_cost',
-                exitAndMigrationCostNote: '仅保留来源线索。',
-              },
-              originKind: 'user_imported',
-              fetchStatus: 'restricted_needs_supplement',
-              restrictedBodyNote: fetched.restrictedReason,
-              supplementedBodyText: null,
-              referenceAssetId: null,
-              referenceAssetExt: null,
-              referenceCropBox: null,
-              userNote: '',
-              bookmarked: true,
-              isPersonalBookmarkOnly: true,
-              principleRuleText: null,
-              suggestedStylePatch: null,
-              approvedToolAdapterId: null,
-              quarantinedCommands: [],
-              evidenceMentions: [
-                {
-                  sourceTitle: effectiveTitle,
-                  sourceOrigin: fetched.finalOrigin.slice(0, 280),
-                  excerpt: fetched.restrictedReason.slice(0, 240),
-                  recordedAt: iso,
-                },
-              ],
-              reversibleScopeNote: '仅保留线索记录。',
-              checkedAt: iso,
-            };
-            await this.updateLibrary(
-              (c) => ({ ...c, candidates: [...c.candidates, clue].slice(-400), updatedAt: iso }),
-              'inspiration_save_restricted_clue',
-              now,
-            );
-            if (!effectiveRawText) {
-              return {
-                view: await this.getView(cat, now),
-                addedIds: [clueId],
-                mergedDuplicateIds: [],
-                explicitIds: [],
-                ambiguousIds: [clueId],
-                extendedIds: [],
-                restrictedCandidateId,
-              };
-            }
-          }
-        }
-      }
+      const effectiveRawText = opts.rawText?.trim() ?? '';
+      const effectiveTitle = opts.sourceTitle?.trim() || '用户导入灵感资料';
+      const effectiveOrigin = 'user-paste://manual';
 
       if (!effectiveRawText) {
-        throw new Error('请粘贴文章段落、链接或设计说明文字后再提取。');
+        throw new Error('请粘贴文章段落、仓库标识或设计说明文字后再提取。');
+      }
+
+      if (
+        /^https?:\/\/[^\s]+$/i.test(effectiveRawText) &&
+        !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/i.test(effectiveRawText)
+      ) {
+        const clueId = makeInspirationId('restricted');
+        const clue: InspirationCandidate = {
+          id: clueId,
+          stableRepoId: null,
+          repoSubpath: '',
+          title: `${effectiveTitle}（待补正文）`,
+          author: '待补正文线索',
+          category: cat,
+          resourceClass: 'design_principle',
+          adaptStatus: 'inspiration_only',
+          extractionBucket: 'ambiguous',
+          plainImprovementSummary:
+            '安全边界保护：文本粘贴框仅执行纯本地提取，不向渲染层传入的外部网址直接发起联网请求；已保留线索，请点击「补正文」粘贴文字，或使用主进程剪贴板确认读取。',
+          targetSitePart: 'whole_site',
+          suitableFor: '手动粘贴正文或截图说明后提取设计建议。',
+          notSuitableFor: '未补充正文前不假装已读。',
+          stars: null,
+          language: null,
+          verifiedVersion: 'clue-v1',
+          availableUpdateVersion: null,
+          pendingUpdateBreakingNote: null,
+          licenseAndCost: {
+            codeLicense: 'unverified',
+            assetLicense: 'unverified',
+            commercialRedistributionStatus: 'unverified',
+            serviceCostStatus: 'unknown_cost',
+            exitAndMigrationCostNote: '仅保存本地线索记录。',
+          },
+          originKind: 'user_imported',
+          fetchStatus: 'restricted_needs_supplement',
+          restrictedBodyNote: '未自动联网抓取该网址，请点击「补正文」粘贴关键段落。',
+          supplementedBodyText: null,
+          referenceAssetId: null,
+          referenceAssetExt: null,
+          referenceCropBox: null,
+          userNote: '',
+          bookmarked: true,
+          isPersonalBookmarkOnly: true,
+          principleRuleText: null,
+          suggestedStylePatch: null,
+          approvedToolAdapterId: null,
+          quarantinedCommands: [],
+          evidenceMentions: [
+            {
+              sourceTitle: effectiveTitle,
+              sourceOrigin: effectiveRawText.slice(0, 280),
+              excerpt: '本地粘贴框保留的待补正文线索（零外部网络请求）',
+              recordedAt: iso,
+            },
+          ],
+          reversibleScopeNote: '仅线索记录。',
+          checkedAt: iso,
+        };
+        await this.updateLibrary(
+          (c) => ({ ...c, candidates: [...c.candidates, clue].slice(-400), updatedAt: iso }),
+          'inspiration_save_local_link_clue',
+          now,
+        );
+        return {
+          view: await this.getView(cat, now),
+          addedIds: [clueId],
+          mergedDuplicateIds: [],
+          explicitIds: [],
+          ambiguousIds: [clueId],
+          extendedIds: [],
+          restrictedCandidateId: clueId,
+        };
       }
 
       let extractedSummary!: ReturnType<typeof extractCandidatesFromPastedMaterial>;
@@ -761,9 +671,254 @@ export class GlobalInspirationStore {
         explicitIds: extractedSummary.explicitIds,
         ambiguousIds: extractedSummary.ambiguousIds,
         extendedIds: extractedSummary.extendedIds,
-        restrictedCandidateId,
+        restrictedCandidateId: null,
       };
     });
+  }
+
+  /**
+   * APP-16 / B04：仅限主进程内部调用（如系统剪贴板读取 + 主进程原生确认框，零渲染层 URL 参数穿越 preload）的受控公开网页读取。
+   */
+  async importPublicLinkFromMainProcess(
+    opts: {
+      linkUrl: string;
+      sourceTitle?: string;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{
+    view: GlobalInspirationView;
+    addedIds: string[];
+    mergedDuplicateIds: string[];
+    explicitIds: string[];
+    ambiguousIds: string[];
+    extendedIds: string[];
+    restrictedCandidateId: string | null;
+  }> {
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const iso = now.toISOString();
+    const linkCandidate = opts.linkUrl.trim();
+    if (!linkCandidate) {
+      throw new Error('未提供有效的公开网页链接。');
+    }
+
+    return this.gate.run(async () => {
+      const curLib = await this.readLibrary(now);
+      let effectiveTitle = opts.sourceTitle?.trim() || '主进程受控读取资料';
+      const disclosureOk = this.isDisclosureAccepted ? await this.isDisclosureAccepted() : true;
+      const dedicatedInspirationConsentOk =
+        curLib.onlineDiscoveryMode === 'consented_online' &&
+        Boolean(curLib.inspirationOnlineConsentAt);
+
+      if (!disclosureOk || !dedicatedInspirationConsentOk) {
+        const clueId = makeInspirationId('restricted');
+        const clue: InspirationCandidate = {
+          id: clueId,
+          stableRepoId: null,
+          repoSubpath: '',
+          title: `${effectiveTitle}（待补正文）`,
+          author: '受限/离线线索',
+          category: cat,
+          resourceClass: 'design_principle',
+          adaptStatus: 'inspiration_only',
+          extractionBucket: 'ambiguous',
+          plainImprovementSummary:
+            '当前处于仅本地模式或尚未开启灵感库专属联网授权，未发出任何外部请求；已保留来源线索，可随时粘贴正文补充分析。',
+          targetSitePart: 'whole_site',
+          suitableFor: '手动粘贴正文或截图说明后提取设计建议。',
+          notSuitableFor: '未补充正文前不假装已读。',
+          stars: null,
+          language: null,
+          verifiedVersion: 'clue-v1',
+          availableUpdateVersion: null,
+          pendingUpdateBreakingNote: null,
+          licenseAndCost: {
+            codeLicense: 'unverified',
+            assetLicense: 'unverified',
+            commercialRedistributionStatus: 'unverified',
+            serviceCostStatus: 'unknown_cost',
+            exitAndMigrationCostNote: '仅保存线索记录。',
+          },
+          originKind: 'user_imported',
+          fetchStatus: 'restricted_needs_supplement',
+          restrictedBodyNote: '未联网抓取页面原文，请点击「补正文」粘贴关键内容。',
+          supplementedBodyText: null,
+          referenceAssetId: null,
+          referenceAssetExt: null,
+          referenceCropBox: null,
+          userNote: '',
+          bookmarked: true,
+          isPersonalBookmarkOnly: true,
+          principleRuleText: null,
+          suggestedStylePatch: null,
+          approvedToolAdapterId: null,
+          quarantinedCommands: [],
+          evidenceMentions: [
+            {
+              sourceTitle: effectiveTitle,
+              sourceOrigin: linkCandidate.slice(0, 280),
+              excerpt: '离线或未开启灵感库联网授权时保留的来源线索',
+              recordedAt: iso,
+            },
+          ],
+          reversibleScopeNote: '仅线索记录。',
+          checkedAt: iso,
+        };
+        await this.updateLibrary(
+          (c) => ({ ...c, candidates: [...c.candidates, clue].slice(-400), updatedAt: iso }),
+          'inspiration_save_offline_clue',
+          now,
+        );
+        return {
+          view: await this.getView(cat, now),
+          addedIds: [clueId],
+          mergedDuplicateIds: [],
+          explicitIds: [],
+          ambiguousIds: [clueId],
+          extendedIds: [],
+          restrictedCandidateId: clueId,
+        };
+      }
+
+      const fetched = await fetchPublicInspirationPageSafely(linkCandidate, {
+        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+        ...(this.lookupFn ? { lookupFn: this.lookupFn } : {}),
+      });
+      if (!fetched.ok) {
+        const clueId = makeInspirationId('restricted');
+        const clue: InspirationCandidate = {
+          id: clueId,
+          stableRepoId: null,
+          repoSubpath: '',
+          title: `${effectiveTitle}（访问受限，可补正文）`,
+          author: '受限外部页面',
+          category: cat,
+          resourceClass: 'design_principle',
+          adaptStatus: 'inspiration_only',
+          extractionBucket: 'ambiguous',
+          plainImprovementSummary: fetched.restrictedReason,
+          targetSitePart: 'whole_site',
+          suitableFor: '点击「补正文」粘贴你看到的文字或上传截图备注，即可继续提取建议。',
+          notSuitableFor: '绝不读取本机浏览器 Cookie，也绝不假装已读受限正文。',
+          stars: null,
+          language: null,
+          verifiedVersion: 'clue-v1',
+          availableUpdateVersion: null,
+          pendingUpdateBreakingNote: null,
+          licenseAndCost: {
+            codeLicense: 'unverified',
+            assetLicense: 'unverified',
+            commercialRedistributionStatus: 'unverified',
+            serviceCostStatus: 'unknown_cost',
+            exitAndMigrationCostNote: '仅保留来源线索。',
+          },
+          originKind: 'user_imported',
+          fetchStatus: 'restricted_needs_supplement',
+          restrictedBodyNote: fetched.restrictedReason,
+          supplementedBodyText: null,
+          referenceAssetId: null,
+          referenceAssetExt: null,
+          referenceCropBox: null,
+          userNote: '',
+          bookmarked: true,
+          isPersonalBookmarkOnly: true,
+          principleRuleText: null,
+          suggestedStylePatch: null,
+          approvedToolAdapterId: null,
+          quarantinedCommands: [],
+          evidenceMentions: [
+            {
+              sourceTitle: effectiveTitle,
+              sourceOrigin: fetched.finalOrigin.slice(0, 280),
+              excerpt: fetched.restrictedReason.slice(0, 240),
+              recordedAt: iso,
+            },
+          ],
+          reversibleScopeNote: '仅保留线索记录。',
+          checkedAt: iso,
+        };
+        await this.updateLibrary(
+          (c) => ({ ...c, candidates: [...c.candidates, clue].slice(-400), updatedAt: iso }),
+          'inspiration_save_restricted_clue',
+          now,
+        );
+        return {
+          view: await this.getView(cat, now),
+          addedIds: [clueId],
+          mergedDuplicateIds: [],
+          explicitIds: [],
+          ambiguousIds: [clueId],
+          extendedIds: [],
+          restrictedCandidateId: clueId,
+        };
+      }
+
+      effectiveTitle = opts.sourceTitle?.trim() || fetched.title;
+      let extractedSummary!: ReturnType<typeof extractCandidatesFromPastedMaterial>;
+      await this.updateLibrary(
+        (c) => {
+          extractedSummary = extractCandidatesFromPastedMaterial({
+            sourceTitle: effectiveTitle,
+            sourceOrigin: fetched.finalOrigin,
+            rawText: fetched.extractedText,
+            category: cat,
+            existingCandidates: c.candidates,
+            now,
+          });
+          return {
+            ...c,
+            candidates: extractedSummary.mergedCandidates.slice(-400),
+            updatedAt: iso,
+          };
+        },
+        'inspiration_extract_public_link',
+        now,
+      );
+      return {
+        view: await this.getView(cat, now),
+        addedIds: extractedSummary.addedIds,
+        mergedDuplicateIds: extractedSummary.mergedDuplicateIds,
+        explicitIds: extractedSummary.explicitIds,
+        ambiguousIds: extractedSummary.ambiguousIds,
+        extendedIds: extractedSummary.extendedIds,
+        restrictedCandidateId: null,
+      };
+    });
+  }
+
+  async importApprovedClipboardLink(
+    opts: {
+      sourceTitle?: string;
+      category?: InspirationCategory;
+    },
+    now: Date = new Date(),
+  ): Promise<{
+    view: GlobalInspirationView;
+    cancelled: boolean;
+    addedIds?: string[];
+    mergedDuplicateIds?: string[];
+    explicitIds?: string[];
+    ambiguousIds?: string[];
+    extendedIds?: string[];
+    restrictedCandidateId?: string | null;
+  }> {
+    if (!this.readApprovedClipboardLink) {
+      throw new Error('当前运行环境未启用主进程剪贴板链接确认对话框。');
+    }
+    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const approvedHref = await this.readApprovedClipboardLink();
+    if (!approvedHref) {
+      return { view: await this.getView(cat, now), cancelled: true };
+    }
+    const res = await this.importPublicLinkFromMainProcess(
+      {
+        linkUrl: approvedHref,
+        ...(opts.sourceTitle ? { sourceTitle: opts.sourceTitle } : {}),
+        category: cat,
+      },
+      now,
+    );
+    return { ...res, cancelled: false };
   }
 
   /**
@@ -1100,14 +1255,10 @@ export class GlobalInspirationStore {
     restrictedCandidateId?: string | null;
     savedPreset?: CrossProjectStylePreset;
   }> {
-    if (!rawInput || typeof rawInput !== 'object') {
-      throw new Error('无效的灵感库操作指令。');
-    }
-    const obj = rawInput as Record<string, unknown>;
-    const action = typeof obj.action === 'string' ? obj.action : '';
-    const cat = InspirationCategorySchema.safeParse(obj.category).success
-      ? (obj.category as InspirationCategory)
-      : 'service_pricing';
+    // B04 / 6.1：运行时强制 .strict() 校验，拒绝任何未声明或已删除字段（如 publicLinkText / url / path）
+    const obj = InspirationGlobalMutationInputSchema.parse(rawInput);
+    const action = obj.action;
+    const cat = obj.category ?? 'service_pricing';
 
     switch (action) {
       case 'update_settings': {
@@ -1149,7 +1300,16 @@ export class GlobalInspirationStore {
             category: cat,
             ...(typeof obj.sourceTitle === 'string' ? { sourceTitle: obj.sourceTitle } : {}),
             ...(typeof obj.rawText === 'string' ? { rawText: obj.rawText } : {}),
-            ...(typeof obj.publicLinkText === 'string' ? { publicLinkText: obj.publicLinkText } : {}),
+          },
+          now,
+        );
+        return res;
+      }
+      case 'import_from_clipboard': {
+        const res = await this.importApprovedClipboardLink(
+          {
+            category: cat,
+            ...(typeof obj.sourceTitle === 'string' ? { sourceTitle: obj.sourceTitle } : {}),
           },
           now,
         );
@@ -2249,15 +2409,22 @@ export class ProjectInspirationStore {
         }
       }
 
+      const nextPinnedResources = [...pinnedMap.values()].slice(-40);
+      const maxExistingSeq = cur.trials.reduce((acc, t) => Math.max(acc, t.appliedSequence ?? 0), 0);
+      const nextApplySeq = Math.max(cur.applySequenceCounter ?? 0, maxExistingSeq) + 1;
+
       const nextTrials = cur.trials.map((t) =>
         t.id === trialId
           ? {
               ...t,
               beforeStyle: actualBeforeStyle,
               beforeLayoutVariant: actualBeforeLayout,
+              appliedSequence: nextApplySeq,
+              appliedAfterContentVersion: afterWs.record.contentVersion,
               appliedAfterStyle: structuredClone(afterWs.record.styleOverrides),
               appliedAfterLayoutVariant: afterWs.record.layoutVariant,
               beforePinnedResources: beforePinnedSnapshot,
+              appliedAfterPinnedResources: structuredClone(nextPinnedResources),
               status: 'applied' as const,
               decidedAt: iso,
             }
@@ -2268,8 +2435,9 @@ export class ProjectInspirationStore {
         stored.revision,
         {
           ...cur,
+          applySequenceCounter: nextApplySeq,
           trials: nextTrials,
-          pinnedResources: [...pinnedMap.values()].slice(-40),
+          pinnedResources: nextPinnedResources,
           updatedAt: iso,
         },
         'project_inspiration_apply_trial',
@@ -2281,7 +2449,7 @@ export class ProjectInspirationStore {
     });
   }
 
-  /** APP-19 / APP-20 / APP-22 / APP-27：一键撤销已应用的灵感试排，精确还原应用前的版式与样式 */
+  /** APP-19 / APP-20 / APP-22 / APP-27：一键撤销已应用的灵感试排，严格校验 LIFO 应用顺序、版式、样式与资源绑定 */
   async undoAppliedTrial(
     trialId: string,
     category: InspirationCategory = 'service_pricing',
@@ -2297,17 +2465,36 @@ export class ProjectInspirationStore {
         throw new Error('只有已应用的试排方案才能执行撤销还原。');
       }
 
-      // M02：核验当前项目样式与布局仍等于该次应用后的状态，防止跨过后续新修改乱序撤销覆盖用户新方案
+      // M02（机制级修复）：
+      // 1) 必须按实际应用顺序严格倒序撤销（trialId 必须是当前所有 status === 'applied' 方案中最后一次应用的方案）；
+      // 2) 必须同时校验当前版式、样式与已固定资源绑定集合（相同样式但绑定不同资源同样禁止乱序撤销）。
+      const activeApplied = cur.trials.filter((t) => t.status === 'applied');
+      const latestApplied = [...activeApplied].sort(
+        (a, b) => (a.appliedSequence ?? 0) - (b.appliedSequence ?? 0),
+      )[activeApplied.length - 1];
+      if (!latestApplied || latestApplied.id !== trialId) {
+        throw new Error(
+          '该次灵感应用之后又应用了新的试排方案；为防止误覆盖后续样式或丢失新固定的资源绑定，请先按倒序撤销最新一次应用。',
+        );
+      }
+
+      const canonicalPins = (pins: readonly PinnedResourceBinding[]) =>
+        JSON.stringify(
+          pins.map((p) => [p.candidateId, p.pinnedVersion, p.pinnedCodeLicense]),
+        );
+
       const currentWs = await this.siteContentStore.getWorkspace(now);
       if (
         (trial.appliedAfterLayoutVariant !== undefined &&
           currentWs.record.layoutVariant !== trial.appliedAfterLayoutVariant) ||
         (trial.appliedAfterStyle !== undefined &&
           JSON.stringify(currentWs.record.styleOverrides) !==
-            JSON.stringify(trial.appliedAfterStyle))
+            JSON.stringify(trial.appliedAfterStyle)) ||
+        (trial.appliedAfterPinnedResources !== undefined &&
+          canonicalPins(cur.pinnedResources) !== canonicalPins(trial.appliedAfterPinnedResources))
       ) {
         throw new Error(
-          '该次灵感应用之后站点版式或样式又发生了新的调整；为防止误覆盖你后续的修改，请先按倒序撤销最新一次应用，或在恢复面板按范围选择历史版本恢复。',
+          '该次灵感应用之后站点版式、样式或固定资源绑定又发生了新的调整；为防止误覆盖你后续的修改，请先按倒序撤销最新一次应用，或在恢复面板按范围选择历史版本恢复。',
         );
       }
 
@@ -2458,7 +2645,10 @@ export class ProjectInspirationStore {
   }
 
   /**
-   * APP-26：试升级已固定版本的灵感资源；若新版本许可变更、对比度退化或不兼容，自动回滚并保留原可用样式。
+   * APP-26 / M01：受控检查并试升级已固定版本的灵感资源。
+   * 严格区分四种真实状态：`no_update_available`（无新版本）、`rechecked_unchanged`（仅重新核验当前版本未变）、
+   * `update_detected_pending`（发现真实新版本待试排）、`succeeded` / `rolled_back_on_failure`（真实新版本升级成功或失败回退）。
+   * 绝不伪造 `-recheck` 版本号或将无更新宣告为升级成功。
    */
   async trialUpgradePinnedResource(
     opts: {
@@ -2467,17 +2657,25 @@ export class ProjectInspirationStore {
       newCodeLicense?: string;
       newStylePatch?: Partial<SiteStyleOverrides>;
       breakingChangeNote?: string | null;
+      mode?: 'upgrade_if_available' | 'detect_only' | 'recheck_only';
       category?: InspirationCategory;
     },
     now: Date = new Date(),
   ): Promise<{
     upgraded: boolean;
+    checkStatus:
+      | 'no_update_available'
+      | 'rechecked_unchanged'
+      | 'update_detected_pending'
+      | 'succeeded'
+      | 'rolled_back_on_failure';
     failureReason: string | null;
     binding: PinnedResourceBinding;
     view: ProjectInspirationView;
     contentWorkspace: SiteContentWorkspaceView;
   }> {
     const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const mode = opts.mode ?? 'upgrade_if_available';
     return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
       const cur = stored.value;
@@ -2487,12 +2685,79 @@ export class ProjectInspirationStore {
       }
       const globalLib = await this.globalStore.readLibrary(now);
       const cand = globalLib.candidates.find((c) => c.id === opts.candidateId) ?? null;
-      const resolvedNewVersion =
-        opts.newVersion?.trim() ||
-        cand?.availableUpdateVersion ||
-        (cand && cand.verifiedVersion !== existing.pinnedVersion
-          ? cand.verifiedVersion
-          : `${existing.pinnedVersion}-recheck`);
+
+      const explicitNew = opts.newVersion?.trim() || null;
+      const availableFromCand =
+        cand?.availableUpdateVersion?.trim() && cand.availableUpdateVersion.trim() !== existing.pinnedVersion
+          ? cand.availableUpdateVersion.trim()
+          : cand && cand.verifiedVersion !== existing.pinnedVersion
+            ? cand.verifiedVersion
+            : null;
+      const candidateTargetVersion =
+        explicitNew && explicitNew !== existing.pinnedVersion ? explicitNew : availableFromCand;
+
+      // 1) 仅重新核验当前已固定版本，或当前根本不存在任何新版本 → 绝不虚构 -recheck，upgraded 严格为 false，pinnedVersion 保持不变！
+      if (mode === 'recheck_only' || candidateTargetVersion === null) {
+        const statusTag = mode === 'recheck_only' ? 'rechecked_unchanged' : 'no_update_available';
+        const unchangedBinding: PinnedResourceBinding = {
+          ...existing,
+          lastUpgradeAttemptVersion: null,
+          lastUpgradeStatus: statusTag,
+          lastUpgradeFailureReason: null,
+        };
+        const saved = await this.commitLocked(
+          store,
+          stored.revision,
+          {
+            ...cur,
+            pinnedResources: cur.pinnedResources.map((p) =>
+              p.candidateId === opts.candidateId ? unchangedBinding : p,
+            ),
+            updatedAt: now.toISOString(),
+          },
+          `project_inspiration_${statusTag}`,
+        );
+        return {
+          upgraded: false,
+          checkStatus: statusTag,
+          failureReason: null,
+          binding: unchangedBinding,
+          view: await this.buildViewFromStored(saved, cat, now),
+          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+        };
+      }
+
+      // 2) 仅发现真实新版本但不自动应用（detect_only）
+      if (mode === 'detect_only') {
+        const detectedBinding: PinnedResourceBinding = {
+          ...existing,
+          lastUpgradeAttemptVersion: candidateTargetVersion,
+          lastUpgradeStatus: 'update_detected_pending',
+          lastUpgradeFailureReason: null,
+        };
+        const saved = await this.commitLocked(
+          store,
+          stored.revision,
+          {
+            ...cur,
+            pinnedResources: cur.pinnedResources.map((p) =>
+              p.candidateId === opts.candidateId ? detectedBinding : p,
+            ),
+            updatedAt: now.toISOString(),
+          },
+          'project_inspiration_update_detected',
+        );
+        return {
+          upgraded: false,
+          checkStatus: 'update_detected_pending',
+          failureReason: null,
+          binding: detectedBinding,
+          view: await this.buildViewFromStored(saved, cat, now),
+          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+        };
+      }
+
+      // 3) 存在真实新版本，执行兼容性、许可证、用色锁与手机端对比度试升级校验
       const resolvedLicense =
         opts.newCodeLicense?.trim() || cand?.licenseAndCost.codeLicense || existing.pinnedCodeLicense;
       const resolvedStylePatch = opts.newStylePatch ?? cand?.suggestedStylePatch ?? undefined;
@@ -2503,7 +2768,7 @@ export class ProjectInspirationStore {
 
       const evaluated = evaluatePinnedResourceUpgrade({
         binding: existing,
-        newVersion: resolvedNewVersion,
+        newVersion: candidateTargetVersion,
         newCodeLicense: resolvedLicense,
         ...(resolvedStylePatch ? { newStylePatch: resolvedStylePatch } : {}),
         breakingChangeNote: resolvedBreakingNote,
@@ -2531,6 +2796,7 @@ export class ProjectInspirationStore {
       );
       return {
         upgraded: evaluated.ok,
+        checkStatus: evaluated.ok ? 'succeeded' : 'rolled_back_on_failure',
         failureReason: evaluated.failureReason,
         binding: evaluated.updatedBinding,
         view: await this.buildViewFromStored(saved, cat, now),
@@ -2548,17 +2814,22 @@ export class ProjectInspirationStore {
     trials?: DigestTrialRecord[];
     fragment?: SerendipityFragment;
     savedPreset?: CrossProjectStylePreset;
-    upgradeOutcome?: { upgraded: boolean; failureReason: string | null };
+    upgradeOutcome?: {
+      upgraded: boolean;
+      checkStatus:
+        | 'no_update_available'
+        | 'rechecked_unchanged'
+        | 'update_detected_pending'
+        | 'succeeded'
+        | 'rolled_back_on_failure';
+      failureReason: string | null;
+    };
     contentWorkspace?: SiteContentWorkspaceView;
   }> {
-    if (!rawInput || typeof rawInput !== 'object') {
-      throw new Error('无效的项目灵感操作指令。');
-    }
-    const obj = rawInput as Record<string, unknown>;
-    const action = typeof obj.action === 'string' ? obj.action : '';
-    const cat = InspirationCategorySchema.safeParse(obj.category).success
-      ? (obj.category as InspirationCategory)
-      : 'service_pricing';
+    // B04 / 6.1：运行时强制 .strict() 校验，拒绝任何未声明或已删除字段（如 simulateIncompatibleBreakingChange）
+    const obj = InspirationProjectMutationInputSchema.parse(rawInput);
+    const action = obj.action;
+    const cat = obj.category ?? 'service_pricing';
 
     switch (action) {
       case 'set_field_locks': {
@@ -2756,6 +3027,8 @@ export class ProjectInspirationStore {
             ...(obj.newStylePatch && typeof obj.newStylePatch === 'object'
               ? { newStylePatch: obj.newStylePatch as Partial<SiteStyleOverrides> }
               : {}),
+            ...(obj.breakingChangeNote !== undefined ? { breakingChangeNote: obj.breakingChangeNote } : {}),
+            ...(obj.upgradeCheckMode ? { mode: obj.upgradeCheckMode } : {}),
             category: cat,
           },
           now,
@@ -2763,7 +3036,11 @@ export class ProjectInspirationStore {
         return {
           view: res.view,
           contentWorkspace: res.contentWorkspace,
-          upgradeOutcome: { upgraded: res.upgraded, failureReason: res.failureReason },
+          upgradeOutcome: {
+            upgraded: res.upgraded,
+            checkStatus: res.checkStatus,
+            failureReason: res.failureReason,
+          },
         };
       }
       default:

@@ -406,7 +406,16 @@ interface StudioApi {
     trials?: DigestTrialRecord[];
     fragment?: SerendipityFragment;
     savedPreset?: CrossProjectStylePreset;
-    upgradeOutcome?: { upgraded: boolean; failureReason: string | null };
+    upgradeOutcome?: {
+      upgraded: boolean;
+      checkStatus:
+        | 'no_update_available'
+        | 'rechecked_unchanged'
+        | 'update_detected_pending'
+        | 'succeeded'
+        | 'rolled_back_on_failure';
+      failureReason: string | null;
+    };
     contentWorkspace?: SiteContentWorkspaceView;
   }>;
   demoGetState(projectId: string): Promise<NoviceDemoStateView>;

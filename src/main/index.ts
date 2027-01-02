@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } from 'electron';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -171,6 +171,30 @@ function getGlobalInspirationStore(): GlobalInspirationStore {
           filters: [{ name: '参考截图（PNG / JPG / WebP / GIF）', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
         });
         return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+      },
+      readApprovedClipboardLink: async () => {
+        const clipText = String(await Promise.resolve(clipboard.readText())).trim();
+        if (!/^https:\/\/[^\s]+$/i.test(clipText)) {
+          throw new Error(
+            '系统剪贴板当前没有单个以 https:// 开头的公开网址。请先复制公开网页地址，或直接在下方粘贴文章正文。',
+          );
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(clipText);
+        } catch {
+          throw new Error('系统剪贴板中的网址格式无效。');
+        }
+        const confirmRes = await dialog.showMessageBox({
+          type: 'question',
+          buttons: ['取消', '确认读取该公开网页'],
+          defaultId: 1,
+          cancelId: 0,
+          title: '确认读取公开灵感网页',
+          message: `是否由主进程尝试公开只读访问以下网址？\n\n域名：${parsed.hostname}\n地址：${parsed.href.slice(0, 180)}`,
+          detail: '系统绝不会携带你的浏览器 Cookie 或登录态；若该网页受限或需登录，将自动保存为待补正文线索。',
+        });
+        return confirmRes.response === 1 ? parsed.href : null;
       },
     });
   }

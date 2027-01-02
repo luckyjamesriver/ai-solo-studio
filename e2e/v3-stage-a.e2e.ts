@@ -1952,20 +1952,34 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await session.page.getByTestId('demo-refresh-content-btn').click();
     await session.page.getByTestId('demo-notice').waitFor({ timeout: 20_000 });
 
-    // 9. 启动预览并纯 GUI 切换全部 4 个视口（320 / 390 / 768 / 1440）+ 独立详情页跳转
+    // 9. 启动预览并纯 GUI 切换全部 4 个视口（320 / 390 / 768 / 1440），逐一核验视口宽度与页面零横向溢出，再验证独立详情页跳转
     await session.page.getByTestId('demo-start-preview').click();
     await session.page.getByTestId('demo-preview-origin').waitFor({ timeout: 15_000 });
-    for (const vpBtn of [
-      'demo-viewport-320',
-      'demo-viewport-mobile',
-      'demo-viewport-768',
-      'demo-viewport-desktop',
-    ]) {
+    const guiFrame = session.page.frameLocator('[data-testid="demo-preview-iframe"]');
+    await guiFrame.locator('h1').first().waitFor({ timeout: 15_000 });
+    for (const [vpBtn, expectedMode, expectedMaxWidth] of [
+      ['demo-viewport-320', 'mobile_320', 320],
+      ['demo-viewport-mobile', 'mobile', 390],
+      ['demo-viewport-768', 'tablet_768', 768],
+      ['demo-viewport-desktop', 'desktop', 1440],
+    ] as const) {
       await session.page.getByTestId(vpBtn).click();
+      await expect
+        .poll(async () => await session.page.getByTestId('demo-preview-stage').getAttribute('data-viewport'))
+        .toBe(expectedMode);
+      const iframeBox = await session.page.getByTestId('demo-preview-iframe').boundingBox();
+      expect(iframeBox).not.toBeNull();
+      expect(iframeBox!.width).toBeGreaterThanOrEqual(Math.min(expectedMaxWidth - 2, 300));
+      expect(iframeBox!.width).toBeLessThanOrEqual(expectedMaxWidth + 2);
+      const overflowCheck = await guiFrame.locator('html').evaluate((el) => ({
+        clientWidth: el.clientWidth,
+        scrollWidth: el.scrollWidth,
+      }));
+      expect(overflowCheck.clientWidth).toBeGreaterThan(0);
+      expect(overflowCheck.scrollWidth).toBeLessThanOrEqual(overflowCheck.clientWidth + 1);
     }
     await session.page.getByTestId('demo-viewport-mobile').click();
     await session.page.getByTestId('demo-preview-iframe').scrollIntoViewIfNeeded();
-    const guiFrame = session.page.frameLocator('[data-testid="demo-preview-iframe"]');
     const guiDetailLink = guiFrame.locator('[data-detail-link="c41-std"]').first();
     await guiDetailLink.scrollIntoViewIfNeeded();
     await guiDetailLink.click();
@@ -1973,7 +1987,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(await guiFrame.locator('[data-testid="detail-price-badge"]').innerText()).toContain('38 元');
     await guiFrame.locator('[data-testid="detail-back-home"]').click();
 
-    // 10. 模拟用户在项目磁盘手改 index.html 并提交 Git，随后在纯 GUI 连续点击两次「刷新站点内容」（验证 B02 连续再生成绝不丢失手改！）
+    // 10. 模拟用户在项目磁盘手改 index.html 并提交 Git（校验退出码 0），随后在纯 GUI 连续点击两次「刷新站点内容」并绑定每次确定性完成序号（零固定 sleep）
     const diskIndexPath = path.join(blankProjectDir, 'index.html');
     const beforeManualHtml = fs.readFileSync(diskIndexPath, 'utf8');
     const afterManualHtml = beforeManualHtml.replace(
@@ -1982,16 +1996,29 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     );
     expect(afterManualHtml).not.toBe(beforeManualHtml);
     fs.writeFileSync(diskIndexPath, afterManualHtml, 'utf8');
-    spawnSync('git', ['add', 'index.html'], { cwd: blankProjectDir, shell: false });
-    spawnSync('git', ['-c', 'user.name=User', '-c', 'user.email=user@local', 'commit', '-m', 'manual hero edit'], {
-      cwd: blankProjectDir,
-      shell: false,
-    });
+    const gitAddRes = spawnSync('git', ['add', 'index.html'], { cwd: blankProjectDir, shell: false });
+    expect(gitAddRes.status).toBe(0);
+    const gitCommitRes = spawnSync(
+      'git',
+      ['-c', 'user.name=User', '-c', 'user.email=user@local', 'commit', '-m', 'manual hero edit'],
+      {
+        cwd: blankProjectDir,
+        shell: false,
+      },
+    );
+    expect(gitCommitRes.status).toBe(0);
 
+    const readRefreshSeq = async () =>
+      Number((await session.page.getByTestId('demo-preview-stage').getAttribute('data-refresh-seq')) ?? '0');
+
+    const seqBeforeRefresh1 = await readRefreshSeq();
     await session.page.getByTestId('demo-refresh-content-btn').click();
+    await expect.poll(readRefreshSeq, { timeout: 20_000 }).toBeGreaterThan(seqBeforeRefresh1);
     await session.page.getByTestId('manual-conflicts-panel').waitFor({ timeout: 20_000 });
+
+    const seqBeforeRefresh2 = await readRefreshSeq();
     await session.page.getByTestId('demo-refresh-content-btn').click();
-    await session.page.waitForTimeout(600);
+    await expect.poll(readRefreshSeq, { timeout: 20_000 }).toBeGreaterThan(seqBeforeRefresh2);
     expect(fs.readFileSync(diskIndexPath, 'utf8')).toContain('松风胶片冲扫社 · 手工暗房定制标题');
     expect(await session.page.getByTestId('manual-conflicts-panel').isVisible()).toBe(true);
 

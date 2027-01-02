@@ -367,9 +367,15 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
 
     await globalStore.updateSettings({ onlineDiscoveryMode: 'consented_online' });
 
-    // 1. 读取公开图文页（直接通过 rawText 传入单行公开链接，无需 preload URL 字段）+ 第二段含重复链接、同仓不同子目录、无许可反例、付费服务反例与命令行指示的盲测资料
-    const firstImport = await globalStore.importPastedMaterial({
-      rawText: 'https://public-notes.example.com/post-1',
+    // 1. 渲染层粘贴框传入裸网址时严格零外部请求（B04/6.1 零 URL 抓包边界），而主进程内部受控读取公开图文页（如剪贴板弹窗确认后）正常解析
+    const zeroFetchPaste = await globalStore.importPastedMaterial({
+      rawText: 'https://untrusted-renderer-input.example.com/probe',
+      category: 'editorial_notes',
+    });
+    expect(zeroFetchPaste.restrictedCandidateId).toBeTruthy();
+
+    const firstImport = await globalStore.importPublicLinkFromMainProcess({
+      linkUrl: 'https://public-notes.example.com/post-1',
       category: 'editorial_notes',
     });
     expect(firstImport.explicitIds.length).toBeGreaterThanOrEqual(1);
@@ -414,9 +420,9 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
     expect(noLicCard.quarantinedCommands.length).toBeGreaterThanOrEqual(2);
 
     // 2. 受限链接（403 登录墙）不假装已读，保留线索并支持“补正文”后成功提取
-    const restrictedImport = await globalStore.importPastedMaterial({
+    const restrictedImport = await globalStore.importPublicLinkFromMainProcess({
       sourceTitle: '受限专栏文章',
-      rawText: 'https://login-wall.example.com/member-post',
+      linkUrl: 'https://login-wall.example.com/member-post',
       category: 'editorial_notes',
     });
     expect(restrictedImport.restrictedCandidateId).toBeTruthy();

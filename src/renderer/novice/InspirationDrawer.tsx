@@ -100,10 +100,10 @@ export function InspirationDrawer({
   const [customTopNText, setCustomTopNText] = useState('10');
   const [languageFilter, setLanguageFilter] = useState('');
 
-  // 导入文章/混合链接/截图
+  // 导入文章/混合链接/截图（渲染层零 URL 字段输入）
   const [importTitle, setImportTitle] = useState('');
-  const [importLinkText, setImportLinkText] = useState('');
   const [importRawText, setImportRawText] = useState('');
+  const [cropDragOrigin, setCropDragOrigin] = useState<{ x: number; y: number } | null>(null);
   const [lastExtractionSummary, setLastExtractionSummary] = useState<{
     explicitCount: number;
     ambiguousCount: number;
@@ -250,19 +250,22 @@ export function InspirationDrawer({
   const refShotCandidates = (lib?.candidates ?? []).filter((c) => Boolean(c.referenceAssetId));
   const leaderboard = projectView ? projectView.popularLeaderboard : globalView?.popularLeaderboard ?? [];
 
-  const cropBoxFromPreset =
-    cropPreset === 'top_half'
-      ? { xRatio: 0, yRatio: 0, widthRatio: 1, heightRatio: 0.5 }
-      : cropPreset === 'bottom_half'
-        ? { xRatio: 0, yRatio: 0.5, widthRatio: 1, heightRatio: 0.5 }
-        : cropPreset === 'center'
-          ? { xRatio: 0.15, yRatio: 0.15, widthRatio: 0.7, heightRatio: 0.7 }
-          : {
-              xRatio: Math.max(0, Math.min(0.95, Number(customCrop.xRatio) || 0)),
-              yRatio: Math.max(0, Math.min(0.95, Number(customCrop.yRatio) || 0)),
-              widthRatio: Math.max(0.05, Math.min(1, Number(customCrop.widthRatio) || 0.5)),
-              heightRatio: Math.max(0.05, Math.min(1, Number(customCrop.heightRatio) || 0.5)),
-            };
+  const cropBoxFromPreset = (() => {
+    if (cropPreset === 'top_half') return { xRatio: 0, yRatio: 0, widthRatio: 1, heightRatio: 0.5 };
+    if (cropPreset === 'bottom_half') return { xRatio: 0, yRatio: 0.5, widthRatio: 1, heightRatio: 0.5 };
+    if (cropPreset === 'center') return { xRatio: 0.15, yRatio: 0.15, widthRatio: 0.7, heightRatio: 0.7 };
+    const x0 = Math.max(0, Math.min(0.99, Number.isFinite(Number(customCrop.xRatio)) ? Number(customCrop.xRatio) : 0));
+    const y0 = Math.max(0, Math.min(0.99, Number.isFinite(Number(customCrop.yRatio)) ? Number(customCrop.yRatio) : 0));
+    const wR = Math.max(
+      0.01,
+      Math.min(1 - x0, Number.isFinite(Number(customCrop.widthRatio)) ? Number(customCrop.widthRatio) : 0.5),
+    );
+    const hR = Math.max(
+      0.01,
+      Math.min(1 - y0, Number.isFinite(Number(customCrop.heightRatio)) ? Number(customCrop.heightRatio) : 0.5),
+    );
+    return { xRatio: x0, yRatio: y0, widthRatio: wR, heightRatio: hR };
+  })();
 
   const renderCandidateCard = (cand: InspirationCandidate, mode: 'leaderboard' | 'bookmark' | 'pending') => {
     const previewImg = globalView?.referenceImagePreviews[cand.id];
@@ -772,56 +775,61 @@ export function InspirationDrawer({
           </div>
         )}
 
-        {/* 2. 我的收藏与主动导入（支持粘贴文章、混合链接、上传参考截图） */}
+        {/* 2. 我的收藏与主动导入（支持粘贴文章正文、主进程剪贴板受控读取、上传参考截图） */}
         {activeTab === 'bookmarks' && (
           <div role="tabpanel" className="stack-tight" data-testid="insp-panel-bookmarks">
             <div className="box stack-tight" style={{ background: 'var(--color-surface-subtle)' }}>
-              <strong>把文章、仓库链接或参考截图收进来（不止收藏网址，自动分栏提取设计建议）</strong>
+              <strong>把文章正文、仓库说明或参考截图收进来（不止收藏，自动分栏提取设计建议）</strong>
               <div className="row" style={{ flexWrap: 'wrap' }}>
                 <input
                   type="text"
-                  style={{ flex: 1, minWidth: '180px' }}
+                  style={{ flex: 1, minWidth: '220px' }}
                   data-testid="insp-import-title"
                   value={importTitle}
                   placeholder="给这份资料起个好记的名字（选填）"
                   onChange={(e) => setImportTitle(e.target.value)}
                 />
-                <input
-                  type="text"
-                  style={{ flex: 2, minWidth: '240px' }}
-                  data-testid="insp-import-link"
-                  value={importLinkText}
-                  placeholder="选填：粘贴单个公开仓库或公开图文页面链接"
-                  onChange={(e) => setImportLinkText(e.target.value)}
-                />
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid="insp-import-clipboard-btn"
+                  disabled={busy}
+                  onClick={() =>
+                    void runGlobalAction(
+                      {
+                        action: 'import_from_clipboard',
+                        sourceTitle: importTitle,
+                      },
+                      '已完成主进程剪贴板公开页面受控读取与入库。',
+                    )
+                  }
+                >
+                  从系统剪贴板读取公开网页（主进程确认）
+                </button>
               </div>
               <textarea
                 rows={4}
                 data-testid="insp-import-rawtext"
                 value={importRawText}
-                placeholder="粘贴推荐文章正文、多个仓库与子目录链接，或你自己的设计备注（附带的安装运行命令将被自动隔离不执行）…"
+                placeholder="粘贴推荐文章正文、多个仓库与子目录标识，或你自己的设计备注（附带的安装运行命令将被自动隔离不执行）…"
                 onChange={(e) => setImportRawText(e.target.value)}
               />
               <div className="row" style={{ flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   data-testid="insp-import-submit-btn"
-                  disabled={busy || (!importRawText.trim() && !importLinkText.trim())}
+                  disabled={busy || !importRawText.trim()}
                   onClick={async () => {
-                    const combinedText = [importLinkText.trim(), importRawText.trim()]
-                      .filter(Boolean)
-                      .join('\n');
                     const out = await runGlobalAction(
                       {
                         action: 'import_material',
                         sourceTitle: importTitle,
-                        rawText: combinedText,
+                        rawText: importRawText.trim(),
                       },
                       '已完成资料解析与去重入库。',
                     );
                     if (out) {
                       setImportRawText('');
-                      setImportLinkText('');
                     }
                   }}
                 >
@@ -1170,35 +1178,92 @@ export function InspirationDrawer({
                   </select>
                 </div>
                 {cropPreset === 'custom' && (
-                  <div className="row" style={{ flexWrap: 'wrap' }} data-testid="insp-custom-crop-inputs">
-                    {(
-                      [
-                        ['xRatio', '起点 X'],
-                        ['yRatio', '起点 Y'],
-                        ['widthRatio', '宽度 W'],
-                        ['heightRatio', '高度 H'],
-                      ] as const
-                    ).map(([field, labelText]) => (
-                      <label key={field} className="row" style={{ fontSize: '12px' }}>
-                        <span>{labelText}</span>
-                        <input
-                          type="number"
-                          min={field.includes('Ratio') && field.startsWith('x') || field.startsWith('y') ? 0 : 0.05}
-                          max={1}
-                          step={0.05}
-                          style={{ width: '68px' }}
-                          data-testid={`insp-crop-${field}`}
-                          value={customCrop[field]}
-                          onChange={(e) => {
-                            const num = Number(e.target.value);
-                            setCustomCrop((prev) => ({
-                              ...prev,
-                              [field]: Number.isFinite(num) ? num : prev[field],
-                            }));
+                  <div className="stack-tight">
+                    {selectedRefImageId && globalView?.referenceImagePreviews[selectedRefImageId] && (
+                      <div
+                        data-testid="insp-crop-drag-canvas"
+                        style={{
+                          position: 'relative',
+                          display: 'inline-block',
+                          maxWidth: '280px',
+                          cursor: 'crosshair',
+                          userSelect: 'none',
+                          border: '1px solid var(--color-border)',
+                        }}
+                        onMouseDown={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          if (rect.width <= 0 || rect.height <= 0) return;
+                          const rx = Math.max(0, Math.min(0.99, Number(((e.clientX - rect.left) / rect.width).toFixed(2))));
+                          const ry = Math.max(0, Math.min(0.99, Number(((e.clientY - rect.top) / rect.height).toFixed(2))));
+                          setCropDragOrigin({ x: rx, y: ry });
+                          setCustomCrop({ xRatio: rx, yRatio: ry, widthRatio: 0.01, heightRatio: 0.01 });
+                        }}
+                        onMouseMove={(e) => {
+                          if (!cropDragOrigin) return;
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          if (rect.width <= 0 || rect.height <= 0) return;
+                          const curX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                          const curY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                          const x0 = Math.min(0.99, Number(Math.min(cropDragOrigin.x, curX).toFixed(2)));
+                          const y0 = Math.min(0.99, Number(Math.min(cropDragOrigin.y, curY).toFixed(2)));
+                          const w0 = Math.max(0.01, Math.min(1 - x0, Number(Math.abs(curX - cropDragOrigin.x).toFixed(2))));
+                          const h0 = Math.max(0.01, Math.min(1 - y0, Number(Math.abs(curY - cropDragOrigin.y).toFixed(2))));
+                          setCustomCrop({ xRatio: x0, yRatio: y0, widthRatio: w0, heightRatio: h0 });
+                        }}
+                        onMouseUp={() => setCropDragOrigin(null)}
+                        onMouseLeave={() => setCropDragOrigin(null)}
+                      >
+                        <img
+                          src={globalView.referenceImagePreviews[selectedRefImageId]}
+                          alt="自由拖拽圈选参考截图区域"
+                          style={{ display: 'block', width: '100%', height: 'auto' }}
+                          draggable={false}
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            position: 'absolute',
+                            left: `${cropBoxFromPreset.xRatio * 100}%`,
+                            top: `${cropBoxFromPreset.yRatio * 100}%`,
+                            width: `${cropBoxFromPreset.widthRatio * 100}%`,
+                            height: `${cropBoxFromPreset.heightRatio * 100}%`,
+                            border: '2px solid var(--color-accent, #2f5c49)',
+                            background: 'rgba(47, 92, 73, 0.18)',
+                            pointerEvents: 'none',
                           }}
                         />
-                      </label>
-                    ))}
+                      </div>
+                    )}
+                    <div className="row" style={{ flexWrap: 'wrap' }} data-testid="insp-custom-crop-inputs">
+                      {(
+                        [
+                          ['xRatio', '起点 X'],
+                          ['yRatio', '起点 Y'],
+                          ['widthRatio', '宽度 W'],
+                          ['heightRatio', '高度 H'],
+                        ] as const
+                      ).map(([field, labelText]) => (
+                        <label key={field} className="row" style={{ fontSize: '12px' }}>
+                          <span>{labelText}</span>
+                          <input
+                            type="number"
+                            min={field.startsWith('x') || field.startsWith('y') ? 0 : 0.01}
+                            max={field.startsWith('x') || field.startsWith('y') ? 0.99 : 1}
+                            step={0.01}
+                            style={{ width: '72px' }}
+                            data-testid={`insp-crop-${field}`}
+                            value={customCrop[field]}
+                            onChange={(e) => {
+                              const num = Number(e.target.value);
+                              setCustomCrop((prev) => ({
+                                ...prev,
+                                [field]: Number.isFinite(num) ? num : prev[field],
+                              }));
+                            }}
+                          />
+                        </label>
+                      ))}
+                    </div>
                   </div>
                 )}
                 <button
@@ -1378,7 +1443,18 @@ export function InspirationDrawer({
                         <span className="tag warn">上次试升级已安全回退</span>
                       )}
                       {pin.lastUpgradeStatus === 'succeeded' && (
-                        <span className="tag ok">已通过试升级核验</span>
+                        <span className="tag ok">已升级至新版本</span>
+                      )}
+                      {pin.lastUpgradeStatus === 'no_update_available' && (
+                        <span className="tag">当前无新版本</span>
+                      )}
+                      {pin.lastUpgradeStatus === 'rechecked_unchanged' && (
+                        <span className="tag">已重新核验（版本未变）</span>
+                      )}
+                      {pin.lastUpgradeStatus === 'update_detected_pending' && (
+                        <span className="tag warn">
+                          发现新版本 {pin.lastUpgradeAttemptVersion ?? ''} 待试排
+                        </span>
                       )}
                     </div>
                     <button
@@ -1386,15 +1462,24 @@ export function InspirationDrawer({
                       className="secondary"
                       data-testid={`insp-trial-upgrade-btn-${pin.candidateId}`}
                       disabled={busy}
-                      onClick={() =>
-                        void runProjectAction(
-                          {
-                            action: 'trial_upgrade_pinned_resource',
-                            candidateId: pin.candidateId,
-                          },
-                          `已完成对「${pin.candidateId}」的受控试升级检查（如不兼容已自动保留原版本）。`,
-                        )
-                      }
+                      onClick={async () => {
+                        const res = await runProjectAction({
+                          action: 'trial_upgrade_pinned_resource',
+                          candidateId: pin.candidateId,
+                        });
+                        const status = res?.upgradeOutcome?.checkStatus;
+                        if (status === 'no_update_available') {
+                          setNotice(`「${pin.candidateId}」当前无可用新版本，继续保持固定版本 ${pin.pinnedVersion}。`);
+                        } else if (status === 'rechecked_unchanged') {
+                          setNotice(`「${pin.candidateId}」已重新核验通过，固定版本 ${pin.pinnedVersion} 保持不变。`);
+                        } else if (status === 'update_detected_pending') {
+                          setNotice(`「${pin.candidateId}」检测到新版本，尚未自动覆盖当前固定版本。`);
+                        } else if (status === 'succeeded') {
+                          setNotice(`「${pin.candidateId}」新版本已通过许可证与可读性核验并升级成功。`);
+                        } else if (status === 'rolled_back_on_failure') {
+                          setNotice(`「${pin.candidateId}」新版本不满足兼容或可读性要求，已自动回退保留原版本 ${pin.pinnedVersion}。`);
+                        }
+                      }}
                     >
                       检查并试升级版本
                     </button>
