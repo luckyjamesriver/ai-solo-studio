@@ -704,6 +704,8 @@ export function computeApprovedPublicManifest(record: SiteContentRecord): Approv
   const forbiddenOriginalAssetSha256s = new Set<string>();
 
   for (const asset of record.assets) {
+    // 全部格式（PNG / JPEG / WebP / GIF）均强制生成剥离隐私元数据的独立公开派生，任何原图 SHA-256 指纹严禁进入公开导出包
+    forbiddenOriginalAssetSha256s.add(asset.originalSha256);
     if (asset.publicApproved && referencedAssetIds.has(asset.id)) {
       publicAssets.push(asset);
       allowedRelativePaths.add(`assets/published/${asset.id}${asset.ext}`);
@@ -712,13 +714,6 @@ export function computeApprovedPublicManifest(record: SiteContentRecord): Approv
           allowedRelativePaths.add(`details/${h.linkedItemId}.html`);
         }
       }
-      // PNG / JPEG 公开派生始终带有独立标记且剥离隐私块，原图指纹绝对不得出现在公开包中
-      if (asset.format === 'png' || asset.format === 'jpeg') {
-        forbiddenOriginalAssetSha256s.add(asset.originalSha256);
-      }
-    } else {
-      // 未授权公开或仅被私有草稿引用的照片：任何格式的原图指纹均严禁出现在公开包中
-      forbiddenOriginalAssetSha256s.add(asset.originalSha256);
     }
   }
 

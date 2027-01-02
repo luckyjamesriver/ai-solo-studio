@@ -7,6 +7,7 @@ import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
 import * as G from '../git/git.js';
 import { withProjectWriteLock } from '../git/project-lock.js';
 import {
+  buildSanitizedPublicImageBuffer,
   materializePublishedAssetFile,
   readStoredOriginalAssetBuffer,
 } from '../persistence/project-assets.js';
@@ -1158,8 +1159,10 @@ export interface ScaffoldSiteOptions {
   confirmedConflictSignature?: string;
   /** V3 A2/A3 结构化经营内容记录（enabled === true 时启用双版式、类型化动作、比例定位热点与独立详情页渲染） */
   siteContent?: SiteContentRecord | null;
-  /** 上一次自动生成的首页 HTML（用于 APP-34 三方人工修改冲突比对） */
+  /** 上一次纯自动生成的首页 HTML 基线（不含用户手改混入值，用于 APP-34 / B02 三方冲突比对） */
   previousRenderedIndexHtml?: string | null;
+  /** 上一次由系统生成的受管文件 SHA-256 所有权清单（用于 B06 保护用户自建或手改的 styles.css / details / assets/published） */
+  previousGeneratedFileDigests?: Readonly<Record<string, string>> | null;
 }
 
 export interface ScaffoldSiteResult {
@@ -1177,6 +1180,7 @@ export interface ScaffoldSiteResult {
   writtenFiles: string[];
   appliedContentVersion?: number | null;
   renderedIndexHtml?: string;
+  generatedFileDigests?: Record<string, string>;
   detectedManualConflicts?: ManualEditConflict[];
 }
 
@@ -1312,20 +1316,92 @@ export async function scaffoldNoviceSite(
 
     const buildScript = renderBuildSiteScript();
     const testScript = renderTestSiteScript(opts.stage, loaded.template, contact.contactFormEnabled);
+    const prevDigests = opts.previousGeneratedFileDigests ?? null;
+    const nextGeneratedFileDigests: Record<string, string> = {};
+    const allDetectedConflicts: ManualEditConflict[] = v3Rendered ? [...v3Rendered.detectedConflicts] : [];
+    const priorConflictByKey = new Map(
+      (opts.siteContent?.manualConflicts ?? []).map((c) => [c.slotKey, c]),
+    );
+
+    const resolveProtectedFileToWrite = async (
+      relPath: string,
+      pureBytes: Buffer,
+      label: string,
+    ): Promise<Buffer> => {
+      const pureSha = sha256Hex(pureBytes);
+      if (!opts.preserveCustomizations || !prevDigests) {
+        nextGeneratedFileDigests[relPath] = pureSha;
+        return pureBytes;
+      }
+      const diskBytes = await readSafeBytes(realRoot, relPath);
+      if (diskBytes === null) {
+        nextGeneratedFileDigests[relPath] = pureSha;
+        return pureBytes;
+      }
+      const diskSha = sha256Hex(diskBytes);
+      const prevSha = prevDigests[relPath] ?? null;
+      if ((prevSha !== null && diskSha === prevSha) || diskSha === pureSha) {
+        nextGeneratedFileDigests[relPath] = pureSha;
+        return pureBytes;
+      }
+      const conflictKey = `file:${relPath}`;
+      const prior = priorConflictByKey.get(conflictKey);
+      const manualTag = `sha256:${diskSha}`;
+      const suggestedTag = `sha256:${pureSha}`;
+      const baseTag = prevSha ? `sha256:${prevSha}` : 'user_created_file';
+      const decision =
+        prior && prior.manualValue === manualTag && prior.suggestedValue === suggestedTag
+          ? prior.resolution
+          : 'pending';
+      if (decision === 'accept_suggested') {
+        nextGeneratedFileDigests[relPath] = pureSha;
+        allDetectedConflicts.push({
+          slotKey: conflictKey,
+          label,
+          baseValue: baseTag,
+          manualValue: manualTag,
+          suggestedValue: suggestedTag,
+          resolution: 'accept_suggested',
+        });
+        return pureBytes;
+      }
+      // 保护用户自建或手工修改的文件：保留磁盘原字节，且维持原生成基线摘要（若原本为用户自建则不登记为系统所有）
+      if (prevSha !== null) {
+        nextGeneratedFileDigests[relPath] = prevSha;
+      }
+      allDetectedConflicts.push({
+        slotKey: conflictKey,
+        label,
+        baseValue: baseTag,
+        manualValue: manualTag,
+        suggestedValue: suggestedTag,
+        resolution: decision,
+      });
+      return diskBytes;
+    };
+
+    const effectiveCssBuf = v3Rendered
+      ? await resolveProtectedFileToWrite('styles.css', Buffer.from(nextCss, 'utf8'), '样式文件手改保护 styles.css')
+      : Buffer.from(nextCss, 'utf8');
 
     const filesToWrite: [string, string | Buffer][] = [
       ['.gitignore', mergeGitignoreContent(existingGitignore)],
       ['LICENSE', renderLicenseFile(loaded.template)],
       ['package.json', renderPackageJson(siteName, existingPackage)],
       ['index.html', nextHtml],
-      ['styles.css', nextCss],
+      ['styles.css', effectiveCssBuf],
       ['app.js', nextAppJs],
       ['scripts/build-site.mjs', buildScript],
       ['scripts/test-site.mjs', testScript],
     ];
     if (v3Rendered) {
       for (const [detailRel, detailHtml] of Object.entries(v3Rendered.detailPages)) {
-        filesToWrite.push([detailRel, detailHtml]);
+        const safeBuf = await resolveProtectedFileToWrite(
+          detailRel,
+          Buffer.from(detailHtml, 'utf8'),
+          `详情页手改保护 ${detailRel}`,
+        );
+        filesToWrite.push([detailRel, safeBuf]);
       }
     }
 
@@ -1354,14 +1430,28 @@ export async function scaffoldNoviceSite(
           if (!origBuf) {
             throw new Error(`找不到已登记公开照片的原件文件（${asset.originalFilename} / ${asset.id}），请重新核对素材库。`);
           }
-          const mat = await materializePublishedAssetFile({
-            targetRoot: realTrial,
-            assetId: asset.id,
-            ext: asset.ext,
-            format: asset.format,
-            originalBuffer: origBuf,
-          });
-          materializedAssetRels.push(mat.publicRelPath);
+          const pubRel = `assets/published/${asset.id}${asset.ext}`;
+          const derivedBuf = buildSanitizedPublicImageBuffer(origBuf, asset.format);
+          const safeAssetBuf = await resolveProtectedFileToWrite(
+            pubRel,
+            derivedBuf,
+            `公开素材手改保护 ${pubRel}`,
+          );
+          if (safeAssetBuf === derivedBuf) {
+            const mat = await materializePublishedAssetFile({
+              targetRoot: realTrial,
+              assetId: asset.id,
+              ext: asset.ext,
+              format: asset.format,
+              originalBuffer: origBuf,
+            });
+            materializedAssetRels.push(mat.publicRelPath);
+          } else {
+            await writeWorktreeBinaryFile(path.join(realTrial, pubRel), safeAssetBuf, {
+              allowedRoots: [realTrial],
+            });
+            materializedAssetRels.push(pubRel);
+          }
         }
 
         const activeV3OwnedSet = new Set<string>([
@@ -1373,10 +1463,27 @@ export async function scaffoldNoviceSite(
             (prevRel.startsWith('details/') || prevRel.startsWith('assets/published/')) &&
             !activeV3OwnedSet.has(prevRel)
           ) {
-            await removeWorktreeFileIfPresent(path.join(realTrial, prevRel), {
-              allowedRoots: [realTrial],
-            });
-            removedStaleV3Rels.push(prevRel);
+            // B06：仅当存在系统历史生成指纹且磁盘文件与该生成指纹完全一致（证明确属系统生成且未经用户手改）时才自动清理
+            const prevOwnerSha = prevDigests?.[prevRel] ?? null;
+            const curBytes = await readSafeBytes(realRoot, prevRel);
+            const curSha = curBytes ? sha256Hex(curBytes) : null;
+            if (prevOwnerSha && curSha && curSha === prevOwnerSha) {
+              await removeWorktreeFileIfPresent(path.join(realTrial, prevRel), {
+                allowedRoots: [realTrial],
+              });
+              removedStaleV3Rels.push(prevRel);
+            } else if (prevOwnerSha && curSha && curSha !== prevOwnerSha) {
+              // 原本由系统生成但已被用户手工定制的旧详情页/素材：保留不删，保留基线摘要并提示冲突
+              nextGeneratedFileDigests[prevRel] = prevOwnerSha;
+              allDetectedConflicts.push({
+                slotKey: `file:${prevRel}`,
+                label: `过期受管文件已被手工修改，已保留不删：${prevRel}`,
+                baseValue: `sha256:${prevOwnerSha}`,
+                manualValue: `sha256:${curSha}`,
+                suggestedValue: 'remove_unreferenced_managed_file',
+                resolution: 'keep_manual',
+              });
+            }
           }
         }
       }
@@ -1437,8 +1544,9 @@ export async function scaffoldNoviceSite(
       changedFiles: commitRes.changedFiles,
       writtenFiles: [...filesToWrite.map(([rel]) => rel), ...materializedAssetRels],
       appliedContentVersion: v3Rendered ? opts.siteContent!.contentVersion : null,
-      renderedIndexHtml: nextHtml,
-      ...(v3Rendered ? { detectedManualConflicts: v3Rendered.detectedConflicts } : {}),
+      renderedIndexHtml: v3Rendered ? v3Rendered.pureGeneratedIndexHtml : nextHtml,
+      ...(v3Rendered ? { generatedFileDigests: nextGeneratedFileDigests } : {}),
+      ...(v3Rendered ? { detectedManualConflicts: allDetectedConflicts } : {}),
     };
   });
 }

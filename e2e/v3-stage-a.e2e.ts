@@ -692,10 +692,17 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       expect(m.priceVisible, `视口 ${vc.labelWidth}px 窄屏价格徽标必须完整可读`).toBe(true);
     }
 
-    // APP-31：在预览框内进入独立详情页 details/repair-01.html、等待全部图片解码完成并返回首页，核验零断图与 48 元价格
-    await previewFrame!.locator('[data-detail-link="repair-01"]').first().click();
-    await previewFrame!.waitForSelector('[data-testid="detail-price-badge"]', { timeout: 15_000 });
-    await previewFrame!.waitForFunction(
+    // APP-31：切回窄屏视口并将预览 iframe 滚入外层窗口可视区，在预览框内进入独立详情页 details/repair-01.html、等待全部图片解码完成并返回首页（兼容 1024x768 CI 屏幕）
+    await session2.page.getByTestId('demo-viewport-mobile').click();
+    const previewIframeEl = session2.page.getByTestId('demo-preview-iframe');
+    await previewIframeEl.scrollIntoViewIfNeeded();
+    const previewFrameLoc = session2.page.frameLocator('[data-testid="demo-preview-iframe"]');
+    const detailLinkLoc = previewFrameLoc.locator('[data-detail-link="repair-01"]').first();
+    await detailLinkLoc.scrollIntoViewIfNeeded();
+    await detailLinkLoc.click();
+    await previewFrameLoc.locator('[data-testid="detail-price-badge"]').waitFor({ timeout: 15_000 });
+    const activeDetailFrame = (await (await previewIframeEl.elementHandle())!.contentFrame())!;
+    await activeDetailFrame.waitForFunction(
       () => {
         const imgs = Array.from(document.querySelectorAll('img'));
         return imgs.length > 0 && imgs.every((img) => img.complete && img.naturalWidth > 0);
@@ -703,7 +710,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       undefined,
       { timeout: 10_000 },
     );
-    const detailFacts = await previewFrame!.evaluate(() => {
+    const detailFacts = await activeDetailFrame.evaluate(() => {
       const imgs = Array.from(document.querySelectorAll('img'));
       return {
         heading: document.querySelector('h1')?.textContent?.trim() ?? '',
@@ -717,8 +724,10 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(detailFacts.allImagesLoaded).toBe(true);
     expect(detailFacts.bodyText).not.toContain('AISS_PRIVATE_ONLY_61DQ');
 
-    await previewFrame!.locator('[data-testid="detail-back-home"]').click();
-    await previewFrame!.waitForSelector('[data-price-for="repair-01"]', { timeout: 15_000 });
+    const backHomeLoc = previewFrameLoc.locator('[data-testid="detail-back-home"]');
+    await backHomeLoc.scrollIntoViewIfNeeded();
+    await backHomeLoc.click();
+    await previewFrameLoc.locator('[data-price-for="repair-01"]').waitFor({ timeout: 15_000 });
 
     // APP-28 + APP-29 + APP-30 + APP-34：切换双版式、改按钮文字不改目标、替换热点底图触发复核并重新确认
     await stubOpenDialogPaths(session2.app, [heldReplacePath]);
@@ -1745,14 +1754,13 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         });
         const findings = p3.trial?.toolFindings ?? [];
 
-        // 升级失败自动回退保留旧样式可用（APP-26）
+        // 升级失败自动回退保留旧样式可用（APP-26 / M01：真实许可证不合规触发回退，无模拟标志）
         const upg = await s.inspirationMutateProject(pid, {
           action: 'trial_upgrade_pinned_resource',
           category: 'editorial_notes',
           candidateId: r14CandidateId,
-          newVersion: '2.0.0-broken',
+          newVersion: '2.0.0-unlicensed',
           newCodeLicense: 'unverified',
-          simulateIncompatibleBreakingChange: true,
         });
 
         // 删除喜好记录
@@ -1818,13 +1826,25 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     });
   });
 
-  it('纯 GUI 零绕行真实用户路径：新建空白项目 → 填三问 → 添加条目 → 点第 6 步勾选假设冻结 → 生成三级预览 → 双轨验收 → 体检并导出 ZIP（全程零 window.studio 脚本调用）', async () => {
+  it('纯 GUI 零绕行真实用户路径（非风筝/非茶器全新业务「松风胶片冲扫社」）：新建空白项目 → 填三问 → 导入照片与 CSV 校对 → 开启详情页 → 第 6 步冻结 → 三级预览与双布局/比例热点 → 四视口 → 连续两次再生成保留手改 → 双轨验收 → 导出脱敏 ZIP（全程零 window.studio 脚本调用）', async () => {
     const userData = mkTmp('userdata-pure-gui');
     const workspaceBase = mkTmp('projects-pure-gui');
+    const extPhotoDir = mkTmp('photos-pure-gui');
     const exportDir = mkTmp('exports-pure-gui');
-    const blankProjectDir = path.join(workspaceBase, 'pure-gui-tea-site');
+    const blankProjectDir = path.join(workspaceBase, 'pure-gui-film-lab');
     fs.mkdirSync(blankProjectDir, { recursive: true });
-    const exportedZipPath = path.join(exportDir, 'pure-gui-tea-site.zip');
+    const exportedZipPath = path.join(exportDir, 'pure-gui-film-lab.zip');
+
+    const contactSheetBuf = makeGeometricPng(
+      480,
+      320,
+      [48, 62, 78],
+      [216, 224, 232],
+      'PRIVATE_FILM_SCANNER_SERIAL_4409',
+    );
+    const contactSheetOrigSha = crypto.createHash('sha256').update(contactSheetBuf).digest('hex');
+    const contactSheetPath = path.join(extPhotoDir, 'film-contact-sheet.png');
+    fs.writeFileSync(contactSheetPath, contactSheetBuf);
 
     const session = await launchStandaloneApp(userData);
     await dismissDisclosureWithoutConsent(session.page);
@@ -1836,26 +1856,58 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
 
     // 2. 展开内容面板，仅通过真实输入框填写「三问」并点击保存
     await session.page.getByTestId('content-manager-toggle').click();
-    await session.page.getByTestId('brief-site-title').fill('竹溪茶器修缮坊');
-    await session.page.getByTestId('brief-what-we-do').fill('提供手工锔瓷修缮与日常茶器养护指导。');
-    await session.page.getByTestId('brief-who-reads').fill('有心爱茶器磕碰需要修复的茶友与街坊');
-    await session.page.getByTestId('brief-desired-action').fill('先看修缮计价方式，再复制送修包装说明。');
-    await session.page.getByTestId('brief-arrival-note').fill('送修前请用气泡膜包好碎片原件。');
+    await session.page.getByTestId('brief-site-title').fill('松风胶片冲扫社');
+    await session.page.getByTestId('brief-what-we-do').fill('提供 135/120 胶片冲扫与手工银盐暗房放大。');
+    await session.page.getByTestId('brief-who-reads').fill('日常拍摄胶片的摄影爱好者与画册创作者');
+    await session.page.getByTestId('brief-desired-action').fill('先看清冲扫规格与价格，再复制寄片写单格式。');
+    await session.page.getByTestId('brief-arrival-note').fill('寄片提示：请在暗盒外贴上姓名缩写与期望扫描分辨率。');
     await session.page.getByTestId('brief-save-btn').click();
     await session.page.getByTestId('content-manager-notice').waitFor();
 
-    // 3. 切到「2. 内容与价目」标签页，纯表单填写并点击「添加条目」
-    await session.page.getByTestId('content-tab-items').click();
-    await session.page.getByTestId('item-form-group').fill('锔钉修缮');
-    await session.page.getByTestId('item-form-title').fill('茶杯口沿银锔修复');
-    await session.page.getByTestId('item-form-price-kind').selectOption('amount');
-    await session.page.getByTestId('item-form-price-yuan').fill('65');
-    await session.page.getByTestId('item-form-summary').fill('含无铅银钉固定与天然大漆封口');
-    await session.page.getByTestId('item-form-save-btn').click();
-    await session.page.getByTestId('content-items-list').waitFor();
-    expect(await session.page.getByTestId('content-items-list').innerText()).toContain('¥65');
+    // 3. 纯 GUI 导入照片并点击「设为可点定位图」
+    await session.page.getByTestId('content-tab-assets').click();
+    await stubOpenDialogPaths(session.app, [contactSheetPath]);
+    await session.page.getByTestId('asset-import-btn').click();
+    await session.page.getByTestId('content-assets-grid').waitFor({ timeout: 15_000 });
+    await session.page.locator('[data-testid^="asset-showcase-btn-"]').first().click();
+    await session.page.getByTestId('content-manager-notice').waitFor();
 
-    // 4. 直接点击向导步进条「第 6 步」，逐一勾选关键假设复选框并点击「冻结需求规格」
+    // 4. 纯 GUI 切换到「4. 表格粘贴 / CSV 校对」，粘贴 CSV、逐行预览并点击「确认导入已核对行」
+    await session.page.getByTestId('content-tab-csv').click();
+    await session.page
+      .getByTestId('csv-textarea')
+      .fill(
+        [
+          'id,group,name,price_fen,note',
+          'c41-std,彩色冲扫,135彩负标准冲扫,3800,含无酸底片袋归档',
+          'bw-hand,黑白暗房,120黑白手工显影,5200,逐卷药液现配',
+        ].join('\n'),
+      );
+    await session.page.getByTestId('csv-preview-btn').click();
+    await session.page.getByTestId('csv-proofread-report').waitFor();
+    await session.page.getByTestId('csv-commit-btn').click();
+    await session.page.getByTestId('content-manager-notice').waitFor();
+
+    // 5. 纯 GUI 切回「2. 内容与价目」，编辑 c41-std 开启独立详情页并绑定刚导入的照片
+    await session.page.getByTestId('content-tab-items').click();
+    await session.page.getByTestId('item-edit-btn-c41-std').click();
+    await session.page
+      .getByTestId('item-form-body')
+      .fill('采用恒温 C-41 吊挂冲洗，扫描输出 16-bit TIFF 与直出预览双版本。');
+    const assetCheckbox = session.page
+      .locator('[data-testid="content-tabpanel-items"] input[type="checkbox"]')
+      .first();
+    if (!(await assetCheckbox.isChecked())) {
+      await assetCheckbox.click();
+    }
+    const detailToggle = session.page.getByTestId('item-form-detail-page');
+    if (!(await detailToggle.isChecked())) {
+      await detailToggle.click();
+    }
+    await session.page.getByTestId('item-form-save-btn').click();
+    await session.page.getByTestId('content-manager-notice').waitFor();
+
+    // 6. 直接点击向导步进条「第 6 步」，逐一勾选关键假设复选框并点击「冻结需求规格」
     await session.page.getByTestId('wizard-step-6').click();
     await session.page.getByTestId('plan-assumptions').waitFor();
     const assumptionBoxes = session.page.locator('[data-testid^="assumption-check-"]');
@@ -1873,7 +1925,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await freezeBtn.click();
     await session.page.getByTestId('plan-frozen-summary').waitFor({ timeout: 15_000 });
 
-    // 5. 点击「前往 Demo 工作台」，依次点击生成 Demo 1 → 推进 Demo 2 → 推进 Demo 3 → 启动预览
+    // 7. 点击「前往 Demo 工作台」，依次点击生成 Demo 1 → 推进 Demo 2 → 推进 Demo 3
     await session.page.getByTestId('plan-open-demo-studio').click();
     await session.page.getByTestId('novice-demo-page').waitFor({ timeout: 15_000 });
     await session.page.getByTestId('demo-bootstrap-btn').click();
@@ -1886,12 +1938,64 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await session.page.getByTestId('demo-advance-stage-btn').click();
     await session.page.getByTestId('demo-stage-max-badge').waitFor({ timeout: 20_000 });
 
+    // 8. 纯 GUI 展开可视化编辑面板：切换双版式为「先看内容」并在展示照片上点选添加比例热点标记
+    await session.page.getByTestId('visual-site-editor-toggle').click();
+    await session.page.getByTestId('layout-switch-content-first').click();
+    await session.page.getByTestId('visual-editor-notice').waitFor();
+    await session.page.getByTestId('hotspot-new-label-input').fill('底片齿孔编号区');
+    const canvas = session.page.getByTestId('hotspot-editor-canvas');
+    await canvas.scrollIntoViewIfNeeded();
+    await canvas.click({ position: { x: 80, y: 60 } });
+    await session.page.getByTestId('hotspot-draft-pin-1').waitFor();
+    await session.page.getByTestId('hotspot-save-all-btn').click();
+    await session.page.getByTestId('visual-editor-notice').waitFor();
+    await session.page.getByTestId('demo-refresh-content-btn').click();
+    await session.page.getByTestId('demo-notice').waitFor({ timeout: 20_000 });
+
+    // 9. 启动预览并纯 GUI 切换全部 4 个视口（320 / 390 / 768 / 1440）+ 独立详情页跳转
     await session.page.getByTestId('demo-start-preview').click();
     await session.page.getByTestId('demo-preview-origin').waitFor({ timeout: 15_000 });
-    await session.page.getByTestId('demo-viewport-320').click();
-    await session.page.getByTestId('demo-viewport-desktop').click();
+    for (const vpBtn of [
+      'demo-viewport-320',
+      'demo-viewport-mobile',
+      'demo-viewport-768',
+      'demo-viewport-desktop',
+    ]) {
+      await session.page.getByTestId(vpBtn).click();
+    }
+    await session.page.getByTestId('demo-viewport-mobile').click();
+    await session.page.getByTestId('demo-preview-iframe').scrollIntoViewIfNeeded();
+    const guiFrame = session.page.frameLocator('[data-testid="demo-preview-iframe"]');
+    const guiDetailLink = guiFrame.locator('[data-detail-link="c41-std"]').first();
+    await guiDetailLink.scrollIntoViewIfNeeded();
+    await guiDetailLink.click();
+    await guiFrame.locator('[data-testid="detail-price-badge"]').waitFor({ timeout: 15_000 });
+    expect(await guiFrame.locator('[data-testid="detail-price-badge"]').innerText()).toContain('38 元');
+    await guiFrame.locator('[data-testid="detail-back-home"]').click();
 
-    // 6. 点击「运行机器验收」并勾选用户业务体验 4 项，点击「进入发布准备（N4）」
+    // 10. 模拟用户在项目磁盘手改 index.html 并提交 Git，随后在纯 GUI 连续点击两次「刷新站点内容」（验证 B02 连续再生成绝不丢失手改！）
+    const diskIndexPath = path.join(blankProjectDir, 'index.html');
+    const beforeManualHtml = fs.readFileSync(diskIndexPath, 'utf8');
+    const afterManualHtml = beforeManualHtml.replace(
+      '<!-- __AISS_SLOT_START__:hero_title -->松风胶片冲扫社<!-- __AISS_SLOT_END__:hero_title -->',
+      '<!-- __AISS_SLOT_START__:hero_title -->松风胶片冲扫社 · 手工暗房定制标题<!-- __AISS_SLOT_END__:hero_title -->',
+    );
+    expect(afterManualHtml).not.toBe(beforeManualHtml);
+    fs.writeFileSync(diskIndexPath, afterManualHtml, 'utf8');
+    spawnSync('git', ['add', 'index.html'], { cwd: blankProjectDir, shell: false });
+    spawnSync('git', ['-c', 'user.name=User', '-c', 'user.email=user@local', 'commit', '-m', 'manual hero edit'], {
+      cwd: blankProjectDir,
+      shell: false,
+    });
+
+    await session.page.getByTestId('demo-refresh-content-btn').click();
+    await session.page.getByTestId('manual-conflicts-panel').waitFor({ timeout: 20_000 });
+    await session.page.getByTestId('demo-refresh-content-btn').click();
+    await session.page.waitForTimeout(600);
+    expect(fs.readFileSync(diskIndexPath, 'utf8')).toContain('松风胶片冲扫社 · 手工暗房定制标题');
+    expect(await session.page.getByTestId('manual-conflicts-panel').isVisible()).toBe(true);
+
+    // 11. 点击「运行机器验收」并勾选用户业务体验 4 项，点击「进入发布准备（N4）」
     await session.page.getByTestId('demo-run-machine-acceptance').click();
     await session.page.waitForFunction(
       () =>
@@ -1911,7 +2015,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await expect.poll(async () => await goPublishBtn.isEnabled(), { timeout: 10_000 }).toBe(true);
     await goPublishBtn.click();
 
-    // 7. 发布页点击「开始体检」，通过后点击「导出网站压缩包（ZIP）」并校验真实落盘 ZIP 内容
+    // 12. 发布页点击「开始体检」，通过后点击「导出网站压缩包（ZIP）」并核验脱敏图片、独立详情页、手改标题与 404.html
     await session.page.getByTestId('novice-publish-page').waitFor({ timeout: 15_000 });
     await session.page.getByTestId('publish-run-preflight').click();
     await session.page.waitForFunction(
@@ -1929,9 +2033,16 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(fs.existsSync(exportedZipPath)).toBe(true);
     const zipEntries = inspectDeterministicZip(fs.readFileSync(exportedZipPath));
     const indexHtml = zipEntries.find((e) => e.relativePath === 'index.html')?.content.toString('utf8') ?? '';
-    expect(indexHtml).toContain('竹溪茶器修缮坊');
-    expect(indexHtml).toContain('茶杯口沿银锔修复');
-    expect(indexHtml).toContain('65 元');
+    expect(indexHtml).toContain('松风胶片冲扫社 · 手工暗房定制标题');
+    expect(indexHtml).toContain('135彩负标准冲扫');
+    expect(indexHtml).toContain('38 元');
+    expect(indexHtml).toContain('底片齿孔编号区');
+    expect(zipEntries.some((e) => e.relativePath === 'details/c41-std.html')).toBe(true);
     expect(zipEntries.some((e) => e.relativePath === '404.html')).toBe(true);
+    for (const ent of zipEntries) {
+      const sha = crypto.createHash('sha256').update(ent.content).digest('hex');
+      expect(sha).not.toBe(contactSheetOrigSha);
+      expect(ent.content.toString('latin1')).not.toContain('PRIVATE_FILM_SCANNER_SERIAL_4409');
+    }
   });
 });

@@ -366,7 +366,9 @@ describe('安全基线（防回归）', () => {
     ]) {
       const body = new RegExp(`interface ${demoType} \\{([\\s\\S]*?)\\}`).exec(preload)?.[1] ?? '';
       expect(body.trim().length, `${demoType} 定义缺失`).toBeGreaterThan(0);
-      expect(body, `${demoType} 不得含任何路径或 url 字段`).not.toMatch(/path|dir|folder|file|cwd|url/i);
+      expect(body, `${demoType} 不得含任何路径、url 或外部链接字段`).not.toMatch(
+        /path|dir|folder|file|cwd|url|uri|href|(?:public|target|source|external)Link/i,
+      );
       expect(body, `${demoType} 不得含 apiKey / cipherB64 / getSecret / decrypt`).not.toMatch(
         /apiKey|api_key|cipherB64|getSecret|decrypt/i,
       );

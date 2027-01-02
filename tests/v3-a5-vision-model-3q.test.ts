@@ -5,15 +5,26 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { TaskPrefs } from '../src/core/app/prefs.js';
 import { TaskController } from '../src/core/app/task-controller.js';
+import { supportsVisionRecognition } from '../src/core/env/runtime-tiers.js';
 import { FakeExecutor } from '../src/core/executor/adapters/fake.js';
 import { callProviderModel } from '../src/core/executor/api/client.js';
 import * as G from '../src/core/git/git.js';
+import { computeApprovedPublicManifest } from '../src/core/novice/content-schema.js';
 import { SiteContentStore } from '../src/core/novice/content-store.js';
+import { DemoStore } from '../src/core/novice/demo-store.js';
+import { runApprovedResponsiveAuditTool } from '../src/core/novice/inspiration-engine.js';
 import {
   GlobalInspirationStore,
   ProjectInspirationStore,
 } from '../src/core/novice/inspiration-store.js';
+import { RequirementsStore } from '../src/core/novice/requirements-store.js';
 import { RecordStore } from '../src/core/persistence/index.js';
+import {
+  AssetValidationError,
+  buildSanitizedPublicImageBuffer,
+  inspectImageBuffer,
+  sampleImageRegionVisuals,
+} from '../src/core/persistence/project-assets.js';
 
 const tmpDirs: string[] = [];
 async function makeTmp(prefix: string): Promise<string> {
@@ -452,5 +463,304 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
     });
     const frozen = await ctrl.freezeRequirementSpec();
     expect(frozen.frozenVersion).toBe('v1.0');
+  });
+
+  it('Codex 独审回归探针（B01 / B03 / B05 / M08 / M09）：GIF 与 WebP 原图脱敏指纹隔离、禁外发照片阻断识图、拒绝哈希伪采样、Gemini 纯文本排除与备份原件完整性', async () => {
+    // B01：构造含私密注释的合法 GIF 与含 EXIF 块的合法 VP8X WebP
+    const secretGifComment = Buffer.from('SECRET_GIF_AUTHOR_8811', 'ascii');
+    const validGif = Buffer.concat([
+      Buffer.from('GIF89a', 'ascii'),
+      Buffer.from([0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00]), // 1x1 + GCT
+      Buffer.from([0xff, 0xff, 0xff, 0x00, 0x00, 0x00]),
+      Buffer.from([0x21, 0xfe, secretGifComment.length]),
+      secretGifComment,
+      Buffer.from([0x00]),
+      Buffer.from([0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00]),
+      Buffer.from([0x3b]),
+    ]);
+    const gifInfo = inspectImageBuffer(validGif);
+    expect(gifInfo.format).toBe('gif');
+    const sanitizedGif = buildSanitizedPublicImageBuffer(validGif, 'gif');
+    expect(inspectImageBuffer(sanitizedGif).sha256).not.toBe(gifInfo.sha256);
+    expect(sanitizedGif.toString('ascii')).not.toContain('SECRET_GIF_AUTHOR_8811');
+
+    // 构造合法 VP8X WebP（带 EXIF 隐私块）
+    const vp8xPayload = Buffer.alloc(10);
+    vp8xPayload[0] = 0x08; // EXIF bit set
+    vp8xPayload.writeUIntLE(15, 4, 3); // width 16
+    vp8xPayload.writeUIntLE(15, 7, 3); // height 16
+    const exifPayload = Buffer.from('PRIVATE_EXIF_GPS_9922!', 'ascii'); // 22 bytes
+    const mkChunk = (cc: string, data: Buffer) => {
+      const h = Buffer.alloc(8);
+      h.write(cc, 0, 'ascii');
+      h.writeUInt32LE(data.length, 4);
+      return Buffer.concat([h, data]);
+    };
+    const webpBody = Buffer.concat([
+      Buffer.from('WEBP', 'ascii'),
+      mkChunk('VP8X', vp8xPayload),
+      mkChunk('EXIF', exifPayload),
+    ]);
+    const riffHdr = Buffer.alloc(8);
+    riffHdr.write('RIFF', 0, 'ascii');
+    riffHdr.writeUInt32LE(webpBody.length, 4);
+    const validWebp = Buffer.concat([riffHdr, webpBody]);
+    const webpInfo = inspectImageBuffer(validWebp);
+    expect(webpInfo.format).toBe('webp');
+    const sanitizedWebp = buildSanitizedPublicImageBuffer(validWebp, 'webp');
+    expect(inspectImageBuffer(sanitizedWebp).sha256).not.toBe(webpInfo.sha256);
+    expect(sanitizedWebp.toString('ascii')).not.toContain('PRIVATE_EXIF_GPS_9922');
+
+    // 验证公开清单对所有格式（含已批准公开的 GIF 与 WebP）均将其原图 SHA-256 列入禁止外泄集合
+    const projDir = await makeTmp('proj-b01-b03');
+    const extDir = await makeTmp('ext-b01-b03');
+    const gifPath = path.join(extDir, 'anim.gif');
+    const privatePngPath = path.join(extDir, 'private-ref.png');
+    await fs.writeFile(gifPath, validGif);
+    await fs.writeFile(privatePngPath, makeValidPngBuffer(40, 40, [100, 120, 140]));
+
+    const store = await RecordStore.open(path.join(projDir, '.studio'));
+    let pickedFiles = [gifPath];
+    let visionCalls = 0;
+    const contentStore = new SiteContentStore({
+      projectId: 'proj-b01',
+      projectRoot: projDir,
+      getRecordStore: async () => store,
+      pickImageFiles: async () => pickedFiles,
+      invokeVisionModel: async () => {
+        visionCalls += 1;
+        return { modelLabel: 'Vision', rawJson: '{"candidates":[]}' };
+      },
+    });
+
+    const gifImp = await contentStore.executeMutation({
+      action: 'pick_and_import_images',
+      publicApproved: true,
+    });
+    const gifAsset = gifImp.workspace.record.assets[0]!;
+    await contentStore.upsertItem({
+      id: 'gif-item',
+      title: '动图演示项',
+      assetIds: [gifAsset.id],
+    });
+    const wsAfterGif = await contentStore.getWorkspace();
+    const manifest = computeApprovedPublicManifest(wsAfterGif.record);
+    expect(manifest.publicAssets.map((a) => a.id)).toContain(gifAsset.id);
+    expect(manifest.forbiddenOriginalAssetSha256s.has(gifAsset.originalSha256)).toBe(true);
+
+    // B03：仅本地参考（publicApproved: false）的照片主进程硬阻断发往云端识图模型
+    pickedFiles = [privatePngPath];
+    const privImp = await contentStore.executeMutation({
+      action: 'pick_and_import_images',
+      publicApproved: false,
+    });
+    const privAsset = privImp.workspace.record.assets.find((a) => !a.publicApproved)!;
+    await expect(
+      contentStore.executeMutation({ action: 'extract_vision_candidates', assetId: privAsset.id }),
+    ).rejects.toThrow(/仅本地参考（禁外发）/);
+    expect(visionCalls).toBe(0);
+
+    // B05：非 PNG 图片（如 GIF）执行局部像素采样时拒绝哈希伪造，诚实抛出 PIXEL_SAMPLING_UNSUPPORTED
+    expect(() =>
+      sampleImageRegionVisuals(validGif, { xRatio: 0, yRatio: 0, widthRatio: 1, heightRatio: 0.5 }),
+    ).toThrowError(AssetValidationError);
+    const pngSample = sampleImageRegionVisuals(makeValidPngBuffer(60, 40, [240, 240, 240]), {
+      xRatio: 0,
+      yRatio: 0,
+      widthRatio: 0.5,
+      heightRatio: 0.5,
+    });
+    expect(pngSample.sampledFormat).toBe('png');
+    expect(pngSample.sampledPixelCount).toBe(30 * 20);
+
+    // M08：Gemini 纯文本/embedding 模型不再误判为支持识图
+    expect(supportsVisionRecognition('gemini', 'text-only')).toBe(false);
+    expect(supportsVisionRecognition('gemini', 'text-embedding-004')).toBe(false);
+    expect(supportsVisionRecognition('gemini', 'gemini-2.5-flash')).toBe(true);
+
+    // M09：非空白目标项目默认拒绝被备份恢复静默覆盖
+    const backupZipPath = path.join(extDir, 'good-backup.zip');
+    await contentStore.exportSanitizedBackup(backupZipPath);
+    await expect(contentStore.restoreSanitizedBackup(backupZipPath)).rejects.toThrow(/防止误覆盖/);
+  });
+
+  it('Codex 独审回归探针（B02 / B06 / M02 / M03 / M04 / M05）：连续三次再生成不丢手改、自有详情页不误删、倒序撤销保护、this_time 不落盘与 @media 零误报', async () => {
+    const repo = await makeTmp('repo-b02-b06');
+    await G.initRepo(repo);
+    const store = await RecordStore.open(path.join(repo, '.studio'));
+    const reqStore = new RequirementsStore({ projectRoot: repo, getRecordStore: async () => store });
+    const contentStore = new SiteContentStore({
+      projectId: 'proj-b02',
+      projectRoot: repo,
+      getRecordStore: async () => store,
+    });
+    const demoStore = new DemoStore({
+      projectRoot: repo,
+      getRecordStore: async () => store,
+      createTask: async () => {
+        throw new Error('not needed');
+      },
+      getTask: async () => null,
+      getSandboxRunner: async () => undefined,
+      checkProjectBlockingReason: async () => null,
+      resolveRequirementFreezeState: () => reqStore.getFreezeSnapshot(),
+      peekSiteContent: () => contentStore.peekRecord(),
+      saveManualConflicts: (conflicts) => contentStore.setManualConflicts(conflicts).then(() => undefined),
+    });
+
+    await reqStore.saveDraftPatch({
+      step1: {
+        siteName: '松风摄影社',
+        oneLinePositioning: '黑白银盐与胶片冲扫',
+        coreGoals: ['作品展示'],
+        targetVisitors: '摄影爱好者',
+      },
+      step2: { visitorRoles: ['访客'], coreUserJourney: '查看冲扫价格', contactFormEnabled: false },
+      step3: { pages: ['首页'], mustHaveFeatures: ['冲扫价目'], outOfScope: ['支付'] },
+      step4: { visualStyle: '极简', templateId: 'astro-portfolio-minimal' },
+      step6: {
+        assumptions: [
+          { id: 'A1', statement: '纯静态', confirmed: true },
+          { id: 'A2', statement: 'ZIP 导出', confirmed: true },
+        ],
+      },
+    });
+    await reqStore.freezeSpec();
+
+    await contentStore.saveBriefQuestions({
+      siteTitle: '松风摄影社',
+      whatWeDo: '黑白银盐与胶片冲扫',
+    });
+    await contentStore.upsertItem({
+      id: 'c41-dev',
+      title: '135 彩负冲扫',
+      summary: '诺日士高清扫描',
+      body: '独立详情正文说明',
+      hasDetailPage: true,
+      price: { kind: 'amount', currency: 'CNY', amountMinor: 3800 },
+    });
+    await contentStore.upsertItem({
+      id: 'temp-auto',
+      title: '待自动回收详情项',
+      summary: '未手改的系统生成详情页',
+      body: '稍后删除此条目时系统应自动清理该未手改文件',
+      hasDetailPage: true,
+    });
+
+    // 首次生成站点
+    await demoStore.bootstrap({ stage: 'demo_1_visual' });
+    expect(await fs.readFile(path.join(repo, 'details', 'temp-auto.html'), 'utf8')).toContain('待自动回收详情项');
+
+    // 用户手工修改 index.html 的 hero_title 槽位、手工定制 details/c41-dev.html 并新增自有 details/user-own-story.html，然后提交进项目 Git
+    const origIndex = await fs.readFile(path.join(repo, 'index.html'), 'utf8');
+    const customIndex = origIndex.replace(
+      '<!-- __AISS_SLOT_START__:hero_title -->松风摄影社<!-- __AISS_SLOT_END__:hero_title -->',
+      '<!-- __AISS_SLOT_START__:hero_title -->松风银盐暗房（手工精修标题）<!-- __AISS_SLOT_END__:hero_title -->',
+    );
+    await fs.writeFile(path.join(repo, 'index.html'), customIndex, 'utf8');
+    await fs.writeFile(
+      path.join(repo, 'details', 'c41-dev.html'),
+      '<!doctype html><html lang="zh-CN"><body><h1>用户手工精修详情页</h1></body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(repo, 'details', 'user-own-story.html'),
+      '<!doctype html><html lang="zh-CN"><body><h1>用户自建独立暗房故事页</h1></body></html>',
+      'utf8',
+    );
+    await G.commitPaths(
+      repo,
+      ['index.html', 'details/c41-dev.html', 'details/user-own-story.html'],
+      'user: custom hero title, edited detail page, and own story page',
+    );
+
+    // 同时在内容库删除 temp-auto（测试未手改系统详情页可正常回收，而用户自建/手改详情页绝不误删或覆盖）
+    await contentStore.deleteItem('temp-auto');
+
+    // B02 + B06：连续执行第 1 次、第 2 次、第 3 次再生成！
+    await demoStore.bootstrap({ stage: 'demo_2_interactive' });
+    await demoStore.bootstrap({ stage: 'demo_3_candidate' });
+    await contentStore.saveBriefQuestions({ whatWeDo: '黑白银盐手工放大与胶片冲扫' });
+    await demoStore.bootstrap({ stage: 'demo_3_candidate' });
+
+    const after3GenIndex = await fs.readFile(path.join(repo, 'index.html'), 'utf8');
+    expect(after3GenIndex).toContain('松风银盐暗房（手工精修标题）');
+    const after3GenEditedDetail = await fs.readFile(path.join(repo, 'details', 'c41-dev.html'), 'utf8');
+    expect(after3GenEditedDetail).toContain('用户手工精修详情页');
+    const after3GenOwnPage = await fs.readFile(path.join(repo, 'details', 'user-own-story.html'), 'utf8');
+    expect(after3GenOwnPage).toContain('用户自建独立暗房故事页');
+    // 未手改且已删除条目的系统生成文件 temp-auto.html 被干净清理
+    await expect(fs.stat(path.join(repo, 'details', 'temp-auto.html'))).rejects.toThrow();
+    const wsConflicts = (await contentStore.getWorkspace()).record.manualConflicts;
+    expect(wsConflicts.some((c) => c.slotKey === 'hero_title')).toBe(true);
+
+    // M05：@media (min-width: 768px) 零误报，未声明颜色的 CSS 零虚假默认对比度归因
+    const mediaOnlyFindings = runApprovedResponsiveAuditTool({
+      'test.css': '@media (min-width: 768px) {\n  .a { display: flex; }\n}',
+    });
+    expect(mediaOnlyFindings).toEqual([]);
+
+    // M02 + M03 + M04：偏好 this_time 不落盘、all_projects 不重复加权、乱序撤销拦截、反驳无变化拦截
+    const globalDataDir = await makeTmp('global-m02');
+    const globalStore = new GlobalInspirationStore({ dataDir: globalDataDir });
+    let returnUnchangedOnRebuttal = true;
+    const inspStore = new ProjectInspirationStore({
+      projectId: 'proj-b02',
+      projectRoot: repo,
+      getRecordStore: async () => store,
+      globalStore,
+      siteContentStore: contentStore,
+      invokeTextModel: async () => ({
+        modelLabel: 'TestLLM',
+        rawJson: JSON.stringify({
+          summaryTitle: '固定参数方案',
+          spacingScale: returnUnchangedOnRebuttal ? 'compact' : 'airy',
+          headingHierarchy: 'bold_contrast',
+          cardImageRatio: '16:10',
+          motionIntensity: 'none',
+          layoutVariant: 'action_first',
+          customPalette: null,
+        }),
+      }),
+    });
+
+    const ephemeralView = await inspStore.savePreference({
+      dimension: 'spacing',
+      polarity: 'like',
+      userQuote: '仅本次看看留白',
+      scope: 'this_time',
+    });
+    expect(ephemeralView.projectRecord.projectPreferences).toHaveLength(0);
+
+    const allProjView = await inspStore.savePreference({
+      dimension: 'spacing',
+      polarity: 'like',
+      userQuote: '全局偏好舒展留白',
+      scope: 'all_projects',
+    });
+    expect(allProjView.projectRecord.projectPreferences).toHaveLength(0);
+    expect(allProjView.globalView.library.globalPreferences).toHaveLength(1);
+
+    // M04：反驳后模型若原样返回未改参数，严格拒绝冒充有效重排
+    const llm1 = await inspStore.runRealModelDesignDigest({
+      designMaterialText: '测试设计语料',
+    });
+    await expect(
+      inspStore.runRealModelDesignDigest({
+        rebuttalOfTrialId: llm1.trial.id,
+        userRebuttal: '不要紧凑，改成舒展留白',
+      }),
+    ).rejects.toThrow(/完全相同/);
+
+    // M02：应用试排 A -> 应用试排 B -> 乱序直接撤销 A 被拦截，不误覆盖 B；先撤销 B 再撤销 A 精确还原
+    const trialA = await inspStore.runPrincipleDigest({ principleText: '舒展留白 airy' });
+    await inspStore.applyTrialToSite(trialA.trial.id);
+    const trialB = await inspStore.runPrincipleDigest({ principleText: '紧凑一屏 compact' });
+    await inspStore.applyTrialToSite(trialB.trial.id);
+
+    await expect(inspStore.undoAppliedTrial(trialA.trial.id)).rejects.toThrow(/按倒序撤销/);
+    await inspStore.undoAppliedTrial(trialB.trial.id);
+    const restoredOrigin = await inspStore.undoAppliedTrial(trialA.trial.id);
+    expect(restoredOrigin.contentWorkspace.record.styleOverrides.spacingScale).toBe('balanced');
   });
 });

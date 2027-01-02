@@ -306,14 +306,17 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
       fetchFn: mockFetch,
     });
 
-    // 1. 未确认联网说明时：0 次网络调用，返回 local_only
+    // 1. 默认初始态即为仅本地库（local_only），即使一般披露已同意，未单独开启灵感库联网前也严格 0 次网络请求（B04）
     expect(buildPurposeDiscoveryQuery('service_pricing').githubQuery).toContain('pricing');
+    const initLib = await globalStore.readLibrary();
+    expect(initLib.onlineDiscoveryMode).toBe('local_only');
+    disclosureAccepted = true;
     const offlineView = await globalStore.discoverCategory({ category: 'service_pricing', topN: 3 });
     expect(networkCalls).toBe(0);
     expect(offlineView.latestQuerySnapshot?.completeness).toBe('local_only');
 
-    // 2. 确认联网后开启 usableOnly 请求前 3 名：第 1 页仅 2 个合规项，自动翻第 2 页补齐第 3 名！
-    disclosureAccepted = true;
+    // 2. 用户单独开启灵感库联网授权后请求前 3 名：第 1 页仅 2 个合规项，自动翻第 2 页补齐第 3 名！
+    await globalStore.updateSettings({ onlineDiscoveryMode: 'consented_online' });
     const t0 = new Date('2027-01-02T08:00:00.000Z');
     const onlineView = await globalStore.discoverCategory(
       { category: 'service_pricing', topN: 3, usableOnly: true },
@@ -362,9 +365,11 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
       }) as typeof fetch,
     });
 
-    // 1. 读取公开图文页 + 第二段含重复链接、同仓不同子目录、无许可反例、付费服务反例与命令行指示的盲测资料
+    await globalStore.updateSettings({ onlineDiscoveryMode: 'consented_online' });
+
+    // 1. 读取公开图文页（直接通过 rawText 传入单行公开链接，无需 preload URL 字段）+ 第二段含重复链接、同仓不同子目录、无许可反例、付费服务反例与命令行指示的盲测资料
     const firstImport = await globalStore.importPastedMaterial({
-      publicLinkText: 'https://public-notes.example.com/post-1',
+      rawText: 'https://public-notes.example.com/post-1',
       category: 'editorial_notes',
     });
     expect(firstImport.explicitIds.length).toBeGreaterThanOrEqual(1);
@@ -411,7 +416,7 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
     // 2. 受限链接（403 登录墙）不假装已读，保留线索并支持“补正文”后成功提取
     const restrictedImport = await globalStore.importPastedMaterial({
       sourceTitle: '受限专栏文章',
-      publicLinkText: 'https://login-wall.example.com/member-post',
+      rawText: 'https://login-wall.example.com/member-post',
       category: 'editorial_notes',
     });
     expect(restrictedImport.restrictedCandidateId).toBeTruthy();
@@ -567,7 +572,6 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
       candidateId: 'R14',
       newVersion: '2.0.0-broken',
       newCodeLicense: 'unverified',
-      simulateIncompatibleBreakingChange: true,
     });
     expect(upgradeFail.upgraded).toBe(false);
     expect(upgradeFail.binding.pinnedVersion).toBe('1.0.0');

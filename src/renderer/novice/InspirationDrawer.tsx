@@ -117,7 +117,8 @@ export function InspirationDrawer({
   // 试排与三条消化链路输入
   const [principleInput, setPrincipleInput] = useState('');
   const [selectedRefImageId, setSelectedRefImageId] = useState('');
-  const [cropPreset, setCropPreset] = useState<'top_half' | 'bottom_half' | 'center'>('top_half');
+  const [cropPreset, setCropPreset] = useState<'top_half' | 'bottom_half' | 'center' | 'custom'>('top_half');
+  const [customCrop, setCustomCrop] = useState({ xRatio: 0.1, yRatio: 0.1, widthRatio: 0.8, heightRatio: 0.6 });
   const [cropDimension, setCropDimension] = useState<'spacing' | 'palette'>('spacing');
   const [mixSpacingId, setMixSpacingId] = useState('');
   const [mixPaletteId, setMixPaletteId] = useState('');
@@ -254,7 +255,14 @@ export function InspirationDrawer({
       ? { xRatio: 0, yRatio: 0, widthRatio: 1, heightRatio: 0.5 }
       : cropPreset === 'bottom_half'
         ? { xRatio: 0, yRatio: 0.5, widthRatio: 1, heightRatio: 0.5 }
-        : { xRatio: 0.15, yRatio: 0.15, widthRatio: 0.7, heightRatio: 0.7 };
+        : cropPreset === 'center'
+          ? { xRatio: 0.15, yRatio: 0.15, widthRatio: 0.7, heightRatio: 0.7 }
+          : {
+              xRatio: Math.max(0, Math.min(0.95, Number(customCrop.xRatio) || 0)),
+              yRatio: Math.max(0, Math.min(0.95, Number(customCrop.yRatio) || 0)),
+              widthRatio: Math.max(0.05, Math.min(1, Number(customCrop.widthRatio) || 0.5)),
+              heightRatio: Math.max(0.05, Math.min(1, Number(customCrop.heightRatio) || 0.5)),
+            };
 
   const renderCandidateCard = (cand: InspirationCandidate, mode: 'leaderboard' | 'bookmark' | 'pending') => {
     const previewImg = globalView?.referenceImagePreviews[cand.id];
@@ -597,20 +605,29 @@ export function InspirationDrawer({
               <span>仅免费且许可已核实</span>
             </label>
 
-            <label className="row" style={{ cursor: 'pointer' }}>
+            <label
+              className="row"
+              style={{ cursor: 'pointer' }}
+              title="默认开启仅本地库模式（零网络请求）；取消勾选即单独授权灵感库向 GitHub 官方公开接口或你主动粘贴的公开 HTTPS 页面读取参考资料（不附带项目私有内容与浏览器 Cookie）"
+            >
               <input
                 type="checkbox"
                 data-testid="insp-local-only-toggle"
-                checked={lib?.onlineDiscoveryMode === 'local_only'}
+                checked={lib?.onlineDiscoveryMode !== 'consented_online'}
                 disabled={busy}
                 onChange={(e) =>
-                  void runGlobalAction({
-                    action: 'update_settings',
-                    onlineDiscoveryMode: e.target.checked ? 'local_only' : 'consented_online',
-                  })
+                  void runGlobalAction(
+                    {
+                      action: 'update_settings',
+                      onlineDiscoveryMode: e.target.checked ? 'local_only' : 'consented_online',
+                    },
+                    e.target.checked
+                      ? '已切换回「仅本地库模式」，不再发起任何公开检索或网页读取请求。'
+                      : '已开启灵感库公开检索授权：仅在你点击检索或导入公开 HTTPS 页面时向 GitHub 官方接口或该公开页面发起只读请求，不发送项目私有草稿或任何 Cookie。',
+                  )
                 }
               />
-              <span>仅使用本地库（不发网络查询）</span>
+              <span>仅使用本地库（默认开启；取消勾选即授权公开检索与公开页只读提取）</span>
             </label>
           </div>
 
@@ -791,12 +808,14 @@ export function InspirationDrawer({
                   data-testid="insp-import-submit-btn"
                   disabled={busy || (!importRawText.trim() && !importLinkText.trim())}
                   onClick={async () => {
+                    const combinedText = [importLinkText.trim(), importRawText.trim()]
+                      .filter(Boolean)
+                      .join('\n');
                     const out = await runGlobalAction(
                       {
                         action: 'import_material',
                         sourceTitle: importTitle,
-                        publicLinkText: importLinkText,
-                        rawText: importRawText,
+                        rawText: combinedText,
                       },
                       '已完成资料解析与去重入库。',
                     );
@@ -1132,11 +1151,14 @@ export function InspirationDrawer({
                   <select
                     data-testid="insp-crop-preset"
                     value={cropPreset}
-                    onChange={(e) => setCropPreset(e.target.value as 'top_half' | 'bottom_half' | 'center')}
+                    onChange={(e) =>
+                      setCropPreset(e.target.value as 'top_half' | 'bottom_half' | 'center' | 'custom')
+                    }
                   >
                     <option value="top_half">只圈选上半部分</option>
                     <option value="bottom_half">只圈选下半部分</option>
                     <option value="center">只圈选中心主体区</option>
+                    <option value="custom">自由指定任意矩形比例（0..1）</option>
                   </select>
                   <select
                     data-testid="insp-crop-dimension"
@@ -1147,6 +1169,38 @@ export function InspirationDrawer({
                     <option value="palette">只借鉴局部配色</option>
                   </select>
                 </div>
+                {cropPreset === 'custom' && (
+                  <div className="row" style={{ flexWrap: 'wrap' }} data-testid="insp-custom-crop-inputs">
+                    {(
+                      [
+                        ['xRatio', '起点 X'],
+                        ['yRatio', '起点 Y'],
+                        ['widthRatio', '宽度 W'],
+                        ['heightRatio', '高度 H'],
+                      ] as const
+                    ).map(([field, labelText]) => (
+                      <label key={field} className="row" style={{ fontSize: '12px' }}>
+                        <span>{labelText}</span>
+                        <input
+                          type="number"
+                          min={field.includes('Ratio') && field.startsWith('x') || field.startsWith('y') ? 0 : 0.05}
+                          max={1}
+                          step={0.05}
+                          style={{ width: '68px' }}
+                          data-testid={`insp-crop-${field}`}
+                          value={customCrop[field]}
+                          onChange={(e) => {
+                            const num = Number(e.target.value);
+                            setCustomCrop((prev) => ({
+                              ...prev,
+                              [field]: Number.isFinite(num) ? num : prev[field],
+                            }));
+                          }}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                )}
                 <button
                   type="button"
                   data-testid="insp-run-image-digest-btn"
@@ -1300,6 +1354,59 @@ export function InspirationDrawer({
                 </button>
               </div>
             </div>
+
+            {/* M01 / APP-26：已固定灵感版本清单与纯 GUI 受控试升级 */}
+            {projectView.projectRecord.pinnedResources.length > 0 && (
+              <div
+                className="box stack-tight"
+                data-testid="insp-pinned-resources-panel"
+                style={{ background: 'var(--color-surface-subtle)' }}
+              >
+                <strong>本项目已固定版本的灵感资源（不自动追新；点击试升级若许可或可读性不达标将自动回退）</strong>
+                {projectView.projectRecord.pinnedResources.map((pin) => (
+                  <div
+                    key={pin.candidateId}
+                    className="row sb"
+                    style={{ flexWrap: 'wrap' }}
+                    data-testid={`pinned-resource-row-${pin.candidateId}`}
+                  >
+                    <div className="row" style={{ flexWrap: 'wrap' }}>
+                      <code>{pin.candidateId}</code>
+                      <span className="tag ok">固定版本 {pin.pinnedVersion}</span>
+                      <span className="tag">许可 {pin.pinnedCodeLicense}</span>
+                      {pin.lastUpgradeStatus === 'rolled_back_on_failure' && (
+                        <span className="tag warn">上次试升级已安全回退</span>
+                      )}
+                      {pin.lastUpgradeStatus === 'succeeded' && (
+                        <span className="tag ok">已通过试升级核验</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary"
+                      data-testid={`insp-trial-upgrade-btn-${pin.candidateId}`}
+                      disabled={busy}
+                      onClick={() =>
+                        void runProjectAction(
+                          {
+                            action: 'trial_upgrade_pinned_resource',
+                            candidateId: pin.candidateId,
+                          },
+                          `已完成对「${pin.candidateId}」的受控试升级检查（如不兼容已自动保留原版本）。`,
+                        )
+                      }
+                    >
+                      检查并试升级版本
+                    </button>
+                    {pin.lastUpgradeFailureReason && (
+                      <p className="muted" style={{ margin: 0, width: '100%' }}>
+                        {pin.lastUpgradeFailureReason}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* 试排结果列表：前后差异、代价说明、工具行号结果、确认应用、撤销、保留意外收获 */}
             {[...projectView.projectRecord.trials]

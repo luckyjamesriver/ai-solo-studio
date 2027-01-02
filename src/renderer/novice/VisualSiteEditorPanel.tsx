@@ -9,6 +9,7 @@ import type {
 
 export interface VisualSiteEditorPanelProps {
   projectId: string;
+  refreshKey?: string;
   onChangedAndNeedsPreviewRefresh?: () => void;
 }
 
@@ -16,6 +17,7 @@ type ActionTargetKindOption = 'section' | 'detail_page' | 'copy_text' | 'map_sea
 
 export function VisualSiteEditorPanel({
   projectId,
+  refreshKey,
   onChangedAndNeedsPreviewRefresh,
 }: VisualSiteEditorPanelProps) {
   const canUseApi =
@@ -90,7 +92,7 @@ export function VisualSiteEditorPanel({
     if (expanded) {
       void loadWorkspace();
     }
-  }, [expanded, projectId, loadWorkspace]);
+  }, [expanded, projectId, refreshKey, loadWorkspace]);
 
   if (!canUseApi) {
     return null;
@@ -430,7 +432,7 @@ export function VisualSiteEditorPanel({
                       data-testid="cta-primary-map-input"
                       value={ctaMapQuery}
                       disabled={busy}
-                      placeholder="例如：柳林河岸风筝工坊"
+                      placeholder="例如：南山创意园 B 座 204"
                       onChange={(e) => setCtaMapQuery(e.target.value)}
                     />
                   </label>
@@ -476,7 +478,7 @@ export function VisualSiteEditorPanel({
                     type="text"
                     data-testid="hotspot-new-label-input"
                     value={newPinLabel}
-                    placeholder="下一次点选的部位名称（如：竹骨绑线位）"
+                    placeholder="下一次点选的部位名称（如：重点细节说明位）"
                     onChange={(e) => setNewPinLabel(e.target.value)}
                   />
                   <input

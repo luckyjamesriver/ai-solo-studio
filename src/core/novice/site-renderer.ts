@@ -22,6 +22,7 @@ export class SiteActionTargetBlockedError extends Error {
 
 export interface RenderedV3SiteArtifacts {
   indexHtml: string;
+  pureGeneratedIndexHtml: string;
   stylesCss: string;
   v3InteractiveScript: string;
   /** 相对路径（如 `details/repair-01.html`）-> HTML 文本 */
@@ -1375,13 +1376,16 @@ export function renderV3SiteArtifacts(opts: {
 </html>
 `;
 
-  // APP-34：三方手工编辑冲突检测与保护（默认保留人工修改，除非用户显式裁决 accept_suggested）
+  // APP-34（B02 根因修复）：严格分离「纯生成基线 pureGeneratedIndexHtml」与「合入人工保留槽位的磁盘输出 mergedIndexHtml」，
+  // 且冲突裁决必须同时匹配 (slotKey, manualValue, suggestedValue)，防止连续二次再生成误吞人工修改或沿用过期裁决。
+  const pureGeneratedIndexHtml = freshIndexHtml;
+  let mergedIndexHtml = freshIndexHtml;
   const detectedConflicts: ManualEditConflict[] = [];
   if (opts.previousRenderedIndexHtml && opts.currentDiskIndexHtml) {
     const prevSlots = extractManagedSlotsFromHtml(opts.previousRenderedIndexHtml);
     const diskSlots = extractManagedSlotsFromHtml(opts.currentDiskIndexHtml);
-    const freshSlots = extractManagedSlotsFromHtml(freshIndexHtml);
-    const priorResolutionMap = new Map(rec.manualConflicts.map((c) => [c.slotKey, c.resolution]));
+    const freshSlots = extractManagedSlotsFromHtml(pureGeneratedIndexHtml);
+    const priorConflictBySlot = new Map(rec.manualConflicts.map((c) => [c.slotKey, c]));
 
     for (const [slotKey, freshVal] of freshSlots) {
       const baseVal = prevSlots.get(slotKey);
@@ -1390,9 +1394,15 @@ export function renderV3SiteArtifacts(opts: {
       // 用户未手工改过此槽位，或手工值恰好等于新生成值 → 无冲突，正常更新
       if (manualVal === baseVal || manualVal === freshVal) continue;
 
-      const priorDecision = priorResolutionMap.get(slotKey) ?? 'pending';
+      const prior = priorConflictBySlot.get(slotKey);
+      const resolutionStillMatches =
+        prior !== undefined &&
+        prior.manualValue === manualVal &&
+        prior.suggestedValue === freshVal;
+      const priorDecision = resolutionStillMatches ? prior.resolution : 'pending';
+
       if (priorDecision === 'accept_suggested') {
-        // 用户明确选择采用新生成建议 → 使用 freshVal 并记录已裁决
+        // 用户针对当前具体三方版本明确选择采用新生成建议 → 磁盘写入 freshVal
         detectedConflicts.push({
           slotKey,
           label: `受管槽位 ${slotKey}`,
@@ -1402,8 +1412,8 @@ export function renderV3SiteArtifacts(opts: {
           resolution: 'accept_suggested',
         });
       } else {
-        // 默认保护：绝不覆盖人工手改内容！将 freshIndexHtml 中的该槽位替换回 manualVal，并上浮三方冲突供用户裁决
-        freshIndexHtml = replaceManagedSlotInHtml(freshIndexHtml, slotKey, manualVal);
+        // 默认保护：绝不覆盖人工手改内容！将磁盘输出中的该槽位替换回 manualVal，同时保持 pureGeneratedIndexHtml 纯净基线不混入人工值
+        mergedIndexHtml = replaceManagedSlotInHtml(mergedIndexHtml, slotKey, manualVal);
         detectedConflicts.push({
           slotKey,
           label: `受管槽位 ${slotKey}`,
@@ -1436,7 +1446,8 @@ export function renderV3SiteArtifacts(opts: {
   }
 
   return {
-    indexHtml: freshIndexHtml,
+    indexHtml: mergedIndexHtml,
+    pureGeneratedIndexHtml,
     stylesCss: `${opts.baseStylesCss}\n${renderV3StylesExtension(rec, opts.template)}`,
     v3InteractiveScript: renderV3InteractiveEnhancementScript(),
     detailPages,

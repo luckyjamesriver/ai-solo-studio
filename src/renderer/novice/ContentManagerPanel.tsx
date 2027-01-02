@@ -509,7 +509,7 @@ export function ContentManagerPanel({
                         data-testid="brief-site-title"
                         value={siteTitle}
                         disabled={busy}
-                        placeholder="例如：风筝修理间 / 云影手记"
+                        placeholder="例如：社区烘焙工坊 / 独立摄影作品集 / 读书手记"
                         onChange={(e) => setSiteTitle(e.target.value)}
                       />
                     </label>
@@ -531,7 +531,7 @@ export function ContentManagerPanel({
                         data-testid="brief-who-reads"
                         value={whoReads}
                         disabled={busy}
-                        placeholder="例如：周末放飞爱好者、家长与手作同好"
+                        placeholder="例如：附近街坊顾客、合作客户或读者朋友"
                         onChange={(e) => setWhoReads(e.target.value)}
                       />
                     </label>
@@ -672,7 +672,7 @@ export function ContentManagerPanel({
                           data-testid="item-form-id"
                           value={editingItemId}
                           disabled={busy}
-                          placeholder="如 repair-01"
+                          placeholder="如 item-01（留空自动生成）"
                           onChange={(e) => setEditingItemId(e.target.value)}
                         />
                       </label>
@@ -801,7 +801,7 @@ export function ContentManagerPanel({
                           type="text"
                           value={itemTagsText}
                           disabled={busy}
-                          placeholder="如：传统竹骨, 当天可取"
+                          placeholder="如：手工制作, 预约优先"
                           onChange={(e) => setItemTagsText(e.target.value)}
                         />
                       </label>
@@ -821,7 +821,7 @@ export function ContentManagerPanel({
                           type="text"
                           value={itemMapQuery}
                           disabled={busy}
-                          placeholder="如：柳林河岸风筝工坊"
+                          placeholder="如：南山创意园 B 座 204"
                           onChange={(e) => setItemMapQuery(e.target.value)}
                         />
                       </label>
@@ -1332,7 +1332,12 @@ export function ContentManagerPanel({
                                 type="button"
                                 className="secondary"
                                 data-testid={`asset-vision-extract-btn-${asset.id}`}
-                                disabled={busy}
+                                disabled={busy || !asset.publicApproved}
+                                title={
+                                  asset.publicApproved
+                                    ? '调用已连接多模态模型提取图片文字并进入人工核对表'
+                                    : '当前照片设为「仅本地参考（禁外发）」，已禁止向外部模型发送'
+                                }
                                 onClick={() =>
                                   void runMutation(
                                     { action: 'extract_vision_candidates', assetId: asset.id },
@@ -1340,7 +1345,7 @@ export function ContentManagerPanel({
                                   )
                                 }
                               >
-                                AI 识图提取并核对
+                                {asset.publicApproved ? 'AI 识图提取并核对' : '仅本地草稿（禁外发识图）'}
                               </button>
                               {pendingDeleteAssetId === asset.id ? (
                                 <button
@@ -1623,7 +1628,7 @@ export function ContentManagerPanel({
                     data-testid="csv-textarea"
                     value={csvText}
                     disabled={busy}
-                    placeholder={'id,group,name,price,note\nrepair-01,骨架,竹骨修整,4800,含试飞调平'}
+                    placeholder={'id,group,name,price,note\nitem-01,主营服务,标准项目套餐,4800,含基础说明'}
                     onChange={(e) => setCsvText(e.target.value)}
                   />
 

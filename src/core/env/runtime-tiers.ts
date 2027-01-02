@@ -139,14 +139,19 @@ export interface ProviderProfileBrief {
 export function supportsVisionRecognition(presetId: string, model?: string): boolean {
   const m = (model ?? '').trim().toLowerCase();
   if (presetId === 'deepseek') return false;
-  if (presetId === 'gemini') return true;
+  if (/(?:text-only|text-embedding|embedding|rerank|whisper|tts|moderation|aqa|imagen|veo|bison|gecko)/i.test(m)) {
+    return false;
+  }
+  if (presetId === 'gemini') {
+    return !m || /^gemini-(?:1\.5|2(?:\.\d+)?|3(?:\.\d+)?|pro-vision|flash|pro)/i.test(m);
+  }
   if (presetId === 'anthropic') {
     return !m || /claude-(?:3|4|5|sonnet|opus|haiku)/i.test(m);
   }
   if (presetId === 'openai') {
     return !m || /gpt-4o|gpt-4\.1|gpt-5|o1|o3|o4|omni|vision/i.test(m);
   }
-  return /(?:^|[-_/:])(?:vl|vision|4v|omni|pixtral|llava|minicpm-v|qwen-vl|qwen2\.5-vl|glm-4v|gemini|gpt-4o|gpt-5|claude-(?:3|4|5|sonnet|opus))(?:$|[-_/:.0-9])/i.test(
+  return /(?:^|[-_/:])(?:vl|vision|4v|omni|pixtral|llava|minicpm-v|qwen-vl|qwen2\.5-vl|glm-4v|gemini-(?:1\.5|2|3)|gpt-4o|gpt-5|claude-(?:3|4|5|sonnet|opus))(?:$|[-_/:.0-9])/i.test(
     m,
   );
 }

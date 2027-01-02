@@ -1467,6 +1467,7 @@ export const NoviceDemoRecordSchema = z
     appliedMdSha256: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
     appliedContentVersion: z.number().int().min(1).nullish(),
     lastRenderedIndexHtml: z.string().max(500_000).nullish(),
+    generatedFileDigests: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
     templateId: z.string().max(64).nullable(),
     siteName: z.string().max(200),
     contactFormEnabled: z.boolean(),

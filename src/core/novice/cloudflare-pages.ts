@@ -704,8 +704,8 @@ export class CloudflarePagesConfigStore {
         unavailableReason: null,
       };
     }
-    const vaultAvail = await this.vault.isAvailable();
     const hasToken = cfg.hasToken && Boolean(cfg.cipherB64);
+    const vaultAvail = hasToken ? await this.vault.isAvailable() : { ok: true as const };
     const configured = hasToken && Boolean(cfg.accountId) && Boolean(cfg.projectName);
     const available = configured && vaultAvail.ok;
     let unavailableReason: string | null = null;
@@ -726,13 +726,11 @@ export class CloudflarePagesConfigStore {
 
   /** 仅主进程与 PublishStore 内部按需即时解密凭证，严禁通过 IPC 返回渲染层。 */
   async getCredentials(projectNameOverride?: string): Promise<CloudflareCredentials> {
-    const [cfg, vaultAvail] = await Promise.all([
-      this.readStoredConfig(),
-      this.vault.isAvailable(),
-    ]);
+    const cfg = await this.readStoredConfig();
     if (!cfg || !cfg.hasToken || !cfg.cipherB64) {
       throw new Error('尚未配置 Cloudflare Pages 部署凭证，请先填写 Account ID、项目名与 API Token。');
     }
+    const vaultAvail = await this.vault.isAvailable();
     if (!vaultAvail.ok) {
       throw new Error(vaultAvail.reason ?? '当前系统安全加密存储（safeStorage）不可用，无法解密 Cloudflare API Token。');
     }

@@ -171,6 +171,19 @@ async function main() {
         path.join(oldHelperApp, 'Contents', 'MacOS', newHelperName),
       );
       const helperPlist = path.join(oldHelperApp, 'Contents', 'Info.plist');
+      const setExecRes = runChecked(
+        '/usr/libexec/PlistBuddy',
+        ['-c', `Set :CFBundleExecutable "${newHelperName}"`, helperPlist],
+        `Helper CFBundleExecutable(${newHelperName})`,
+        true,
+      );
+      if (setExecRes.status !== 0) {
+        runChecked(
+          '/usr/libexec/PlistBuddy',
+          ['-c', `Add :CFBundleExecutable string "${newHelperName}"`, helperPlist],
+          `Helper Add CFBundleExecutable(${newHelperName})`,
+        );
+      }
       runChecked(
         '/usr/libexec/PlistBuddy',
         ['-c', `Set :CFBundleName "${newHelperName}"`, helperPlist],
@@ -218,9 +231,16 @@ async function main() {
   }
   const appPayloadManifestSha256 = manifestHash.digest('hex');
 
+  const gitHeadRes = runChecked('/usr/bin/git', ['rev-parse', 'HEAD'], '读取 Git HEAD', true);
+  const gitTreeRes = runChecked('/usr/bin/git', ['rev-parse', 'HEAD^{tree}'], '读取 Git Tree', true);
+  const gitStatusRes = runChecked('/usr/bin/git', ['status', '--porcelain'], '读取 Git 工作区净度', true);
+
   const summary = {
     appName: 'AI Solo Studio',
     version: pkgJson.version,
+    gitHeadSha: gitHeadRes.status === 0 ? gitHeadRes.stdout.trim() : null,
+    gitTreeSha: gitTreeRes.status === 0 ? gitTreeRes.stdout.trim() : null,
+    gitWorktreeCleanAtBuild: gitStatusRes.status === 0 ? gitStatusRes.stdout.trim().length === 0 : null,
     appBundlePath,
     executablePath,
     executableSha256,

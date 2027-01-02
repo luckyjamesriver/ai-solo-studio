@@ -1508,6 +1508,11 @@ export class SiteContentStore {
         if (!asset) {
           throw new Error(`找不到待识图的照片素材：${input.assetId}`);
         }
+        if (!asset.publicApproved) {
+          throw new Error(
+            '该照片当前标记为「仅本地参考（禁外发）」，主进程已阻止将其发送给外部云端模型。如需云端识图，请先明确开启该照片的外发/公开授权，或改用本地表格与手动录入。',
+          );
+        }
         const buf = await readStoredOriginalAssetBuffer(this.projectRoot, asset.id, asset.ext);
         if (!buf) {
           throw new Error('找不到该照片的本地持久原件文件，请重新导入照片后再试。');
@@ -2508,9 +2513,30 @@ export class SiteContentStore {
       // 构建零凭证、零会话、零外部留言的纯净备份清单
       const sanitizedRecord: SiteContentRecord = {
         ...structuredClone(cur),
-        // 剥离模型调用记录中的任何外部对话元数据
+        // 剥离模型调用记录中的任何外部对话元数据与未核对待定识图批次
         proposals: [],
+        pendingVisionBatches: [],
       };
+
+      const assetEntries: { relativePath: string; content: Buffer }[] = [];
+      for (const asset of cur.assets) {
+        const buf = await readStoredOriginalAssetBuffer(this.projectRoot, asset.id, asset.ext);
+        if (!buf) {
+          throw new Error(
+            `备份中止：找不到素材「${asset.originalFilename}」（${asset.id}）的本地持久原件文件，系统拒绝导出残缺不全的备份包。`,
+          );
+        }
+        const inspected = inspectImageBuffer(buf);
+        if (inspected.sha256 !== asset.originalSha256) {
+          throw new Error(
+            `备份中止：素材「${asset.originalFilename}」（${asset.id}）原件 SHA-256 与记录不一致，已阻止导出损坏备份。`,
+          );
+        }
+        assetEntries.push({
+          relativePath: `originals/${asset.id}${asset.ext}`,
+          content: buf,
+        });
+      }
 
       const entries: { relativePath: string; content: Buffer }[] = [
         {
@@ -2530,17 +2556,8 @@ export class SiteContentStore {
             'utf8',
           ),
         },
+        ...assetEntries,
       ];
-
-      for (const asset of cur.assets) {
-        const buf = await readStoredOriginalAssetBuffer(this.projectRoot, asset.id, asset.ext);
-        if (buf) {
-          entries.push({
-            relativePath: `originals/${asset.id}${asset.ext}`,
-            content: buf,
-          });
-        }
-      }
 
       const zip = buildDeterministicZip(entries);
       await writeWorktreeBinaryFile(targetAbs, zip.buffer);
@@ -2559,6 +2576,7 @@ export class SiteContentStore {
   async restoreSanitizedBackup(
     sourceZipAbsOverride?: string,
     now: Date = new Date(),
+    opts: { allowOverwriteExisting?: boolean } = {},
   ): Promise<{ cancelled: boolean; restoredItemCount: number; restoredAssetCount: number; workspace: SiteContentWorkspaceView }> {
     let sourceAbs = sourceZipAbsOverride ?? null;
     if (!sourceAbs) {
@@ -2598,25 +2616,47 @@ export class SiteContentStore {
 
     return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
-      const iso = now.toISOString();
+      const cur = stored.value;
+      const isNonBlankTarget =
+        cur.enabled || cur.items.length > 0 || cur.assets.length > 0 || Boolean(cur.brief.siteTitle.trim());
+      if (isNonBlankTarget && opts.allowOverwriteExisting !== true) {
+        throw new Error(
+          '当前项目已包含经营资料或照片素材。为防止误覆盖既有项目，请先新建一个空白网站项目后再恢复备份包（或显式确认覆盖）。',
+        );
+      }
 
-      let restoredAssetCount = 0;
+      // 第一阶段：先完整校验全部引用素材原件齐备且 SHA-256 一致，杜绝半截恢复或悬空引用
+      const verifiedAssetsToPersist: Array<{ assetId: string; ext: MediaAssetRecord['ext']; buffer: Buffer }> = [];
       for (const asset of validatedContent.assets) {
-        const assetEntry = entries.find((e) => e.relativePath === `originals/${asset.id}${asset.ext}`);
-        if (!assetEntry) continue;
-        // 二次校验图片二进制头部与 SHA-256 指纹
+        const expectedRel = `originals/${asset.id}${asset.ext}`;
+        const assetEntry = entries.find((e) => e.relativePath === expectedRel);
+        if (!assetEntry) {
+          throw new Error(
+            `备份包不完整：缺少已登记素材原件 ${expectedRel}（${asset.originalFilename}），已拒绝恢复，目标项目未做任何改动。`,
+          );
+        }
         const inspected = inspectImageBuffer(assetEntry.content);
         if (inspected.sha256 !== asset.originalSha256) {
           throw new Error(`备份包中的素材 ${asset.id} SHA-256 校验不一致，已拒绝恢复。`);
         }
-        await persistOriginalAssetFile({
-          projectRoot: this.projectRoot,
+        verifiedAssetsToPersist.push({
           assetId: asset.id,
           ext: asset.ext,
           buffer: assetEntry.content,
         });
-        restoredAssetCount += 1;
       }
+
+      // 第二阶段：全部校验通过后再落盘原件与状态记录
+      const iso = now.toISOString();
+      for (const item of verifiedAssetsToPersist) {
+        await persistOriginalAssetFile({
+          projectRoot: this.projectRoot,
+          assetId: item.assetId,
+          ext: item.ext,
+          buffer: item.buffer,
+        });
+      }
+      const restoredAssetCount = verifiedAssetsToPersist.length;
 
       const prevSnap = makeSnapshotFromRecord(stored.value, '导入私有备份副本前', iso);
       const restoredRecord: SiteContentRecord = {
@@ -3011,7 +3051,9 @@ export class SiteContentStore {
         };
       }
       case 'restore_sanitized_backup': {
-        const res = await this.restoreSanitizedBackup(undefined, now);
+        const res = await this.restoreSanitizedBackup(undefined, now, {
+          allowOverwriteExisting: obj.allowOverwriteExisting === true,
+        });
         return {
           workspace: res.workspace,
           cancelled: res.cancelled,

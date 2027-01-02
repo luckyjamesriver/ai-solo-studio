@@ -25,7 +25,10 @@ export class AssetValidationError extends Error {
       | 'FILE_EMPTY'
       | 'FILE_TOO_LARGE'
       | 'CORRUPT_OR_UNSUPPORTED_IMAGE'
-      | 'WRITE_INTERRUPTED',
+      | 'WRITE_INTERRUPTED'
+      | 'SANITIZE_FAILED'
+      | 'UNSUPPORTED_PUBLIC_DERIVATIVE'
+      | 'PIXEL_SAMPLING_UNSUPPORTED',
     message: string,
   ) {
     super(message);
@@ -330,7 +333,131 @@ export function buildSanitizedPublicImageBuffer(original: Buffer, format: Suppor
     return Buffer.concat(outParts);
   }
 
-  return Buffer.from(original);
+  if (format === 'webp' && original.length >= 16 && original.subarray(0, 4).toString('ascii') === 'RIFF' && original.subarray(8, 12).toString('ascii') === 'WEBP') {
+    const keptChunks: Buffer[] = [];
+    let offset = 12;
+    const declaredEnd = Math.min(original.length, 8 + original.readUInt32LE(4));
+    while (offset + 8 <= declaredEnd) {
+      const fourCc = original.subarray(offset, offset + 4).toString('ascii');
+      const chunkLen = original.readUInt32LE(offset + 4);
+      const paddedLen = chunkLen + (chunkLen % 2);
+      if (offset + 8 + chunkLen > original.length) break;
+      // 剥离 EXIF、XMP 与旧 AISS 块，杜绝相机隐私元数据随公开包外泄
+      if (fourCc !== 'EXIF' && fourCc !== 'XMP ' && fourCc !== 'AISS') {
+        const chunkCopy = Buffer.from(original.subarray(offset, Math.min(original.length, offset + 8 + paddedLen)));
+        if (fourCc === 'VP8X' && chunkCopy.length >= 12) {
+          // 清除 VP8X flags 中的 EXIF (bit 3 = 0x08) 与 XMP (bit 2 = 0x04) 标志位
+          chunkCopy[8] = chunkCopy[8]! & ~0x0c;
+        }
+        if (chunkCopy.length < 8 + paddedLen) {
+          keptChunks.push(Buffer.concat([chunkCopy, Buffer.alloc(8 + paddedLen - chunkCopy.length)]));
+        } else {
+          keptChunks.push(chunkCopy);
+        }
+      }
+      offset += 8 + paddedLen;
+    }
+    const markerPayload = Buffer.from('AISS-Public-Asset!', 'ascii'); // 18 bytes (even)
+    const markerHeader = Buffer.alloc(8);
+    markerHeader.write('AISS', 0, 'ascii');
+    markerHeader.writeUInt32LE(markerPayload.length, 4);
+    keptChunks.push(markerHeader, markerPayload);
+
+    const bodyBuf = Buffer.concat([Buffer.from('WEBP', 'ascii'), ...keptChunks]);
+    const riffHeader = Buffer.alloc(8);
+    riffHeader.write('RIFF', 0, 'ascii');
+    riffHeader.writeUInt32LE(bodyBuf.length, 4);
+    const derivedWebp = Buffer.concat([riffHeader, bodyBuf]);
+    if (sha256Hex(derivedWebp) === sha256Hex(original)) {
+      throw new AssetValidationError('SANITIZE_FAILED', 'WebP 公开派生指纹未能与原件隔离，已拒绝公开。');
+    }
+    return derivedWebp;
+  }
+
+  if (
+    format === 'gif' &&
+    original.length >= 14 &&
+    (original.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+      original.subarray(0, 6).toString('ascii') === 'GIF89a')
+  ) {
+    const outParts: Buffer[] = [Buffer.from('GIF89a', 'ascii'), Buffer.from(original.subarray(6, 13))];
+    const packed = original[10]!;
+    let offset = 13;
+    if ((packed & 0x80) !== 0) {
+      const gctBytes = 3 * (1 << ((packed & 0x07) + 1));
+      if (offset + gctBytes <= original.length) {
+        outParts.push(Buffer.from(original.subarray(offset, offset + gctBytes)));
+        offset += gctBytes;
+      }
+    }
+
+    const skipSubBlocks = (pos: number): number => {
+      let cur = pos;
+      while (cur < original.length) {
+        const subLen = original[cur]!;
+        cur += 1;
+        if (subLen === 0) break;
+        cur += subLen;
+      }
+      return Math.min(cur, original.length);
+    };
+
+    while (offset < original.length) {
+      const introducer = original[offset]!;
+      if (introducer === 0x3b) {
+        break;
+      }
+      if (introducer === 0x21 && offset + 2 <= original.length) {
+        const label = original[offset + 1]!;
+        const blockEnd = skipSubBlocks(offset + 2);
+        // 剥离 GIF Comment Extension (0xFE) 及非动画循环的 Application Extension（如 XMP 隐私块）
+        let keepExt = label !== 0xfe;
+        if (label === 0xff) {
+          const appHeader = original.subarray(offset + 3, Math.min(original.length, offset + 14)).toString('ascii');
+          keepExt = appHeader === 'NETSCAPE2.0' || appHeader === 'ANIMEXTS1.0';
+        }
+        if (keepExt) {
+          outParts.push(Buffer.from(original.subarray(offset, blockEnd)));
+        }
+        offset = blockEnd;
+        continue;
+      }
+      if (introducer === 0x2c && offset + 10 <= original.length) {
+        const localPacked = original[offset + 9]!;
+        let cur = offset + 10;
+        if ((localPacked & 0x80) !== 0) {
+          cur += 3 * (1 << ((localPacked & 0x07) + 1));
+        }
+        if (cur < original.length) {
+          cur += 1; // LZW minimum code size
+          cur = skipSubBlocks(cur);
+        }
+        outParts.push(Buffer.from(original.subarray(offset, Math.min(original.length, cur))));
+        offset = cur;
+        continue;
+      }
+      // 未知尾随字节停止复制，避免夹带尾部私密注释
+      break;
+    }
+
+    const commentText = Buffer.from('AISS-Public-Asset', 'ascii');
+    const commentExt = Buffer.concat([
+      Buffer.from([0x21, 0xfe, commentText.length]),
+      commentText,
+      Buffer.from([0x00, 0x3b]),
+    ]);
+    outParts.push(commentExt);
+    const derivedGif = Buffer.concat(outParts);
+    if (sha256Hex(derivedGif) === sha256Hex(original)) {
+      throw new AssetValidationError('SANITIZE_FAILED', 'GIF 公开派生指纹未能与原件隔离，已拒绝公开。');
+    }
+    return derivedGif;
+  }
+
+  throw new AssetValidationError(
+    'UNSUPPORTED_PUBLIC_DERIVATIVE',
+    `不支持为该图片格式生成安全脱敏的公开派生副本（${format}），已拒绝直接外发原件。`,
+  );
 }
 
 export interface RegionVisualSample {
@@ -341,6 +468,9 @@ export interface RegionVisualSample {
   whitespaceRatio: number;
   mode: 'light' | 'dark';
   croppedAspectRatio: number;
+  sampledFormat: 'png';
+  sampledPixelCount: number;
+  cropPixelBounds: { x: number; y: number; width: number; height: number };
 }
 
 function rgbToHex(r: number, g: number, b: number): string {
@@ -378,6 +508,8 @@ export function sampleImageRegionVisuals(
     let offset = 8;
     let bitDepth = 8;
     let colorType = 2;
+    let interlace = 0;
+    let palette: Buffer | null = null;
     const idatChunks: Buffer[] = [];
     while (offset + 12 <= buf.length) {
       const len = buf.readUInt32BE(offset);
@@ -386,6 +518,9 @@ export function sampleImageRegionVisuals(
       if (type === 'IHDR') {
         bitDepth = data[8]!;
         colorType = data[9]!;
+        interlace = data[12] ?? 0;
+      } else if (type === 'PLTE') {
+        palette = data;
       } else if (type === 'IDAT') {
         idatChunks.push(data);
       } else if (type === 'IEND') {
@@ -394,121 +529,131 @@ export function sampleImageRegionVisuals(
       offset += 12 + len;
     }
 
-    if (bitDepth === 8 && (colorType === 2 || colorType === 6) && idatChunks.length > 0) {
-      try {
-        const bpp = colorType === 6 ? 4 : 3;
-        const raw = zlib.inflateSync(Buffer.concat(idatChunks));
-        const stride = info.width * bpp;
-        if (raw.length >= (stride + 1) * info.height) {
-          const recon = new Uint8Array(info.height * stride);
-          for (let y = 0; y < info.height; y++) {
-            const filter = raw[y * (stride + 1)]!;
-            const rowIn = y * (stride + 1) + 1;
-            const rowOut = y * stride;
-            const prevOut = (y - 1) * stride;
-            for (let i = 0; i < stride; i++) {
-              const x = raw[rowIn + i]!;
-              const a = i >= bpp ? recon[rowOut + i - bpp]! : 0;
-              const b = y > 0 ? recon[prevOut + i]! : 0;
-              const c = y > 0 && i >= bpp ? recon[prevOut + i - bpp]! : 0;
-              let val = x;
-              if (filter === 1) val = (x + a) & 0xff;
-              else if (filter === 2) val = (x + b) & 0xff;
-              else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
-              else if (filter === 4) val = (x + paethPredictor(a, b, c)) & 0xff;
-              recon[rowOut + i] = val;
-            }
-          }
-
-          const pxStart = Math.floor(x0 * info.width);
-          const pxEnd = Math.max(pxStart + 1, Math.min(info.width, Math.ceil((x0 + wR) * info.width)));
-          const pyStart = Math.floor(y0 * info.height);
-          const pyEnd = Math.max(pyStart + 1, Math.min(info.height, Math.ceil((y0 + hR) * info.height)));
-
-          const buckets = new Map<string, { count: number; r: number; g: number; b: number; sat: number; lum: number }>();
-          let totalPixels = 0;
-          let lumSum = 0;
-
-          for (let py = pyStart; py < pyEnd; py++) {
-            for (let px = pxStart; px < pxEnd; px++) {
-              const idx = py * stride + px * bpp;
-              const r = recon[idx]!;
-              const g = recon[idx + 1]!;
-              const b = recon[idx + 2]!;
-              const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-              const maxC = Math.max(r, g, b);
-              const minC = Math.min(r, g, b);
-              const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
-              const key = `${r >> 4}-${g >> 4}-${b >> 4}`;
-              const prev = buckets.get(key);
-              if (prev) {
-                prev.count += 1;
-                prev.r += r;
-                prev.g += g;
-                prev.b += b;
-              } else {
-                buckets.set(key, { count: 1, r, g, b, sat, lum });
-              }
-              totalPixels += 1;
-              lumSum += lum;
-            }
-          }
-
-          if (totalPixels > 0 && buckets.size > 0) {
-            const sorted = [...buckets.values()].sort((a, b) => b.count - a.count);
-            const topBg = sorted[0]!;
-            const bgR = topBg.r / topBg.count;
-            const bgG = topBg.g / topBg.count;
-            const bgB = topBg.b / topBg.count;
-            const dominantBgHex = rgbToHex(bgR, bgG, bgB);
-            const whitespaceRatio = Number((topBg.count / totalPixels).toFixed(2));
-            const lightnessRatio = Number((lumSum / totalPixels).toFixed(2));
-            const mode: 'light' | 'dark' = lightnessRatio >= 0.45 ? 'light' : 'dark';
-
-            const accentCandidate =
-              [...buckets.values()]
-                .filter((b) => b !== topBg)
-                .sort((a, b) => b.sat * Math.sqrt(b.count) - a.sat * Math.sqrt(a.count))[0] ?? topBg;
-            const dominantAccentHex =
-              accentCandidate === topBg
-                ? mode === 'light'
-                  ? '#2F5C49'
-                  : '#D4A373'
-                : rgbToHex(
-                    accentCandidate.r / accentCandidate.count,
-                    accentCandidate.g / accentCandidate.count,
-                    accentCandidate.b / accentCandidate.count,
-                  );
-            const dominantTextHex = mode === 'light' ? '#1F2328' : '#F9FAFB';
-
-            return {
-              dominantBgHex,
-              dominantAccentHex,
-              dominantTextHex,
-              lightnessRatio,
-              whitespaceRatio,
-              mode,
-              croppedAspectRatio,
-            };
+    const channelsByColorType: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+    const bpp = channelsByColorType[colorType];
+    if (interlace === 0 && bitDepth === 8 && bpp !== undefined && idatChunks.length > 0 && (colorType !== 3 || palette !== null)) {
+      const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+      const stride = info.width * bpp;
+      if (raw.length >= (stride + 1) * info.height) {
+        const recon = new Uint8Array(info.height * stride);
+        for (let y = 0; y < info.height; y++) {
+          const filter = raw[y * (stride + 1)]!;
+          const rowIn = y * (stride + 1) + 1;
+          const rowOut = y * stride;
+          const prevOut = (y - 1) * stride;
+          for (let i = 0; i < stride; i++) {
+            const x = raw[rowIn + i]!;
+            const a = i >= bpp ? recon[rowOut + i - bpp]! : 0;
+            const b = y > 0 ? recon[prevOut + i]! : 0;
+            const c = y > 0 && i >= bpp ? recon[prevOut + i - bpp]! : 0;
+            let val = x;
+            if (filter === 1) val = (x + a) & 0xff;
+            else if (filter === 2) val = (x + b) & 0xff;
+            else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
+            else if (filter === 4) val = (x + paethPredictor(a, b, c)) & 0xff;
+            recon[rowOut + i] = val;
           }
         }
-      } catch {
-        // 回退至下方确定性摘要估算
+
+        const pxStart = Math.floor(x0 * info.width);
+        const pxEnd = Math.max(pxStart + 1, Math.min(info.width, Math.ceil((x0 + wR) * info.width)));
+        const pyStart = Math.floor(y0 * info.height);
+        const pyEnd = Math.max(pyStart + 1, Math.min(info.height, Math.ceil((y0 + hR) * info.height)));
+
+        const buckets = new Map<string, { count: number; r: number; g: number; b: number; sat: number; lum: number }>();
+        let totalPixels = 0;
+        let lumSum = 0;
+
+        for (let py = pyStart; py < pyEnd; py++) {
+          for (let px = pxStart; px < pxEnd; px++) {
+            const idx = py * stride + px * bpp;
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            if (colorType === 0 || colorType === 4) {
+              r = g = b = recon[idx]!;
+            } else if (colorType === 3 && palette) {
+              const pIdx = recon[idx]! * 3;
+              r = palette[pIdx] ?? 0;
+              g = palette[pIdx + 1] ?? 0;
+              b = palette[pIdx + 2] ?? 0;
+            } else {
+              r = recon[idx]!;
+              g = recon[idx + 1]!;
+              b = recon[idx + 2]!;
+            }
+            const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+            const maxC = Math.max(r, g, b);
+            const minC = Math.min(r, g, b);
+            const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
+            const key = `${r >> 4}-${g >> 4}-${b >> 4}`;
+            const prev = buckets.get(key);
+            if (prev) {
+              prev.count += 1;
+              prev.r += r;
+              prev.g += g;
+              prev.b += b;
+            } else {
+              buckets.set(key, { count: 1, r, g, b, sat, lum });
+            }
+            totalPixels += 1;
+            lumSum += lum;
+          }
+        }
+
+        if (totalPixels > 0 && buckets.size > 0) {
+          const sorted = [...buckets.values()].sort((a, b) => b.count - a.count);
+          const topBg = sorted[0]!;
+          const bgR = topBg.r / topBg.count;
+          const bgG = topBg.g / topBg.count;
+          const bgB = topBg.b / topBg.count;
+          const dominantBgHex = rgbToHex(bgR, bgG, bgB);
+          const whitespaceRatio = Number((topBg.count / totalPixels).toFixed(2));
+          const lightnessRatio = Number((lumSum / totalPixels).toFixed(2));
+          const mode: 'light' | 'dark' = lightnessRatio >= 0.45 ? 'light' : 'dark';
+
+          const accentCandidate =
+            [...buckets.values()]
+              .filter((b) => b !== topBg)
+              .sort((a, b) => b.sat * Math.sqrt(b.count) - a.sat * Math.sqrt(a.count))[0] ?? topBg;
+          const dominantAccentHex =
+            accentCandidate === topBg
+              ? mode === 'light'
+                ? '#2F5C49'
+                : '#D4A373'
+              : rgbToHex(
+                  accentCandidate.r / accentCandidate.count,
+                  accentCandidate.g / accentCandidate.count,
+                  accentCandidate.b / accentCandidate.count,
+                );
+          const dominantTextHex = mode === 'light' ? '#1F2328' : '#F9FAFB';
+
+          return {
+            dominantBgHex,
+            dominantAccentHex,
+            dominantTextHex,
+            lightnessRatio,
+            whitespaceRatio,
+            mode,
+            croppedAspectRatio,
+            sampledFormat: 'png',
+            sampledPixelCount: totalPixels,
+            cropPixelBounds: {
+              x: pxStart,
+              y: pyStart,
+              width: pxEnd - pxStart,
+              height: pyEnd - pyStart,
+            },
+          };
+        }
       }
     }
   }
 
-  const hashBytes = Buffer.from(info.sha256.slice(0, 12), 'hex');
-  const isLight = (hashBytes[0]! ?? 180) >= 110;
-  return {
-    dominantBgHex: isLight ? '#FAF8F5' : '#141820',
-    dominantAccentHex: isLight ? '#3D755D' : '#D4A373',
-    dominantTextHex: isLight ? '#1F2328' : '#F9FAFB',
-    lightnessRatio: isLight ? 0.82 : 0.18,
-    whitespaceRatio: 0.62,
-    mode: isLight ? 'light' : 'dark',
-    croppedAspectRatio,
-  };
+  throw new AssetValidationError(
+    'PIXEL_SAMPLING_UNSUPPORTED',
+    `当前纯本地像素采样器无法对该图片（格式：${info.format.toUpperCase()}）执行真实逐像素解码，系统拒绝使用哈希估算伪造留白或配色比例；请上传标准 8-bit PNG 参考截图，或改用文字设计原则试排。`,
+  );
 }
 
 /**

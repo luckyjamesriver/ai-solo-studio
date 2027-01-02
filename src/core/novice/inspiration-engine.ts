@@ -1,4 +1,5 @@
 import dns from 'node:dns/promises';
+import https from 'node:https';
 import net from 'node:net';
 import { sampleImageRegionVisuals } from '../persistence/project-assets.js';
 import { isBlockedPrivateOrSpecialIp } from './dns-probe.js';
@@ -481,7 +482,17 @@ export async function discoverPublicGitHubTopN(opts: {
           : '该仓库许可证尚未核实或受限，仅可作为个人审美思路参考，不可直接复用代码或素材。',
         stars: typeof raw.stargazers_count === 'number' ? Math.max(0, Math.floor(raw.stargazers_count)) : 0,
         language: typeof raw.language === 'string' ? raw.language : null,
-        verifiedVersion: raw.default_branch || 'main',
+        verifiedVersion: (() => {
+          const revStamp = String(
+            (raw as Record<string, unknown>).pushed_at ??
+              (raw as Record<string, unknown>).updated_at ??
+              nowIso,
+          )
+            .replace(/[^0-9]/g, '')
+            .slice(0, 14);
+          const repoKey = String(raw.id ?? fullName).replace(/[^a-zA-Z0-9._/-]/g, '');
+          return `gh-${repoKey}@${revStamp || 'snapshot'}`.slice(0, 64);
+        })(),
         availableUpdateVersion: null,
         pendingUpdateBreakingNote: null,
         licenseAndCost: {
@@ -1109,6 +1120,7 @@ export async function fetchPublicInspirationPageSafely(
       return records.map((r) => r.address);
     });
 
+  let pinnedIp = '';
   try {
     const addrs = await lookup(hostname);
     if (addrs.length === 0 || addrs.some((ip) => isBlockedPrivateOrSpecialIp(ip))) {
@@ -1118,6 +1130,7 @@ export async function fetchPublicInspirationPageSafely(
         finalOrigin: parsed.href,
       };
     }
+    pinnedIp = addrs[0]!;
   } catch {
     return {
       ok: false,
@@ -1126,24 +1139,80 @@ export async function fetchPublicInspirationPageSafely(
     };
   }
 
-  const fetchImpl = opts.fetchFn ?? fetch;
   try {
-    const res = await fetchImpl(parsed.href, {
-      method: 'GET',
-      redirect: 'error',
-      headers: {
-        Accept: 'text/html, text/plain, application/json;q=0.8',
-        'User-Agent': 'AI-Solo-Studio-Public-Reader',
-      },
-    });
-    if (!res.ok) {
+    let statusCode = 0;
+    let rawBody = '';
+
+    if (opts.fetchFn) {
+      const res = await opts.fetchFn(parsed.href, {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          Accept: 'text/html, text/plain, application/json;q=0.8',
+          'User-Agent': 'AI-Solo-Studio-Public-Reader',
+        },
+      });
+      statusCode = res.status;
+      if (res.ok) {
+        rawBody = (await res.text()).slice(0, 120_000);
+      }
+    } else {
+      // B04 SSRF 加固：生产网络请求直接绑定已校验的 pinnedIp 并保留 TLS SNI servername，彻底消除 DNS Rebinding 窗口
+      const fetched = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+        const req = https.request(
+          parsed,
+          {
+            method: 'GET',
+            servername: hostname,
+            timeout: 15_000,
+            headers: {
+              Accept: 'text/html, text/plain, application/json;q=0.8',
+              'User-Agent': 'AI-Solo-Studio-Public-Reader',
+              Host: parsed.host,
+            },
+            lookup: (_h, _o, cb) => {
+              cb(null, pinnedIp, net.isIP(pinnedIp) === 6 ? 6 : 4);
+            },
+          },
+          (res) => {
+            const code = res.statusCode ?? 0;
+            if (code >= 300 && code < 400) {
+              res.resume();
+              resolve({ statusCode: code, body: '' });
+              return;
+            }
+            const chunks: Buffer[] = [];
+            let bytes = 0;
+            res.on('data', (chunk: Buffer) => {
+              if (bytes < 120_000) {
+                const slice = chunk.subarray(0, Math.max(0, 120_000 - bytes));
+                chunks.push(slice);
+                bytes += slice.length;
+              }
+            });
+            res.on('end', () => {
+              resolve({ statusCode: code, body: Buffer.concat(chunks).toString('utf8') });
+            });
+            res.on('error', reject);
+          },
+        );
+        req.on('timeout', () => {
+          req.destroy(new Error('request_timeout'));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      statusCode = fetched.statusCode;
+      rawBody = fetched.body;
+    }
+
+    if (statusCode < 200 || statusCode >= 300) {
       return {
         ok: false,
-        restrictedReason: `该页面暂无法公开直读（HTTP ${res.status}，可能需要登录、禁止重定向或受访问限制）。我们不会读取你的浏览器登录态，请点击「补正文」粘贴文字说明。`,
+        restrictedReason: `该页面暂无法公开直读（HTTP ${statusCode}，可能需要登录、禁止重定向或受访问限制）。我们不会读取你的浏览器登录态，请点击「补正文」粘贴文字说明。`,
         finalOrigin: parsed.href,
       };
     }
-    const rawBody = (await res.text()).slice(0, 120_000);
     const titleMatch = rawBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     const pageTitle = titleMatch?.[1]?.replace(/\s+/g, ' ').trim().slice(0, 120) || hostname;
     const strippedText = rawBody
@@ -1320,6 +1389,7 @@ export function digestPrincipleToTrial(opts: {
   return {
     id: opts.trialId,
     pipelineKind: 'principle_to_bounded_layout',
+    recommendationOrigin: 'local_rule',
     sourceCandidateIds: opts.sourceCandidateId ? [opts.sourceCandidateId] : [],
     targetScope: opts.targetScope,
     selectedDimension: 'layout',
@@ -1366,6 +1436,7 @@ export function digestReferenceImageRegionToTrial(opts: {
     return {
       id: opts.trialId,
       pipelineKind: 'image_region_dimension',
+      recommendationOrigin: 'local_rule',
       sourceCandidateIds: [opts.sourceCandidateId],
       targetScope: opts.targetScope,
       selectedDimension: 'palette',
@@ -1413,7 +1484,7 @@ export function digestReferenceImageRegionToTrial(opts: {
             : '3:4';
     afterStyle.spacingScale = derivedSpacing;
     afterStyle.cardImageRatio = derivedRatio;
-    changedNote = `仅从圈选区域（留白占比 ${Math.round(sample.whitespaceRatio * 100)}%，宽高比 ${sample.croppedAspectRatio}）提取间距「${derivedSpacing}」与图幅「${derivedRatio}」；完全保留你原本的配色不动。`;
+    changedNote = `仅从圈选区域（PNG 逐像素实测 ${sample.sampledPixelCount} px，范围 ${sample.cropPixelBounds.width}×${sample.cropPixelBounds.height}，留白占比 ${Math.round(sample.whitespaceRatio * 100)}%，宽高比 ${sample.croppedAspectRatio}）提取间距「${derivedSpacing}」与图幅「${derivedRatio}」；完全保留你原本的配色不动。`;
     tradeoffNote =
       derivedSpacing === 'airy'
         ? '首屏更显开阔，移动端完整浏览列表需多滑动约半屏。'
@@ -1429,7 +1500,7 @@ export function digestReferenceImageRegionToTrial(opts: {
     });
     afterStyle.customPalette = checked.palette;
     contrast = checked.contrastRatio;
-    changedNote = `仅从圈选区域提取背景色 ${checked.palette.background}、强调色 ${checked.palette.accent} 与文字色 ${checked.palette.text}${checked.adjustedForReadability ? '（已自动提亮/加深文字以确保手机清晰可读）' : ''}；完全保留原有间距与布局顺序不动。`;
+    changedNote = `仅从圈选区域（PNG 逐像素实测 ${sample.sampledPixelCount} px，范围 ${sample.cropPixelBounds.width}×${sample.cropPixelBounds.height}）提取背景色 ${checked.palette.background}、强调色 ${checked.palette.accent} 与文字色 ${checked.palette.text}${checked.adjustedForReadability ? '（已自动提亮/加深文字以确保手机清晰可读）' : ''}；完全保留原有间距与布局顺序不动。`;
     tradeoffNote = `实测正文与背景对比度为 ${contrast}:1（符合 >= 4.5:1 可读标准）。`;
   }
 
@@ -1440,6 +1511,7 @@ export function digestReferenceImageRegionToTrial(opts: {
   return {
     id: opts.trialId,
     pipelineKind: 'image_region_dimension',
+    recommendationOrigin: 'local_rule',
     sourceCandidateIds: [opts.sourceCandidateId],
     targetScope: opts.targetScope,
     selectedDimension: opts.selectedDimension,
@@ -1482,22 +1554,32 @@ export function runApprovedResponsiveAuditTool(
     const lines = content.split(/\r?\n/);
 
     if (fileName.endsWith('.css')) {
-      let bgHex = '#FFFFFF';
-      let textHex = '#1F2328';
-      let bgLine = 1;
+      let bgHex: string | null = null;
+      let textHex: string | null = null;
+      let colorDeclLine = 0;
 
       lines.forEach((line, idx) => {
         const lineNo = idx + 1;
-        const bgMatch = line.match(/--site-bg:\s*(#[0-9a-fA-F]{6})/);
+        const trimmedLine = line.trim();
+        // M05：排除 @media / @container / @supports 查询条件头，仅检查样式声明中的固定元素宽度
+        if (/^@(?:media|container|supports|keyframes)\b/i.test(trimmedLine)) {
+          return;
+        }
+        const bgMatch =
+          line.match(/--site-bg:\s*(#[0-9a-fA-F]{6})/) ??
+          line.match(/\bbackground(?:-color)?:\s*(#[0-9a-fA-F]{6})\b/);
         if (bgMatch?.[1]) {
           bgHex = bgMatch[1];
-          bgLine = lineNo;
+          if (colorDeclLine === 0) colorDeclLine = lineNo;
         }
-        const txtMatch = line.match(/--site-text:\s*(#[0-9a-fA-F]{6})/);
+        const txtMatch =
+          line.match(/--site-text:\s*(#[0-9a-fA-F]{6})/) ??
+          line.match(/(?:^|[;{]\s*)color:\s*(#[0-9a-fA-F]{6})\b/);
         if (txtMatch?.[1]) {
           textHex = txtMatch[1];
+          if (colorDeclLine === 0) colorDeclLine = lineNo;
         }
-        const fixedWidthMatch = line.match(/\b(?:min-width|width):\s*(\d{3,4})px\b/);
+        const fixedWidthMatch = line.match(/(?:^|[;{]\s*)(?:min-width|width):\s*(\d{3,4})px\b/);
         if (fixedWidthMatch?.[1]) {
           const px = Number(fixedWidthMatch[1]);
           if (px > 320 && !line.includes('max-width')) {
@@ -1506,7 +1588,7 @@ export function runApprovedResponsiveAuditTool(
               severity: 'warn',
               file: fileName,
               line: lineNo,
-              selector: line.trim().slice(0, 80),
+              selector: trimmedLine.slice(0, 80),
               measuredValue: `固定宽度 ${px}px > 320px 小屏视口`,
               plainExplanation: `第 ${lineNo} 行存在 ${px}px 固定宽度声明，在 320px 窄屏手机上会出现横向滚动条。`,
               plainFix: '改为 width: 100% 配合 max-width，让窄屏手机自动收缩。',
@@ -1515,20 +1597,23 @@ export function runApprovedResponsiveAuditTool(
         }
       });
 
-      const ratio = measureContrastRatio(bgHex, textHex);
-      findings.push({
-        ruleId: 'wcag-body-contrast',
-        severity: ratio < 4.5 ? 'warn' : 'info',
-        file: fileName,
-        line: bgLine,
-        selector: ':root (--site-bg / --site-text)',
-        measuredValue: `${ratio}:1（背景 ${bgHex} / 正文 ${textHex}）`,
-        plainExplanation:
-          ratio < 4.5
-            ? `正文字体与背景对比度实测仅 ${ratio}:1，在户外手机屏幕下不易看清。`
-            : `正文字体与背景对比度实测达 ${ratio}:1，满足手机端清晰阅读标准（>= 4.5:1）。`,
-        plainFix: ratio < 4.5 ? '加深文字颜色或调亮背景底色至对比度 >= 4.5:1。' : '当前对比度良好，无需修改。',
-      });
+      // 仅当该 CSS 文件确实显式定义了背景色与文字色时才报告该文件的正文对比度与真实定义行号（绝不拿默认色冒充文件实测）
+      if (bgHex && textHex && colorDeclLine > 0) {
+        const ratio = measureContrastRatio(bgHex, textHex);
+        findings.push({
+          ruleId: 'wcag-body-contrast',
+          severity: ratio < 4.5 ? 'warn' : 'info',
+          file: fileName,
+          line: colorDeclLine,
+          selector: ':root / body color declarations',
+          measuredValue: `${ratio}:1（背景 ${bgHex} / 正文 ${textHex}）`,
+          plainExplanation:
+            ratio < 4.5
+              ? `正文字体与背景对比度实测仅 ${ratio}:1，在户外手机屏幕下不易看清。`
+              : `正文字体与背景对比度实测达 ${ratio}:1，满足手机端清晰阅读标准（>= 4.5:1）。`,
+          plainFix: ratio < 4.5 ? '加深文字颜色或调亮背景底色至对比度 >= 4.5:1。' : '当前对比度良好，无需修改。',
+        });
+      }
     }
 
     if (fileName.endsWith('.html')) {
@@ -1716,6 +1801,7 @@ export function buildJustChangeOneTrials(opts: {
     {
       id: `${opts.idPrefix}-spacing`,
       pipelineKind: 'just_change_one',
+      recommendationOrigin: 'local_rule',
       sourceCandidateIds: [],
       targetScope: 'whole_site',
       selectedDimension: 'spacing',
@@ -1743,6 +1829,7 @@ export function buildJustChangeOneTrials(opts: {
     {
       id: `${opts.idPrefix}-typography`,
       pipelineKind: 'just_change_one',
+      recommendationOrigin: 'local_rule',
       sourceCandidateIds: [],
       targetScope: 'whole_site',
       selectedDimension: 'typography',
@@ -1770,6 +1857,7 @@ export function buildJustChangeOneTrials(opts: {
     {
       id: `${opts.idPrefix}-ratio`,
       pipelineKind: 'just_change_one',
+      recommendationOrigin: 'local_rule',
       sourceCandidateIds: [],
       targetScope: 'content_list',
       selectedDimension: 'layout',
@@ -1870,6 +1958,7 @@ export function buildMixAndMatchTrial(opts: {
   return {
     id: opts.trialId,
     pipelineKind: 'mix_and_match',
+    recommendationOrigin: 'local_rule',
     sourceCandidateIds: sourceIds,
     targetScope: 'whole_site',
     selectedDimension: null,
@@ -1902,22 +1991,46 @@ export function evaluatePinnedResourceUpgrade(opts: {
   newVersion: string;
   newCodeLicense: string;
   newStylePatch?: Partial<SiteStyleOverrides>;
-  simulateIncompatibleBreakingChange?: boolean;
+  breakingChangeNote?: string | null;
+  lockPalette?: boolean;
 }): {
   ok: boolean;
   updatedBinding: PinnedResourceBinding;
   effectiveStyle: SiteStyleOverrides;
   failureReason: string | null;
 } {
+  const cleanLicense = opts.newCodeLicense.trim();
   const disallowedLicense =
-    opts.newCodeLicense === 'unverified' ||
-    opts.newCodeLicense === 'none' ||
-    opts.newCodeLicense === 'restricted';
+    !cleanLicense ||
+    cleanLicense === 'unverified' ||
+    cleanLicense === 'none' ||
+    cleanLicense === 'restricted' ||
+    !/^(?:MIT|Apache-2\.0|BSD-2-Clause|BSD-3-Clause|ISC|CC0-1\.0|0BSD|Unlicense)$/i.test(cleanLicense);
 
-  if (disallowedLicense || opts.simulateIncompatibleBreakingChange) {
+  if (disallowedLicense || (opts.breakingChangeNote && opts.breakingChangeNote.trim())) {
     const reason = disallowedLicense
-      ? `新版本（${opts.newVersion}）许可证变更为「${opts.newCodeLicense}」，未通过合规复核，已自动回退并继续保留已验证版本 ${opts.binding.pinnedVersion}。`
-      : `新版本（${opts.newVersion}）试排检查存在不兼容变更，已自动失败回退至稳定版本 ${opts.binding.pinnedVersion}，现有作品不受任何破坏。`;
+      ? `新版本（${opts.newVersion}）许可证为「${cleanLicense || '未知'}」，不在已核准商业安全开源协议范围内，已自动回退并继续保留已验证版本 ${opts.binding.pinnedVersion}。`
+      : `新版本（${opts.newVersion}）包含不兼容变更（${opts.breakingChangeNote!.trim()}），已自动失败回退至稳定版本 ${opts.binding.pinnedVersion}，现有作品不受任何破坏。`;
+    return {
+      ok: false,
+      updatedBinding: {
+        ...opts.binding,
+        lastUpgradeAttemptVersion: opts.newVersion,
+        lastUpgradeStatus: 'rolled_back_on_failure',
+        lastUpgradeFailureReason: reason,
+      },
+      effectiveStyle: structuredClone(opts.binding.pinnedStyleSnapshot),
+      failureReason: reason,
+    };
+  }
+
+  if (
+    opts.lockPalette &&
+    opts.newStylePatch?.customPalette !== undefined &&
+    JSON.stringify(opts.newStylePatch.customPalette) !==
+      JSON.stringify(opts.binding.pinnedStyleSnapshot.customPalette)
+  ) {
+    const reason = `新版本（${opts.newVersion}）试图更改已锁定的项目配色，已被用色保护锁拦截并自动回退至原版本 ${opts.binding.pinnedVersion}。`;
     return {
       ok: false,
       updatedBinding: {

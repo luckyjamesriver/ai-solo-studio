@@ -793,6 +793,7 @@ export function NoviceDemoPage({
 
           <VisualSiteEditorPanel
             projectId={effectiveProjectId}
+            refreshKey={`${state?.currentCommitSha ?? ''}:${previewReloadKey}`}
             onChangedAndNeedsPreviewRefresh={() => {
               setNotice('版式、按钮目标或图片定位标记已保存。点击上方「刷新站点内容预览」即可立即生成最新页面。');
             }}

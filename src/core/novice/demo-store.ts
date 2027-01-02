@@ -624,6 +624,7 @@ export class DemoStore {
             : {}),
           siteContent: latestContent,
           previousRenderedIndexHtml: current.lastRenderedIndexHtml ?? null,
+          previousGeneratedFileDigests: current.generatedFileDigests ?? null,
         });
 
         if (scaffolded.detectedManualConflicts && this.saveManualConflicts) {
@@ -679,6 +680,11 @@ export class DemoStore {
           appliedMdSha256: freezeSnap.expectedSpecMdSha256 ?? null,
           appliedContentVersion: scaffolded.appliedContentVersion ?? null,
           lastRenderedIndexHtml: scaffolded.renderedIndexHtml ?? null,
+          ...(scaffolded.generatedFileDigests
+            ? { generatedFileDigests: scaffolded.generatedFileDigests }
+            : current.generatedFileDigests
+              ? { generatedFileDigests: current.generatedFileDigests }
+              : {}),
           templateId: scaffolded.template.id,
           siteName: scaffolded.siteName,
           contactFormEnabled: scaffolded.contactFormEnabled,

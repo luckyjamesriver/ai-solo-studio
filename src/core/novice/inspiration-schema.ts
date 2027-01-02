@@ -246,6 +246,20 @@ export const ToolAuditFindingSchema = z
   .strict();
 export type ToolAuditFinding = z.infer<typeof ToolAuditFindingSchema>;
 
+export const PinnedResourceBindingSchema = z
+  .object({
+    candidateId: z.string().regex(INSPIRATION_ENTITY_ID_RE),
+    pinnedVersion: z.string().min(1).max(64),
+    pinnedStyleSnapshot: SiteStyleOverridesSchema,
+    pinnedCodeLicense: z.string().min(1).max(64),
+    lastUpgradeAttemptVersion: z.string().max(64).nullable(),
+    lastUpgradeStatus: z.enum(['none', 'succeeded', 'rolled_back_on_failure']),
+    lastUpgradeFailureReason: z.string().max(300).nullable(),
+    pinnedAt: z.string().min(1).max(64),
+  })
+  .strict();
+export type PinnedResourceBinding = z.infer<typeof PinnedResourceBindingSchema>;
+
 export const DigestTrialRecordSchema = z
   .object({
     id: z.string().regex(INSPIRATION_ENTITY_ID_RE),
@@ -257,7 +271,7 @@ export const DigestTrialRecordSchema = z
       'mix_and_match',
       'real_model_design_digest',
     ]),
-    recommendationOrigin: z.enum(['local_rule', 'real_model']).optional(),
+    recommendationOrigin: z.enum(['local_rule', 'real_model']).default('local_rule'),
     modelLabel: z.string().max(160).nullable().optional(),
     rebuttalOfTrialId: z.string().regex(INSPIRATION_ENTITY_ID_RE).nullable().optional(),
     userRebuttalQuote: z.string().max(300).nullable().optional(),
@@ -273,6 +287,9 @@ export const DigestTrialRecordSchema = z
     afterStyle: SiteStyleOverridesSchema,
     beforeLayoutVariant: z.enum(['content_first', 'action_first']),
     afterLayoutVariant: z.enum(['content_first', 'action_first']),
+    appliedAfterStyle: SiteStyleOverridesSchema.optional(),
+    appliedAfterLayoutVariant: z.enum(['content_first', 'action_first']).optional(),
+    beforePinnedResources: z.array(PinnedResourceBindingSchema).max(40).optional(),
     mobileCheckPassed: z.boolean(),
     contrastRatioMeasured: z.number().min(1).max(21),
     lockIntegrityPassed: z.boolean(),
@@ -284,20 +301,6 @@ export const DigestTrialRecordSchema = z
   })
   .strict();
 export type DigestTrialRecord = z.infer<typeof DigestTrialRecordSchema>;
-
-export const PinnedResourceBindingSchema = z
-  .object({
-    candidateId: z.string().regex(INSPIRATION_ENTITY_ID_RE),
-    pinnedVersion: z.string().min(1).max(64),
-    pinnedStyleSnapshot: SiteStyleOverridesSchema,
-    pinnedCodeLicense: z.string().min(1).max(64),
-    lastUpgradeAttemptVersion: z.string().max(64).nullable(),
-    lastUpgradeStatus: z.enum(['none', 'succeeded', 'rolled_back_on_failure']),
-    lastUpgradeFailureReason: z.string().max(300).nullable(),
-    pinnedAt: z.string().min(1).max(64),
-  })
-  .strict();
-export type PinnedResourceBinding = z.infer<typeof PinnedResourceBindingSchema>;
 
 export const SerendipityFragmentSchema = z
   .object({
@@ -316,6 +319,7 @@ export const GlobalInspirationLibrarySchema = z
     schemaVersion: z.literal(1),
     topN: z.number().int().min(1).max(100),
     onlineDiscoveryMode: z.enum(['local_only', 'consented_online']),
+    inspirationOnlineConsentAt: z.string().max(64).nullable().optional(),
     usableOnlyFilter: z.boolean(),
     learningPaused: z.boolean(),
     allowExplorationDirection: z.boolean(),

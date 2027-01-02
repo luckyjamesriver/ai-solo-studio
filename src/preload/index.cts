@@ -476,7 +476,6 @@ interface InspirationGlobalMutationInput {
   allowExploration?: boolean;
   sourceTitle?: string;
   rawText?: string;
-  publicLinkText?: string;
   candidateId?: string;
   bodyText?: string;
   userNote?: string;
@@ -536,7 +535,6 @@ interface InspirationProjectMutationInput {
   styleId?: string;
   newVersion?: string;
   newCodeLicense?: string;
-  simulateIncompatibleBreakingChange?: boolean;
 }
 
 interface SaveProgressEvent {
