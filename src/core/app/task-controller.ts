@@ -92,7 +92,11 @@ import {
   ProjectInspirationStore,
   type ProjectInspirationView,
 } from '../novice/inspiration-store.js';
-import { InspirationCategorySchema, type InspirationCategory } from '../novice/inspiration-schema.js';
+import {
+  InspirationCategorySchema,
+  type InspirationCategory,
+  type ToolAuditFinding,
+} from '../novice/inspiration-schema.js';
 
 export interface PlanInput {
   goal: string;
@@ -147,6 +151,8 @@ export interface ControllerOptions {
   invokeContentTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
   /** 可选已验证多模态图片识别调用器（零明文密钥，需人工核对后方可入库） */
   invokeContentVisionModel?: (input: ModelVisionExtractionInput) => Promise<{ modelLabel: string; rawJson: string }>;
+  /** M05 + M07：主进程真实 Chromium 四视口（320/390/768/1440）布局溢出与计算对比度核验器 */
+  inspectSiteInRealBrowser?: (projectRoot: string) => Promise<ToolAuditFinding[]>;
   /** 应用级全局灵感库实例（用于与本项目隔离偏好及试排沙盒联动） */
   globalInspirationStore?: GlobalInspirationStore;
   /** 外发告知强门禁（主进程传入 DisclosureStore.requireAccepted） */
@@ -398,6 +404,9 @@ export class TaskController {
         ? { requireDisclosureAccepted: this.o.requireDisclosureAccepted }
         : {}),
       ...(this.o.invokeContentTextModel ? { invokeTextModel: this.o.invokeContentTextModel } : {}),
+      ...(this.o.inspectSiteInRealBrowser
+        ? { inspectSiteInRealBrowser: this.o.inspectSiteInRealBrowser }
+        : {}),
     });
     return this.projectInspiration;
   }

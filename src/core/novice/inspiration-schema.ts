@@ -111,6 +111,8 @@ export const InspirationCandidateSchema = z
     language: z.string().max(60).nullable(),
     verifiedVersion: z.string().min(1).max(64),
     availableUpdateVersion: z.string().max(64).nullable(),
+    pendingUpdateCodeLicense: z.string().max(64).nullable().optional(),
+    pendingUpdateStylePatch: SiteStyleOverridesSchema.partial().nullable().optional(),
     pendingUpdateBreakingNote: z.string().max(300).nullable(),
     licenseAndCost: LicenseAndCostSplitSchema,
     /** 发现或导入来源标记（严格区分实时 GitHub、缓存、本地内置核准库、用户导入、测试样本） */
@@ -167,6 +169,7 @@ export const DiscoveryQuerySnapshotSchema = z
     originKind: z.enum(['live_github_rest', 'cached_github_rest', 'local_curated', 'test_fixture']),
     pagesFetched: z.number().int().min(0).max(10),
     totalMatchedCount: z.number().int().min(0),
+    matchedCandidateIds: z.array(z.string().regex(INSPIRATION_ENTITY_ID_RE)).max(100).optional(),
     leaderboardIds: z.array(z.string().regex(INSPIRATION_ENTITY_ID_RE)).max(100),
     fetchedAt: z.string().min(1).max(64),
     expiresAt: z.string().min(1).max(64),
@@ -257,6 +260,7 @@ export const PinnedResourceBindingSchema = z
       'none',
       'no_update_available',
       'rechecked_unchanged',
+      'unverified_version',
       'update_detected_pending',
       'succeeded',
       'rolled_back_on_failure',
@@ -444,11 +448,19 @@ export const InspirationProjectMutationInputSchema = z
     whyChosen: z.string().max(400).optional(),
     notSuitableFor: z.string().max(400).optional(),
     styleId: z.string().max(120).optional(),
-    newVersion: z.string().max(80).optional(),
-    newCodeLicense: z.string().max(80).optional(),
-    newStylePatch: SiteStyleOverridesSchema.partial().optional(),
-    breakingChangeNote: z.string().max(400).nullable().optional(),
     upgradeCheckMode: z.enum(['upgrade_if_available', 'detect_only', 'recheck_only']).optional(),
   })
   .strict();
 export type InspirationProjectMutationInputParsed = z.infer<typeof InspirationProjectMutationInputSchema>;
+
+/**
+ * M01：试升级主进程方法级严格参数校验（禁止调用方自报 newVersion / newCodeLicense / newStylePatch / breakingChangeNote 决定升级结果）。
+ */
+export const TrialUpgradePinnedResourceOptionsSchema = z
+  .object({
+    candidateId: z.string().min(1).max(120),
+    mode: z.enum(['upgrade_if_available', 'detect_only', 'recheck_only']).optional(),
+    category: InspirationCategorySchema.optional(),
+  })
+  .strict();
+export type TrialUpgradePinnedResourceOptions = z.infer<typeof TrialUpgradePinnedResourceOptionsSchema>;

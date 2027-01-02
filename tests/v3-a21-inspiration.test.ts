@@ -573,16 +573,32 @@ describe('AISS-APP-V3 A2.1：灵感库、Top-N 排序向量、盲测提取、三
     });
     expect(savedSpark.view.projectRecord.serendipityFragments).toHaveLength(1);
 
-    // ── APP-26：版本固定与升级失败自动回滚保留原可用样式 ──
+    // ── APP-26 / M01：版本固定与主进程唯一版本事实源试升级（许可证不合规自动回滚保留原可用样式；主进程可信兼容版本可升级） ──
+    await globalStore.recordVerifiedCandidateUpdate({
+      candidateId: 'R14',
+      availableUpdateVersion: '2.0.0',
+      pendingUpdateCodeLicense: 'unverified',
+    });
     const upgradeFail = await inspA.trialUpgradePinnedResource({
       candidateId: 'R14',
-      newVersion: '2.0.0-broken',
-      newCodeLicense: 'unverified',
     });
     expect(upgradeFail.upgraded).toBe(false);
     expect(upgradeFail.binding.pinnedVersion).toBe('1.0.0');
     expect(upgradeFail.binding.lastUpgradeStatus).toBe('rolled_back_on_failure');
     expect(upgradeFail.contentWorkspace.record.styleOverrides.spacingScale).toBe('airy');
+
+    await globalStore.recordVerifiedCandidateUpdate({
+      candidateId: 'R14',
+      availableUpdateVersion: '2.1.0',
+      pendingUpdateCodeLicense: 'MIT',
+    });
+    const upgradeOk = await inspA.trialUpgradePinnedResource({
+      candidateId: 'R14',
+    });
+    expect(upgradeOk.upgraded).toBe(true);
+    expect(upgradeOk.checkStatus).toBe('succeeded');
+    expect(upgradeOk.binding.pinnedVersion).toBe('2.1.0');
+    expect(upgradeOk.binding.lastUpgradeStatus).toBe('succeeded');
 
     // ── APP-24：主动保存为跨项目「我的样式」（不含甲站名/照片/价格），随后重置甲喜好并在无关项目乙验证零偏好残留 ──
     const promoted = await inspA.promoteCurrentStyleToGlobal({

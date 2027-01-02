@@ -553,10 +553,6 @@ interface InspirationProjectMutationInput {
   whyChosen?: string;
   notSuitableFor?: string;
   styleId?: string;
-  newVersion?: string;
-  newCodeLicense?: string;
-  newStylePatch?: SiteStylePatchInput;
-  breakingChangeNote?: string | null;
   upgradeCheckMode?: 'upgrade_if_available' | 'detect_only' | 'recheck_only';
 }
 

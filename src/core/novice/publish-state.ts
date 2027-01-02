@@ -6,6 +6,7 @@ export { extractValidContactFormEndpoint } from './contact-endpoint.js';
 import path from 'node:path';
 import { z } from 'zod';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
+import { MAX_SITE_TEXT_FILE_BYTES } from '../persistence/project-assets.js';
 import * as G from '../git/git.js';
 import {
   DemoStageSchema,
@@ -341,7 +342,7 @@ export const REVERT_TAXONOMY: readonly RevertTaxonomyEntry[] = Object.freeze([
 
 // ───────────────────────── Pre-flight 发布前确定性离线核验 ─────────────────────────
 
-const MAX_PREFLIGHT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_PREFLIGHT_FILE_BYTES = MAX_SITE_TEXT_FILE_BYTES;
 const EXTERNAL_ASSET_REF_RE =
   /<(?:script|link|img|iframe|source)\b[^>]*\b(?:src|href)\s*=\s*["']\s*(?:https?:)?\/\//i;
 export const POST_LAUNCH_EMAIL_VERIFICATION_NOTE =

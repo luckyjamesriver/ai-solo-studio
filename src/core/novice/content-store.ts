@@ -13,6 +13,7 @@ export interface ContentBudgetGuardLike {
 }
 import {
   AssetValidationError,
+  buildSanitizedPublicImageBuffer,
   inspectImageBuffer,
   persistOriginalAssetFile,
   readExternalImageSafely,
@@ -1517,6 +1518,8 @@ export class SiteContentStore {
         if (!buf) {
           throw new Error('找不到该照片的本地持久原件文件，请重新导入照片后再试。');
         }
+        // APP-47 隐私红线加固：即使照片已获用户开启 publicApproved，外发给多模态模型前仍强制先剥离 EXIF/GPS/注释等全部隐私元数据块
+        const sanitizedBuf = buildSanitizedPublicImageBuffer(buf, asset.format);
         const supportedMime: ModelVisionExtractionInput['image']['mimeType'] =
           asset.mimeType === 'image/jpeg' ||
           asset.mimeType === 'image/webp' ||
@@ -1533,7 +1536,7 @@ export class SiteContentStore {
           }),
           image: {
             mimeType: supportedMime,
-            base64Data: buf.toString('base64'),
+            base64Data: sanitizedBuf.toString('base64'),
           },
         });
         if (this.budgetGuard) {

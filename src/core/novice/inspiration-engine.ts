@@ -4,7 +4,6 @@ import net from 'node:net';
 import { sampleImageRegionVisuals } from '../persistence/project-assets.js';
 import { isBlockedPrivateOrSpecialIp } from './dns-probe.js';
 import type { LayoutVariant, SiteContentRecord, SiteStyleOverrides } from './content-schema.js';
-import { sha256Hex } from './requirements-schema.js';
 import type {
   AestheticDimension,
   AestheticPreferenceRule,
@@ -20,6 +19,18 @@ import type {
 } from './inspiration-schema.js';
 
 export const APPROVED_RESPONSIVE_AUDIT_TOOL_ID = 'studio-responsive-readability-audit@1.0.0';
+
+/**
+ * M01 单一版本事实源判定：仅完整 40 位 Git Commit SHA（`commit:<40位hex>`）或主进程持有的正式语义版本号（`X.Y.Z`）
+ * 属于可核验的不可变资源版本；搜索元数据（`unverified-head`）、线索（`clue-v1`）或任意自报字符串一律视为未核实版本，禁止宣告升级成功。
+ */
+export function isVerifiedImmutableResourceVersion(version: string | null | undefined): boolean {
+  if (!version) return false;
+  const trimmed = version.trim();
+  if (/^commit:[0-9a-f]{40}$/.test(trimmed)) return true;
+  if (/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,32})?$/.test(trimmed)) return true;
+  return false;
+}
 
 const PURPOSE_QUERY_BY_CATEGORY: Record<InspirationCategory, { keywords: string; githubQuery: string; label: string }> = {
   service_pricing: {
@@ -311,6 +322,7 @@ export function rankInspirationLeaderboard(
   },
 ): {
   ranked: InspirationCandidate[];
+  allDedupedIds: string[];
   totalMatchedUniqueRepos: number;
   completeness: DiscoveryCompleteness;
   completenessPlainNote: string;
@@ -348,10 +360,11 @@ export function rankInspirationLeaderboard(
   const shortage = deduped.length < topN;
   return {
     ranked: sliced,
+    allDedupedIds: deduped.slice(0, 100).map((c) => c.id),
     totalMatchedUniqueRepos: deduped.length,
     completeness: shortage ? 'shortage' : 'complete',
     completenessPlainNote: shortage
-      ? `当前分类与筛选条件下共命中 ${deduped.length} 个不重复仓库（请求前 ${topN} 名），已如实列出全部 ${sliced.length} 项，不拿其他分类或未核实条目凑数。`
+      ? `当前分类与筛选条件下共命中 ${deduped.length} 个不重复仓库（请求前 ${topN} 名），已如实列出全部 ${sliced.length} 项，不拿其他分类或历史缓存条目凑数。`
       : `已按所属仓库星数降序选出本分类前 ${sliced.length} 个不重复仓库（共命中 ${deduped.length} 个合格候选）。`,
   };
 }
@@ -485,25 +498,20 @@ export async function discoverPublicGitHubTopN(opts: {
         language: typeof raw.language === 'string' ? raw.language : null,
         verifiedVersion: (() => {
           const rawRec = raw as Record<string, unknown>;
+          const shaCandidate =
+            typeof rawRec.commit_sha === 'string'
+              ? rawRec.commit_sha
+              : typeof rawRec.default_branch_commit_sha === 'string'
+                ? rawRec.default_branch_commit_sha
+                : typeof rawRec.sha === 'string'
+                  ? rawRec.sha
+                  : null;
           const explicitSha =
-            typeof rawRec.commit_sha === 'string' && /^[0-9a-f]{40}$/i.test(rawRec.commit_sha)
-              ? rawRec.commit_sha.toLowerCase()
-              : typeof rawRec.sha === 'string' && /^[0-9a-f]{40}$/i.test(rawRec.sha)
-                ? rawRec.sha.toLowerCase()
-                : null;
-          if (explicitSha) {
-            return `commit:${explicitSha.slice(0, 16)}`;
-          }
-          const canonicalSnapshot = JSON.stringify({
-            id: raw.id ?? fullName,
-            fullName,
-            defaultBranch: typeof raw.default_branch === 'string' ? raw.default_branch : '',
-            license: spdx,
-            pushedAt: String(rawRec.pushed_at ?? rawRec.updated_at ?? ''),
-            size: typeof rawRec.size === 'number' ? rawRec.size : 0,
-            desc,
-          });
-          return `sha256:${sha256Hex(canonicalSnapshot).slice(0, 16)}`;
+            shaCandidate && /^[0-9a-f]{40}$/i.test(shaCandidate)
+              ? shaCandidate.toLowerCase()
+              : null;
+          // M01：仅在取得完整 40 位不可变 Git Commit SHA 时才标记可信提交身份；仓库搜索元数据（含可变 description / stars）一律诚实标记为 unverified-head
+          return explicitSha ? `commit:${explicitSha}` : 'unverified-head';
         })(),
         availableUpdateVersion: null,
         pendingUpdateBreakingNote: null,
@@ -1593,19 +1601,19 @@ function lineNumberAtOffset(lineStarts: readonly number[], offset: number): numb
   return Math.max(1, hi + 1);
 }
 
-interface ParsedCssRuleBlock {
+interface UnconditionalCssRuleBlock {
   selector: string;
   body: string;
   bodyStartOffset: number;
-  appliesAt320Px: boolean;
 }
 
-function parseCssLeafRuleBlocks(
-  cleanCss: string,
-  baseOffset = 0,
-  appliesAt320Px = true,
-): ParsedCssRuleBlock[] {
-  const out: ParsedCssRuleBlock[] = [];
+/**
+ * M05 机制收敛：停止扩张自制 CSS `@media` / 级联解析器！
+ * 静态检查器严格只扫描顶层无条件规则块（任何 `@media` / `@container` / `@supports` / `@keyframes` 块整块跳过，交由真实浏览器 Chromium 四视口渲染验证），
+ * 且绝不跨不同规则块合并颜色，确保每一条静态 `file:line` 结论 100% 确定无误。
+ */
+function parseTopLevelUnconditionalCssBlocks(cleanCss: string): UnconditionalCssRuleBlock[] {
+  const out: UnconditionalCssRuleBlock[] = [];
   let cursor = 0;
   while (cursor < cleanCss.length) {
     const openBrace = cleanCss.indexOf('{', cursor);
@@ -1621,31 +1629,15 @@ function parseCssLeafRuleBlocks(
     }
     if (depth !== 0) break;
     const closeBrace = i - 1;
-    const inner = cleanCss.slice(openBrace + 1, closeBrace);
-    const innerOffset = baseOffset + openBrace + 1;
-
-    if (/^@keyframes\b/i.test(rawHeader)) {
-      cursor = closeBrace + 1;
-      continue;
-    }
-    if (/^@(?:media|supports|container)\b/i.test(rawHeader)) {
-      let innerAppliesAt320 = appliesAt320Px;
-      const minWMatch = rawHeader.match(/\bmin-width\s*:\s*(\d+)px\b/i);
-      if (minWMatch?.[1] && Number(minWMatch[1]) > 320) {
-        innerAppliesAt320 = false;
+    if (!rawHeader.startsWith('@')) {
+      const cleanSelector = rawHeader.replace(/\s+/g, ' ').trim();
+      if (cleanSelector) {
+        out.push({
+          selector: cleanSelector,
+          body: cleanCss.slice(openBrace + 1, closeBrace),
+          bodyStartOffset: openBrace + 1,
+        });
       }
-      out.push(...parseCssLeafRuleBlocks(inner, innerOffset, innerAppliesAt320));
-      cursor = closeBrace + 1;
-      continue;
-    }
-    const cleanSelector = rawHeader.replace(/\s+/g, ' ').trim();
-    if (cleanSelector && !cleanSelector.startsWith('@')) {
-      out.push({
-        selector: cleanSelector,
-        body: inner,
-        bodyStartOffset: innerOffset,
-        appliesAt320Px,
-      });
     }
     cursor = closeBrace + 1;
   }
@@ -1660,8 +1652,9 @@ function isPageRootSelector(selector: string): boolean {
 }
 
 /**
- * 消化链路 3（APP-21）：经已核准且版本固定的工具适配器 `studio-responsive-readability-audit@1.0.0`
- * 对站点测试副本的真实 HTML / CSS 文件按选择器块执行检查，输出精确到文件、行号、选择器与实测值的可定位结果。
+ * 消化链路 3（APP-21 · 静态确定性子集层）：
+ * 仅对无条件单规则块固定宽度/最小宽度（`min-width > 320px` 不被 `max-width` 豁免）、同一无条件规则块内的前景+背景对比度、
+ * HTML 缺失 `alt` 与首屏主按钮过多执行确定性源码定位；复杂 `@media` 响应式溢出与最终层叠对比度由真实浏览器渲染检查器补齐。
  */
 export function runApprovedResponsiveAuditTool(
   trialFiles: Readonly<Record<string, string>>,
@@ -1674,12 +1667,7 @@ export function runApprovedResponsiveAuditTool(
     if (fileName.endsWith('.css')) {
       const cleanCss = stripCssCommentsPreservingNewlines(content);
       const lineStarts = buildLineOffsetTable(cleanCss);
-      const ruleBlocks = parseCssLeafRuleBlocks(cleanCss);
-
-      let pageRootBgHex: string | null = null;
-      let pageRootTextHex: string | null = null;
-      let pageRootDeclLine = 0;
-      const pageRootSelectors = new Set<string>();
+      const ruleBlocks = parseTopLevelUnconditionalCssBlocks(cleanCss);
 
       for (const block of ruleBlocks) {
         const isRootBlock = isPageRootSelector(block.selector);
@@ -1693,21 +1681,26 @@ export function runApprovedResponsiveAuditTool(
           const val = match[2]!.trim();
           const declLine = lineNumberAtOffset(lineStarts, block.bodyStartOffset + (match.index ?? 0));
 
-          if (block.appliesAt320Px && (prop === 'width' || prop === 'min-width')) {
+          if (prop === 'min-width' || prop === 'width') {
             const pxMatch = val.match(/^(\d{3,4})px\b/);
             if (pxMatch?.[1]) {
               const px = Number(pxMatch[1]);
+              // CSS 规范中 min-width 优先级高于 max-width，故 min-width > 320px 无条件告警；width > 320px 仅在同块无 max-width 约束时告警
               const hasMaxWidthInSameBlock = /\bmax-width\s*:/i.test(block.body);
-              if (px > 320 && !hasMaxWidthInSameBlock) {
+              const overflows320 = prop === 'min-width' ? px > 320 : px > 320 && !hasMaxWidthInSameBlock;
+              if (overflows320) {
                 findings.push({
                   ruleId: 'mobile-320-overflow',
                   severity: 'warn',
                   file: fileName,
                   line: declLine,
                   selector: block.selector.slice(0, 80),
-                  measuredValue: `固定宽度 ${px}px > 320px 小屏视口`,
-                  plainExplanation: `选择器 ${block.selector} 在第 ${declLine} 行存在 ${px}px 固定宽度声明，在 320px 窄屏手机上会出现横向滚动条。`,
-                  plainFix: '改为 width: 100% 配合 max-width，让窄屏手机自动收缩。',
+                  measuredValue: `无条件 ${prop}: ${px}px > 320px 小屏视口`,
+                  plainExplanation: `选择器 ${block.selector} 在第 ${declLine} 行存在无条件 ${prop}: ${px}px 声明，在 320px 窄屏手机上会出现横向溢出。`,
+                  plainFix:
+                    prop === 'min-width'
+                      ? '移除大于 320px 的固定 min-width，改用自适应弹性宽度。'
+                      : '改为 width: 100% 配合 max-width，让窄屏手机自动收缩。',
                 });
               }
             }
@@ -1717,31 +1710,37 @@ export function runApprovedResponsiveAuditTool(
           if (!hexMatch?.[1]) continue;
           const hex = hexMatch[1];
 
-          if (isRootBlock) {
-            if (prop === '--site-bg' || prop === 'background' || prop === 'background-color') {
-              pageRootBgHex = hex;
-              pageRootSelectors.add(block.selector);
-              if (pageRootDeclLine === 0) pageRootDeclLine = declLine;
-            } else if (prop === '--site-text' || prop === 'color') {
-              pageRootTextHex = hex;
-              pageRootSelectors.add(block.selector);
-              if (pageRootDeclLine === 0) pageRootDeclLine = declLine;
-            }
-          } else {
-            if (prop === 'background' || prop === 'background-color') {
-              blockBgHex = hex;
-              if (blockColorLine === 0) blockColorLine = declLine;
-            } else if (prop === 'color') {
-              blockTextHex = hex;
-              if (blockColorLine === 0) blockColorLine = declLine;
-            }
+          if (
+            prop === 'background' ||
+            prop === 'background-color' ||
+            (isRootBlock && prop === '--site-bg')
+          ) {
+            blockBgHex = hex;
+            if (blockColorLine === 0) blockColorLine = declLine;
+          } else if (prop === 'color' || (isRootBlock && prop === '--site-text')) {
+            blockTextHex = hex;
+            if (blockColorLine === 0) blockColorLine = declLine;
           }
         }
 
-        // 非页面根选择器：仅当同一选择器规则块内同时显式声明了背景色与前景色时，才计算该选择器自身的对比度（严禁跨 .a / .b 合并！）
-        if (!isRootBlock && blockBgHex && blockTextHex && blockColorLine > 0) {
+        // 严格仅在同一顶层无条件规则块内同时声明了背景与前景色时计算对比度（彻底杜绝跨选择器或跨 @media 误合并）
+        if (blockBgHex && blockTextHex && blockColorLine > 0) {
           const ratio = measureContrastRatio(blockBgHex, blockTextHex);
-          if (ratio < 4.5) {
+          if (isRootBlock) {
+            findings.push({
+              ruleId: 'wcag-body-contrast',
+              severity: ratio < 4.5 ? 'warn' : 'info',
+              file: fileName,
+              line: blockColorLine,
+              selector: block.selector.slice(0, 80),
+              measuredValue: `${ratio}:1（背景 ${blockBgHex} / 正文 ${blockTextHex}）`,
+              plainExplanation:
+                ratio < 4.5
+                  ? `正文字体与页面背景对比度实测仅 ${ratio}:1，在户外手机屏幕下不易看清。`
+                  : `正文字体与页面背景对比度实测达 ${ratio}:1，满足手机端清晰阅读标准（>= 4.5:1）。`,
+              plainFix: ratio < 4.5 ? '加深文字颜色或调亮背景底色至对比度 >= 4.5:1。' : '当前对比度良好，无需修改。',
+            });
+          } else if (ratio < 4.5) {
             findings.push({
               ruleId: 'wcag-element-contrast',
               severity: 'warn',
@@ -1754,24 +1753,6 @@ export function runApprovedResponsiveAuditTool(
             });
           }
         }
-      }
-
-      // 页面根选择器（:root / html / body）：仅在同时显式定义了页面背景色与正文色时才输出正文对比度
-      if (pageRootBgHex && pageRootTextHex && pageRootDeclLine > 0) {
-        const ratio = measureContrastRatio(pageRootBgHex, pageRootTextHex);
-        findings.push({
-          ruleId: 'wcag-body-contrast',
-          severity: ratio < 4.5 ? 'warn' : 'info',
-          file: fileName,
-          line: pageRootDeclLine,
-          selector: [...pageRootSelectors].join(', ').slice(0, 80) || ':root / body',
-          measuredValue: `${ratio}:1（背景 ${pageRootBgHex} / 正文 ${pageRootTextHex}）`,
-          plainExplanation:
-            ratio < 4.5
-              ? `正文字体与页面背景对比度实测仅 ${ratio}:1，在户外手机屏幕下不易看清。`
-              : `正文字体与页面背景对比度实测达 ${ratio}:1，满足手机端清晰阅读标准（>= 4.5:1）。`,
-          plainFix: ratio < 4.5 ? '加深文字颜色或调亮背景底色至对比度 >= 4.5:1。' : '当前对比度良好，无需修改。',
-        });
       }
     }
 

@@ -77,4 +77,64 @@ export class CodexThinker implements Thinker {
       await removeTree(cwd);
     }
   }
+
+  /**
+   * APP-47：复用内置 Codex app-server 的既有只读隔离与零工具/零扩展/零网络/零 MCP 门禁执行脱敏图片候选提取。
+   * 绝不读取任何外部凭证文件，收到任何意外工具审批请求一律拒绝并终止。
+   */
+  async extractVisionJson(opts: {
+    systemPrompt: string;
+    userPrompt: string;
+    image: { mimeType: string; base64Data: string };
+    timeoutMs?: number;
+  }): Promise<{ modelLabel: string; rawJson: string }> {
+    const cwd = await makeTempDir('studio-vision-');
+    try {
+      const combinedPrompt = `${opts.systemPrompt}\n\n用户输入与要求：\n${opts.userPrompt}\n\n注意：不要调用任何命令或文件工具，直接查看随附图片并只输出上述要求的单个 JSON 对象。`;
+      const run = this.executor.start({
+        cwd,
+        prompt: combinedPrompt,
+        images: [opts.image],
+        ...(this.options.model ? { model: this.options.model } : {}),
+        timeoutMs: opts.timeoutMs ?? 75_000,
+        capabilities: resolveCapabilities({
+          fileAccess: 'worktree_read_only',
+          externalNetwork: 'off',
+          grantedMcp: [],
+        }),
+      });
+      const messages: string[] = [];
+      const hostNotes: string[] = [];
+      let exit: import('../executor/types.js').ExitOutcome | undefined;
+      let resolvedModel: string | undefined;
+      for await (const e of run.events) {
+        if (e.type === 'message') {
+          (e.source === 'host' ? hostNotes : messages).push(e.text);
+        } else if (e.type === 'isolation') {
+          resolvedModel = e.info.model;
+        } else if (e.type === 'permission_request') {
+          await run.respond(e.request.id, 'deny');
+        } else if (e.type === 'exit') {
+          exit = e.outcome;
+        }
+      }
+      if (exit?.kind !== 'exited' || exit.code !== 0) {
+        throw new Error(
+          hostNotes.at(-1) ?? messages.at(-1) ?? `内置多模态识图会话未正常完成（${exit?.kind ?? 'no_exit'}）。`,
+        );
+      }
+      const rawText = messages.at(-1) ?? '';
+      const firstBrace = rawText.indexOf('{');
+      const lastBrace = rawText.lastIndexOf('}');
+      if (firstBrace < 0 || lastBrace <= firstBrace) {
+        throw new Error('多模态模型返回格式无法解析为结构化候选列表，原稿未做任何改动。');
+      }
+      return {
+        modelLabel: `${this.displayName}${resolvedModel ? `（${resolvedModel}）` : ''}`,
+        rawJson: rawText.slice(firstBrace, lastBrace + 1),
+      };
+    } finally {
+      await removeTree(cwd);
+    }
+  }
 }

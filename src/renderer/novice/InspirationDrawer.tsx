@@ -1451,6 +1451,9 @@ export function InspirationDrawer({
                       {pin.lastUpgradeStatus === 'rechecked_unchanged' && (
                         <span className="tag">已重新核验（版本未变）</span>
                       )}
+                      {pin.lastUpgradeStatus === 'unverified_version' && (
+                        <span className="tag warn">无可信版本标识（未升级）</span>
+                      )}
                       {pin.lastUpgradeStatus === 'update_detected_pending' && (
                         <span className="tag warn">
                           发现新版本 {pin.lastUpgradeAttemptVersion ?? ''} 待试排
@@ -1472,6 +1475,8 @@ export function InspirationDrawer({
                           setNotice(`「${pin.candidateId}」当前无可用新版本，继续保持固定版本 ${pin.pinnedVersion}。`);
                         } else if (status === 'rechecked_unchanged') {
                           setNotice(`「${pin.candidateId}」已重新核验通过，固定版本 ${pin.pinnedVersion} 保持不变。`);
+                        } else if (status === 'unverified_version') {
+                          setNotice(`「${pin.candidateId}」尚未获得主进程可信不可变版本号，已拒绝升级并继续保持当前版本 ${pin.pinnedVersion}。`);
                         } else if (status === 'update_detected_pending') {
                           setNotice(`「${pin.candidateId}」检测到新版本，尚未自动覆盖当前固定版本。`);
                         } else if (status === 'succeeded') {

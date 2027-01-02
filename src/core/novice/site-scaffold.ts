@@ -9,6 +9,9 @@ import { withProjectWriteLock } from '../git/project-lock.js';
 import {
   buildSanitizedPublicImageBuffer,
   materializePublishedAssetFile,
+  MAX_IMAGE_ASSET_BYTES,
+  MAX_SITE_TEXT_FILE_BYTES,
+  MAX_SPEC_DOC_FILE_BYTES,
   readStoredOriginalAssetBuffer,
 } from '../persistence/project-assets.js';
 import {
@@ -33,7 +36,18 @@ import {
 } from './template-catalog.js';
 
 export const FROZEN_SPEC_V1_REL_PATH = 'docs/requirements/spec.v1.0.json';
-const MAX_SPEC_FILE_BYTES = 2 * 1024 * 1024;
+export { MAX_SITE_TEXT_FILE_BYTES, MAX_SPEC_DOC_FILE_BYTES };
+
+export function resolveScaffoldReadPolicy(relPath: string): { maxBytes: number; kindLabel: string } {
+  const normalized = relPath.replace(/\\/g, '/');
+  if (normalized.startsWith('docs/requirements/')) {
+    return { maxBytes: MAX_SPEC_DOC_FILE_BYTES, kindLabel: '冻结规格文件' };
+  }
+  if (normalized.startsWith('assets/published/')) {
+    return { maxBytes: MAX_IMAGE_ASSET_BYTES, kindLabel: '公开图片素材文件' };
+  }
+  return { maxBytes: MAX_SITE_TEXT_FILE_BYTES, kindLabel: '站点脚手架文本文件' };
+}
 
 export const MANAGED_SCAFFOLD_REL_PATHS: readonly string[] = Object.freeze([
   '.gitignore',
@@ -130,6 +144,7 @@ async function readSafeBytes(
     throw new DemoSpecNotFrozenError(`拒绝读取规格文件：目标文件是符号链接或非普通文件（${relPath}）。`);
   }
 
+  const policy = resolveScaffoldReadPolicy(relPath);
   let fh: fsp.FileHandle | undefined;
   try {
     fh = await fsp.open(
@@ -137,12 +152,12 @@ async function readSafeBytes(
       fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
     );
     const st = await fh.stat();
-    if (!st.isFile() || st.nlink !== 1 || st.size > MAX_SPEC_FILE_BYTES) {
-      throw new DemoSpecNotFrozenError(`冻结规格文件大小异常（${relPath}）。`);
+    if (!st.isFile() || st.nlink !== 1 || st.size > policy.maxBytes) {
+      throw new DemoSpecNotFrozenError(`${policy.kindLabel}大小或链接属性异常（${relPath}）。`);
     }
     const realTarget = await fsp.realpath(targetAbs);
     if (realTarget !== targetAbs || !isInsideRoot(realTarget, realProjectRoot)) {
-      throw new DemoSpecNotFrozenError(`拒绝读取规格文件：文件真实路径越出项目边界（${relPath}）。`);
+      throw new DemoSpecNotFrozenError(`拒绝读取${policy.kindLabel}：文件真实路径越出项目边界（${relPath}）。`);
     }
     return await fh.readFile();
   } finally {

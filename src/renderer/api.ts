@@ -411,6 +411,7 @@ interface StudioApi {
       checkStatus:
         | 'no_update_available'
         | 'rechecked_unchanged'
+        | 'unverified_version'
         | 'update_detected_pending'
         | 'succeeded'
         | 'rolled_back_on_failure';

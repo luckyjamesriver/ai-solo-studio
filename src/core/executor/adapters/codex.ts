@@ -809,7 +809,14 @@ export class CodexExecutor implements Executor {
         // 等待 MCP 启动通知：此时仍有服务器启动则 mcpBreach 会中止任务
         await new Promise((r) => timers.push(setTimeout(r, this.options.mcpSettleMs ?? 1500)));
         if (abortedForIsolation || finished || stopRequested || timedOut) return;
-        const r = await request('turn/start', { threadId, input: [{ type: 'text', text: opts.prompt }], ...cfg.turnOverrides });
+        const turnInputItems: Array<Record<string, unknown>> = [
+          { type: 'text', text: opts.prompt },
+          ...(opts.images ?? []).map((img) => ({
+            type: 'image',
+            url: `data:${img.mimeType};base64,${img.base64Data}`,
+          })),
+        ];
+        const r = await request('turn/start', { threadId, input: turnInputItems, ...cfg.turnOverrides });
         turnId = r?.turn?.id ?? turnId;
         if (stopRequested || timedOut) interrupt();
       })().catch((e: Error) => {

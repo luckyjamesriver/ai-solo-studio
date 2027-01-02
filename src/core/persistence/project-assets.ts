@@ -36,6 +36,8 @@ export class AssetValidationError extends Error {
   }
 }
 
+export const MAX_SPEC_DOC_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_SITE_TEXT_FILE_BYTES = 4 * 1024 * 1024;
 export const MAX_IMAGE_ASSET_BYTES = 10 * 1024 * 1024;
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);

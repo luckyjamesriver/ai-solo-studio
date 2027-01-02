@@ -385,6 +385,26 @@ describe('安全基线（防回归）', () => {
     const inspStoreSrc = read('src/core/novice/inspiration-store.ts');
     expect(inspStoreSrc).toContain('InspirationGlobalMutationInputSchema.parse(rawInput)');
     expect(inspStoreSrc).toContain('InspirationProjectMutationInputSchema.parse(rawInput)');
+    expect(inspStoreSrc).toContain('TrialUpgradePinnedResourceOptionsSchema.parse(rawOpts)');
+    const inspSchemaSrc = stripComments(read('src/core/novice/inspiration-schema.ts'));
+    for (const strictSchemaName of [
+      'InspirationGlobalMutationInputSchema',
+      'InspirationProjectMutationInputSchema',
+      'TrialUpgradePinnedResourceOptionsSchema',
+    ]) {
+      const declIdx = inspSchemaSrc.indexOf(`export const ${strictSchemaName}`);
+      expect(declIdx, `${strictSchemaName} 定义缺失`).toBeGreaterThan(-1);
+      const semiIdx = inspSchemaSrc.indexOf(';', declIdx);
+      expect(inspSchemaSrc.slice(declIdx, semiIdx), `${strictSchemaName} 必须启用 .strict()`).toContain(
+        '.strict()',
+      );
+    }
+    const projMutPreloadBody =
+      /interface InspirationProjectMutationInput \{([\s\S]*?)\}/.exec(preload)?.[1] ?? '';
+    expect(
+      projMutPreloadBody,
+      'M01：preload InspirationProjectMutationInput 严禁暴露调用方自报版本/许可证/补丁升级字段',
+    ).not.toMatch(/\b(?:newVersion|newCodeLicense|newStylePatch|breakingChangeNote)\b/);
 
     // 每个 IPC 通道在主进程中都有处理函数，且主进程处理函数的参数形态同样固定
     const main = read('src/main/index.ts');

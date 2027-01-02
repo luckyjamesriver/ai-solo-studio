@@ -54,6 +54,7 @@ import {
 } from './demo-state.js';
 import type { RequirementFreezeSnapshot } from './requirements-store.js';
 import type { ManualEditConflict, SiteContentRecord } from './content-schema.js';
+import { MAX_SITE_TEXT_FILE_BYTES } from '../persistence/project-assets.js';
 import {
   DemoSpecNotFrozenError,
   hasVerifiedFrozenSpec,
@@ -163,7 +164,7 @@ async function detectStageFromIndexHtml(projectRoot: string): Promise<DemoStage 
     const realRoot = await fsp.realpath(projectRoot);
     const indexAbs = path.join(realRoot, 'index.html');
     const st = await fsp.lstat(indexAbs);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > 1024 * 1024) return null;
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SITE_TEXT_FILE_BYTES) return null;
     const html = await fsp.readFile(indexAbs, 'utf8');
     const m = html.match(/\bdata-demo-stage=["']([a-z0-9_]+)["']/i);
     if (!m) return null;

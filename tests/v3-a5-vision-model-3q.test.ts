@@ -16,6 +16,7 @@ import { DemoStore } from '../src/core/novice/demo-store.js';
 import {
   discoverPublicGitHubTopN,
   fetchPublicInspirationPageSafely,
+  isVerifiedImmutableResourceVersion,
   runApprovedResponsiveAuditTool,
 } from '../src/core/novice/inspiration-engine.js';
 import { DigestTrialRecordSchema, type InspirationCandidate } from '../src/core/novice/inspiration-schema.js';
@@ -25,7 +26,7 @@ import {
 } from '../src/core/novice/inspiration-store.js';
 import { RequirementsStore } from '../src/core/novice/requirements-store.js';
 import { renderV3SiteArtifacts } from '../src/core/novice/site-renderer.js';
-import { scaffoldNoviceSite } from '../src/core/novice/site-scaffold.js';
+import { resolveScaffoldReadPolicy, scaffoldNoviceSite } from '../src/core/novice/site-scaffold.js';
 import { listNoviceTemplates } from '../src/core/novice/template-catalog.js';
 import { RecordStore } from '../src/core/persistence/index.js';
 import {
@@ -34,6 +35,7 @@ import {
   inspectImageBuffer,
   sampleImageRegionVisuals,
 } from '../src/core/persistence/project-assets.js';
+import { testSandboxRunner } from './helpers.js';
 
 const tmpDirs: string[] = [];
 async function makeTmp(prefix: string): Promise<string> {
@@ -1106,7 +1108,7 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
           { status: 200, headers: { 'content-type': 'application/json' } },
         )) as typeof fetch,
     });
-    expect(ghDiscovered.candidates[0]!.verifiedVersion).toMatch(/^sha256:[0-9a-f]{16}$/);
+    expect(ghDiscovered.candidates[0]!.verifiedVersion).toBe('unverified-head');
 
     const pInsp = new ProjectInspirationStore({
       projectId: 'proj-r2',
@@ -1149,5 +1151,522 @@ describe('AISS-APP-V3 A5 增补：多模态识图核对（APP-47）、真实模�
     expect((await pInsp.getView()).projectRecord.pinnedResources).toHaveLength(1);
     await pInsp.undoAppliedTrial(tA.trial.id);
     expect((await pInsp.getView()).projectRecord.pinnedResources).toHaveLength(0);
+  });
+
+  it('机制级简化与 R02 大图全生命周期探针（M01 主进程唯一版本事实源 / M06 在线查询+快照+个人库彻底分离 / M05 静态确定性+真实浏览器回调 / R02 >2.4MiB 真实大图片全链路）', async () => {
+    // ── 1. M01：不可变版本判定、GitHub 无 commit SHA 诚实标 unverified-head（不随 description 波动伪造版本）、运行时严格拒绝调用方自报 newVersion/newCodeLicense ──
+    expect(isVerifiedImmutableResourceVersion('1.2.3')).toBe(true);
+    expect(isVerifiedImmutableResourceVersion('v2.0.1-rc.1')).toBe(true);
+    expect(
+      isVerifiedImmutableResourceVersion('commit:4b9a34a2d29b3eb7a6de37ecd8580cfb0e1b1124'),
+    ).toBe(true);
+    expect(isVerifiedImmutableResourceVersion('unverified-head')).toBe(false);
+    expect(isVerifiedImmutableResourceVersion('clue-v1')).toBe(false);
+    expect(isVerifiedImmutableResourceVersion('sha256:0123456789abcdef')).toBe(false);
+    expect(isVerifiedImmutableResourceVersion('NOT_A_VERSION')).toBe(false);
+
+    let descText = 'Initial description';
+    let commitShaField: string | undefined;
+    const ghFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          total_count: 1,
+          incomplete_results: false,
+          items: [
+            {
+              id: 7711,
+              full_name: 'acme/editorial-type',
+              html_url: 'https://github.com/acme/editorial-type',
+              description: descText,
+              stargazers_count: 66,
+              language: 'CSS',
+              default_branch: 'main',
+              pushed_at: '2026-12-10T00:00:00Z',
+              ...(commitShaField ? { default_branch_commit_sha: commitShaField } : {}),
+              size: 80,
+              license: { spdx_id: 'MIT' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch;
+
+    const gh1 = await discoverPublicGitHubTopN({ category: 'editorial_notes', topN: 5, fetchFn: ghFetch });
+    descText = 'Edited description without commit sha';
+    const gh2 = await discoverPublicGitHubTopN({ category: 'editorial_notes', topN: 5, fetchFn: ghFetch });
+    expect(gh1.candidates[0]!.verifiedVersion).toBe('unverified-head');
+    expect(gh2.candidates[0]!.verifiedVersion).toBe('unverified-head');
+
+    commitShaField = '4b9a34a2d29b3eb7a6de37ecd8580cfb0e1b1124';
+    const gh3 = await discoverPublicGitHubTopN({ category: 'editorial_notes', topN: 5, fetchFn: ghFetch });
+    expect(gh3.candidates[0]!.verifiedVersion).toBe(
+      'commit:4b9a34a2d29b3eb7a6de37ecd8580cfb0e1b1124',
+    );
+
+    // ── 2. M06：彻底分离在线查询结果、查询快照与个人资源库（空结果、缓存命中、强制刷新、分页、分类切换、自定义 Top N） ──
+    const m06GlobalDir = await makeTmp('global-m06');
+    let ghApiHits = 0;
+    let ghMockTotal = 1;
+    let ghMockItemsFactory = (page: number, perPage: number) =>
+      page === 1
+        ? [
+            {
+              id: 8101,
+              full_name: 'studio/only-live-item',
+              html_url: 'https://github.com/studio/only-live-item',
+              description: 'Pricing cards layout',
+              stargazers_count: 150,
+              language: 'CSS',
+              default_branch: 'main',
+              pushed_at: '2026-12-15T00:00:00Z',
+              size: 90,
+              license: { spdx_id: 'MIT' },
+            },
+          ].slice(0, perPage)
+        : [];
+
+    const m06Global = new GlobalInspirationStore({
+      dataDir: m06GlobalDir,
+      fetchFn: (async (input: string | URL | Request) => {
+        ghApiHits += 1;
+        const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const page = Number(u.searchParams.get('page') ?? '1');
+        const perPage = Number(u.searchParams.get('per_page') ?? '30');
+        return new Response(
+          JSON.stringify({
+            total_count: ghMockTotal,
+            incomplete_results: false,
+            items: ghMockItemsFactory(page, perPage),
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    await m06Global.updateSettings({ onlineDiscoveryMode: 'consented_online', topN: 10 });
+
+    // 先在个人资源库导入一条高赞参考素材，验证绝不会污染在线查询榜单
+    await m06Global.executeGlobalMutation({
+      action: 'import_material',
+      category: 'service_pricing',
+      rawText: '个人手工摘录的留白排版原则：保持高对比与清晰分组。',
+      userNote: '个人库私藏',
+    });
+
+    // (a) 在线查询返回 1 条 -> 榜单仅含该 1 条（个人库与内置条目零混入）
+    const liveOne = await m06Global.discoverCategory({
+      category: 'service_pricing',
+      forceRefresh: true,
+    });
+    expect(liveOne.popularLeaderboard.map((e) => e.id)).toEqual(['gh-studio-only-live-item']);
+    const hitsAfterLiveOne = ghApiHits;
+
+    // (b) 缓存命中 -> 零额外网络请求，榜单仍精确为 ['gh-studio-only-live-item']
+    const cachedOne = await m06Global.discoverCategory({
+      category: 'service_pricing',
+      forceRefresh: false,
+    });
+    expect(ghApiHits).toBe(hitsAfterLiveOne);
+    expect(cachedOne.popularLeaderboard.map((e) => e.id)).toEqual(['gh-studio-only-live-item']);
+
+    // (c) 强制刷新返回 0 条 -> 榜单立即清空为 []，且后续缓存命中与 getView 保持 []（绝不回退 lib.candidates 历史候选）
+    ghMockTotal = 0;
+    ghMockItemsFactory = () => [];
+    const liveEmpty = await m06Global.discoverCategory({
+      category: 'service_pricing',
+      forceRefresh: true,
+    });
+    expect(liveEmpty.popularLeaderboard).toEqual([]);
+    const hitsAfterEmpty = ghApiHits;
+    const cachedEmpty = await m06Global.discoverCategory({
+      category: 'service_pricing',
+      forceRefresh: false,
+    });
+    expect(ghApiHits).toBe(hitsAfterEmpty);
+    expect(cachedEmpty.popularLeaderboard).toEqual([]);
+    expect((await m06Global.getView('service_pricing')).popularLeaderboard).toEqual([]);
+
+    // (d) 分类切换：切换到尚未执行在线查询的 gallery_portfolio -> 榜单为空（无跨分类污染）
+    const galleryUnqueried = await m06Global.getView('gallery_portfolio');
+    expect(galleryUnqueried.popularLeaderboard).toEqual([]);
+
+    // (e) 分页拉取 + 自定义 Top N（Top 10 -> Top 5 命中缓存切片 -> Top 12 触发扩容拉取）
+    ghMockTotal = 14;
+    ghMockItemsFactory = (page, perPage) => {
+      const all = Array.from({ length: 14 }, (_, idx) => ({
+        id: 8200 + idx,
+        full_name: `studio/grid-item-${idx + 1}`,
+        html_url: `https://github.com/studio/grid-item-${idx + 1}`,
+        description: `Responsive gallery card layout ${idx + 1}`,
+        stargazers_count: 500 - idx * 10,
+        language: 'CSS',
+        default_branch: 'main',
+        pushed_at: '2026-12-18T00:00:00Z',
+        size: 100,
+        license: { spdx_id: 'MIT' },
+      }));
+      const start = (page - 1) * perPage;
+      return all.slice(start, start + perPage);
+    };
+    const top10Gallery = await m06Global.discoverCategory({
+      category: 'gallery_portfolio',
+      forceRefresh: true,
+    });
+    expect(top10Gallery.popularLeaderboard).toHaveLength(10);
+    const hitsAfterTop10 = ghApiHits;
+
+    // Top 10 -> Top 5：直接从本次查询快照 matchedCandidateIds 切片，零额外网络请求
+    const top5Mut = await m06Global.executeGlobalMutation({
+      action: 'update_settings',
+      category: 'gallery_portfolio',
+      topN: 5,
+    });
+    expect(top5Mut.view.popularLeaderboard).toHaveLength(5);
+    const top5Cached = await m06Global.discoverCategory({
+      category: 'gallery_portfolio',
+      forceRefresh: false,
+    });
+    expect(top5Cached.popularLeaderboard).toHaveLength(5);
+    expect(ghApiHits).toBe(hitsAfterTop10);
+
+    // 扩大至自定义 Top 15（超过上次已缓存候选池 14 条上限时触发重拉）
+    await m06Global.executeGlobalMutation({
+      action: 'update_settings',
+      category: 'gallery_portfolio',
+      topN: 15,
+    });
+    const top15Fetched = await m06Global.discoverCategory({
+      category: 'gallery_portfolio',
+      forceRefresh: false,
+    });
+    expect(ghApiHits).toBeGreaterThan(hitsAfterTop10);
+    expect(top15Fetched.popularLeaderboard).toHaveLength(14);
+    // 切回 service_pricing 分类仍保持其自身空快照，互不串榜
+    expect((await m06Global.getView('service_pricing')).popularLeaderboard).toEqual([]);
+
+    // ── 3. M01 运行时反向验证 + M05 静态确定性规则与真实浏览器回调合并 ──
+    const m01Repo = await makeTmp('repo-m01-m05');
+    await G.initRepo(m01Repo);
+    const m01Store = await RecordStore.open(path.join(m01Repo, '.studio'));
+    const m01Content = new SiteContentStore({
+      projectId: 'proj-m01',
+      projectRoot: m01Repo,
+      getRecordStore: async () => m01Store,
+    });
+    let browserAuditCalls = 0;
+    const m01Insp = new ProjectInspirationStore({
+      projectId: 'proj-m01',
+      projectRoot: m01Repo,
+      getRecordStore: async () => m01Store,
+      globalStore: m06Global,
+      siteContentStore: m01Content,
+      inspectSiteInRealBrowser: async () => {
+        browserAuditCalls += 1;
+        return [
+          {
+            ruleId: 'browser-responsive-overflow',
+            severity: 'warn',
+            file: 'index.html',
+            line: 1,
+            selector: 'div.hero-banner @320px',
+            measuredValue: '视口 320px 下内容总宽 480px（超出 160px）',
+            plainExplanation: '真实浏览器在 320px 视口测出横向溢出。',
+            plainFix: '改为流式宽度。',
+          },
+        ];
+      },
+    });
+
+    // 绑定一个 unverified-head 在线候选：试升级必须诚实返回 unverified_version 且 upgraded === false
+    const unverifiedCandId = 'gh-studio-grid-item-1';
+    const unvTrial = await m01Insp.runPrincipleDigest({
+      candidateId: unverifiedCandId,
+      principleText: '舒展留白 airy',
+    });
+    await m01Insp.applyTrialToSite(unvTrial.trial.id);
+
+    const unvUpgrade = await m01Insp.trialUpgradePinnedResource({ candidateId: unverifiedCandId });
+    expect(unvUpgrade.upgraded).toBe(false);
+    expect(unvUpgrade.checkStatus).toBe('unverified_version');
+    expect(unvUpgrade.binding.lastUpgradeStatus).toBe('unverified_version');
+
+    // 运行时反向验证：无论通过 executeProjectMutation 还是直接向 trialUpgradePinnedResource 注入 newVersion / newCodeLicense 均被 .strict() Zod 硬拒绝
+    for (const forbiddenPayload of [
+      { action: 'trial_upgrade_pinned_resource', candidateId: unverifiedCandId, newVersion: '9.9.9' },
+      { action: 'trial_upgrade_pinned_resource', candidateId: unverifiedCandId, newCodeLicense: 'MIT' },
+      {
+        action: 'trial_upgrade_pinned_resource',
+        candidateId: unverifiedCandId,
+        newStylePatch: { spacingScale: 'compact' },
+      },
+      {
+        action: 'trial_upgrade_pinned_resource',
+        candidateId: unverifiedCandId,
+        breakingChangeNote: 'forged',
+      },
+    ]) {
+      await expect(m01Insp.executeProjectMutation(forbiddenPayload)).rejects.toThrow();
+    }
+    await expect(
+      m01Insp.trialUpgradePinnedResource({
+        candidateId: unverifiedCandId,
+        newVersion: '9.9.9',
+      } as unknown as { candidateId: string }),
+    ).rejects.toThrow();
+
+    // M05：min-width > 320px 即使同块写了 max-width: 100% 也绝不可被错误豁免；互斥 @media 绝不跨块拼凑对比度误报
+    const minWidthTrap = runApprovedResponsiveAuditTool({
+      'trap.css': '.wide-card { min-width: 640px; max-width: 100%; }',
+    });
+    expect(minWidthTrap).toHaveLength(1);
+    expect(minWidthTrap[0]!.ruleId).toBe('mobile-320-overflow');
+
+    const mutuallyExclusiveMedia = runApprovedResponsiveAuditTool({
+      'media.css':
+        '@media (max-width: 500px) { body { color: #ffffff; } }\n@media (min-width: 768px) { body { background: #ffffff; } }',
+    });
+    expect(mutuallyExclusiveMedia).toEqual([]);
+
+    await fs.writeFile(
+      path.join(m01Repo, 'index.html'),
+      '<!doctype html><html lang="zh-CN"><body><h1>Browser Hook Test</h1></body></html>',
+      'utf8',
+    );
+    const mergedAudit = await m01Insp.runApprovedToolAudit();
+    expect(browserAuditCalls).toBe(1);
+    expect(mergedAudit.trial.mobileCheckPassed).toBe(false);
+    expect(
+      mergedAudit.trial.toolFindings.some((f) => f.ruleId === 'browser-responsive-overflow'),
+    ).toBe(true);
+
+    // ── 4. R02：按文件用途统一大小限制（规格 2MiB / 脚手架文本 4MiB / 公开图片 10MiB）+ >2.4MiB 真实大图片完整生命周期验证 ──
+    expect(resolveScaffoldReadPolicy('docs/requirements/SPEC.md').maxBytes).toBe(2 * 1024 * 1024);
+    expect(resolveScaffoldReadPolicy('index.html').maxBytes).toBe(4 * 1024 * 1024);
+    expect(resolveScaffoldReadPolicy('assets/published/hero.png').maxBytes).toBe(10 * 1024 * 1024);
+
+    const makeLargeTruecolorPngWithPrivateText = (
+      width: number,
+      height: number,
+      seedOffset: number,
+      privateMarker: string,
+    ): Buffer => {
+      const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const crcTable = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crcTable[i] = c >>> 0;
+      }
+      const crc32 = (buf: Buffer): number => {
+        let c = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const t = Buffer.from(type, 'ascii');
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+        return Buffer.concat([len, t, data, crc]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(width, 0);
+      ihdr.writeUInt32BE(height, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2; // truecolor RGB
+      const rowStride = 1 + width * 3;
+      const raw = Buffer.alloc(height * rowStride);
+      let prng = (0x9e3779b9 ^ (seedOffset * 0x85ebca6b)) >>> 0;
+      if (prng === 0) prng = 1;
+      for (let y = 0; y < height; y++) {
+        const rowStart = y * rowStride;
+        raw[rowStart] = 0;
+        for (let x = 0; x < width; x++) {
+          const px = rowStart + 1 + x * 3;
+          prng ^= prng << 13;
+          prng ^= prng >>> 17;
+          prng ^= prng << 5;
+          raw[px] = prng & 0xff;
+          raw[px + 1] = (prng >>> 8) & 0xff;
+          raw[px + 2] = (prng >>> 16) & 0xff;
+        }
+      }
+      // level: 0 生成标准 RFC1950 未压缩存储块，确保脱敏前后真实 PNG 体积均 > 2.4 MiB
+      const idat = zlib.deflateSync(raw, { level: 0 });
+      const textPayload = Buffer.concat([
+        Buffer.from('Comment\0', 'ascii'),
+        Buffer.from(privateMarker, 'ascii'),
+      ]);
+      return Buffer.concat([
+        sig,
+        chunk('IHDR', ihdr),
+        chunk('tEXt', textPayload),
+        chunk('IDAT', idat),
+        chunk('IEND', Buffer.alloc(0)),
+      ]);
+    };
+
+    const r02ExtDir = await makeTmp('r02-ext');
+    const largeOrigPng = makeLargeTruecolorPngWithPrivateText(
+      900,
+      950,
+      19,
+      'R02_PRIVATE_CAMERA_SERIAL_8821',
+    );
+    expect(largeOrigPng.byteLength).toBeGreaterThan(2_400_000);
+    const largeOrigPath = path.join(r02ExtDir, 'studio-work-large.png');
+    await fs.writeFile(largeOrigPath, largeOrigPng);
+    const exportedStaticZipPath = path.join(r02ExtDir, 'r02-static-site.zip');
+    const exportedBackupZipPath = path.join(r02ExtDir, 'r02-project-backup.zip');
+
+    const r02Repo = await makeTmp('r02-repo');
+    await G.initRepo(r02Repo);
+    const r02Prefs = await makeTmp('r02-prefs');
+    const r02Ctrl = new TaskController({
+      repo: r02Repo,
+      makeExecutor: () => new FakeExecutor([]),
+      fallbackSandboxRunner: testSandboxRunner(),
+      pickDirectory: async () => null,
+      pickImageFiles: async () => [largeOrigPath],
+      pickZipSavePath: async () => exportedStaticZipPath,
+      pickBackupSavePath: async () => exportedBackupZipPath,
+      pickBackupOpenPath: async () => exportedBackupZipPath,
+      prefs: new TaskPrefs(r02Prefs),
+    });
+
+    // 1) 导入 >2.4 MiB 真实大图并关联公开条目 + 独立详情页
+    await r02Ctrl.siteMutateContent({
+      action: 'save_brief',
+      siteTitle: '山海银盐大画幅工坊',
+      whatWeDo: '8x10 大画幅银盐接触印相与收藏装裱',
+      whoReads: '画廊策展人与影像收藏者',
+      desiredVisitorAction: '浏览巨幅作品细节并预约看片',
+    });
+    const impLarge = await r02Ctrl.siteMutateContent({
+      action: 'pick_and_import_images',
+      publicApproved: true,
+    });
+    const largeAsset = impLarge.workspace.record.assets[0]!;
+    expect(largeAsset.byteSize).toBeGreaterThan(2_400_000);
+
+    await r02Ctrl.siteMutateContent({
+      action: 'upsert_item',
+      id: 'contact-print-8x10',
+      title: '8x10 铂金印相原作装裱',
+      summary: '纯棉无酸水彩纸手工涂布印相',
+      body: '每幅均附暗房冲印编号与无酸卡纸装裱说明。',
+      hasDetailPage: true,
+      assetIds: [largeAsset.id],
+      priceKind: 'amount',
+      amountMinor: 128000,
+    });
+
+    const draftForR02 = await r02Ctrl.getRequirementDraft();
+    await r02Ctrl.saveRequirementDraft({
+      step6: {
+        assumptions: draftForR02.draft.step6.assumptions.map((a) => ({ ...a, confirmed: true })),
+      },
+    });
+    await r02Ctrl.freezeRequirementSpec();
+
+    // 2) 初次生成 -> 再生成（Demo 1 -> Demo 2 -> Demo 3），全程经 readSafeBytes 读取 >2.4MiB 公开派生图零报错
+    await r02Ctrl.demoBootstrap({ stage: 'demo_1_visual' });
+    const publishedImgPath = path.join(
+      r02Repo,
+      'assets',
+      'published',
+      `${largeAsset.id}${largeAsset.ext}`,
+    );
+    const publishedBytes1 = await fs.readFile(publishedImgPath);
+    expect(publishedBytes1.byteLength).toBeGreaterThan(2_400_000);
+    expect(publishedBytes1.toString('ascii')).not.toContain('R02_PRIVATE_CAMERA_SERIAL_8821');
+
+    await r02Ctrl.demoBootstrap({ stage: 'demo_2_interactive' });
+    await r02Ctrl.demoBootstrap({ stage: 'demo_3_candidate' });
+
+    // 3) 用户手工替换 >2.4MiB 公开图片后再生成，验证手改大图同样无损保留
+    const customRetouchedLargePng = buildSanitizedPublicImageBuffer(
+      makeLargeTruecolorPngWithPrivateText(905, 955, 73, 'STRIP_ME'),
+      'png',
+    );
+    expect(customRetouchedLargePng.byteLength).toBeGreaterThan(2_450_000);
+    await fs.writeFile(publishedImgPath, customRetouchedLargePng);
+    await G.commitPaths(
+      r02Repo,
+      [`assets/published/${largeAsset.id}${largeAsset.ext}`],
+      'user: retouch high-res published png',
+    );
+    await r02Ctrl.demoBootstrap({ stage: 'demo_3_candidate' });
+    expect(Buffer.compare(await fs.readFile(publishedImgPath), customRetouchedLargePng)).toBe(0);
+
+    // 4) 双轨验收 -> 发布预检 -> 静态站点 ZIP 导出
+    const machineAcc = await r02Ctrl.demoRunAcceptance({ mode: 'machine_only' });
+    expect(machineAcc.acceptance.machineTrack.status).toBe('passed');
+    const finalAcc = await r02Ctrl.demoRunAcceptance({
+      mode: 'user_only',
+      expectedCommitSha: machineAcc.currentCommitSha!,
+      expectedStage: 'demo_3_candidate',
+      userConfirmations: {
+        layoutResponsive: true,
+        coreFlow: true,
+        copyAndAssets: true,
+        annotationsResolved: true,
+      },
+    });
+    expect(finalAcc.acceptance.publishUnlocked).toBe(true);
+
+    const preflight = await r02Ctrl.publishRunPreflight();
+    expect(preflight.preflight.status).toBe('ready');
+    expect(preflight.preflight.blockingReasons).toEqual([]);
+    const zipExport = await r02Ctrl.publishExportStaticZip();
+    expect(zipExport.cancelled).toBe(false);
+    const staticZipStat = await fs.stat(exportedStaticZipPath);
+    expect(staticZipStat.size).toBeGreaterThan(2_400_000);
+    const staticZipRaw = await fs.readFile(exportedStaticZipPath);
+    expect(staticZipRaw.toString('latin1')).not.toContain('R02_PRIVATE_CAMERA_SERIAL_8821');
+
+    // 5) 项目脱敏备份导出与恢复至空白新项目
+    const backupRes = await r02Ctrl.siteMutateContent({ action: 'export_sanitized_backup' });
+    expect(backupRes.cancelled).not.toBe(true);
+    expect((await fs.stat(exportedBackupZipPath)).size).toBeGreaterThan(2_400_000);
+
+    const restoredRepo = await makeTmp('r02-restored-repo');
+    await G.initRepo(restoredRepo);
+    const restoredCtrl = new TaskController({
+      repo: restoredRepo,
+      makeExecutor: () => new FakeExecutor([]),
+      pickDirectory: async () => null,
+      pickBackupOpenPath: async () => exportedBackupZipPath,
+      prefs: new TaskPrefs(await makeTmp('r02-restored-prefs')),
+    });
+    const restoredWs = await restoredCtrl.siteMutateContent({ action: 'restore_sanitized_backup' });
+    expect(restoredWs.workspace.record.assets).toHaveLength(1);
+    expect(restoredWs.workspace.record.assets[0]!.byteSize).toBe(largeOrigPng.byteLength);
+    const restoredOrigBytes = await fs.readFile(
+      path.join(
+        restoredRepo,
+        '.studio',
+        'assets',
+        'originals',
+        `${largeAsset.id}${largeAsset.ext}`,
+      ),
+    );
+    expect(Buffer.compare(restoredOrigBytes, largeOrigPng)).toBe(0);
+
+    // 6) 反向安全边界：冻结规格文件超过 2MiB 仍被严格拒绝，未因放宽图片上限而削弱规格文本上限保护
+    await fs.writeFile(
+      path.join(r02Repo, 'docs', 'requirements', 'spec.v1.0.json'),
+      'x'.repeat(2 * 1024 * 1024 + 64),
+      'utf8',
+    );
+    await G.commitPaths(r02Repo, ['docs/requirements/spec.v1.0.json'], 'test oversized spec');
+    await expect(
+      scaffoldNoviceSite({
+        projectRoot: r02Repo,
+        stage: 'demo_3_candidate',
+        preserveCustomizations: true,
+        allowExistingManagedFiles: true,
+      }),
+    ).rejects.toThrow(/冻结规格文件大小或链接属性异常/);
   });
 });

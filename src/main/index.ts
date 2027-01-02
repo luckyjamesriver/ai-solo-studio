@@ -33,9 +33,18 @@ import { inspectBlankProjectDirectory } from '../core/persistence/project-init.j
 import { BudgetGuard } from '../core/app/budget-guard.js';
 import { EntryModeStore } from '../core/novice/entry-mode.js';
 import { GlobalInspirationStore } from '../core/novice/inspiration-store.js';
-import { InspirationCategorySchema, type InspirationCategory } from '../core/novice/inspiration-schema.js';
+import { measureContrastRatio } from '../core/novice/inspiration-engine.js';
+import {
+  InspirationCategorySchema,
+  type InspirationCategory,
+  type ToolAuditFinding,
+} from '../core/novice/inspiration-schema.js';
 import { listNoviceTemplates } from '../core/novice/template-catalog.js';
-import { stopAllDemoPreviewServers } from '../core/novice/demo-preview-server.js';
+import {
+  DemoPreviewServer,
+  globalDemoPreviewRegistry,
+  stopAllDemoPreviewServers,
+} from '../core/novice/demo-preview-server.js';
 import { CloudflarePagesConfigStore } from '../core/novice/cloudflare-pages.js';
 import { DisclosureStore, buildDisclosure } from '../core/app/disclosure.js';
 import { AppStore } from '../core/app/app-store.js';
@@ -457,6 +466,300 @@ function controllerFor(projectId: unknown): TaskController {
   return openProjects.require(projectId).controller;
 }
 
+interface BrowserViewportProbeSample {
+  selector: string;
+  fgHex: string;
+  bgHex: string;
+  isLargeText: boolean;
+}
+
+interface BrowserViewportProbeResult {
+  innerWidth: number;
+  clientWidth: number;
+  scrollWidth: number;
+  overflowCulprit: { selector: string; width: number; right: number } | null;
+  headingMissingOrClipped: boolean;
+  contrastSamples: BrowserViewportProbeSample[];
+}
+
+async function inspectSiteInRealBrowser(projectRoot: string): Promise<ToolAuditFinding[]> {
+  let ephemeralServer: DemoPreviewServer | null = null;
+  let previewOrigin = globalDemoPreviewRegistry.getInfo(projectRoot).previewOrigin;
+  if (!previewOrigin) {
+    ephemeralServer = new DemoPreviewServer(projectRoot);
+    const started = await ephemeralServer.start();
+    previewOrigin = started.previewOrigin;
+  }
+  if (!previewOrigin || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(previewOrigin)) {
+    if (ephemeralServer) await ephemeralServer.stop().catch(() => undefined);
+    throw new Error('无法启动受控本机回环预览以执行真实浏览器排版核验。');
+  }
+
+  const win = new BrowserWindow({
+    show: false,
+    frame: false,
+    width: 1440,
+    height: 900,
+    useContentSize: true,
+    paintWhenInitiallyHidden: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webviewTag: false,
+    },
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const allowedOrigin = previewOrigin;
+  win.webContents.on('will-navigate', (ev, targetUrl) => {
+    if (!targetUrl.startsWith(allowedOrigin)) ev.preventDefault();
+  });
+
+  let dbgAttached = false;
+  try {
+    try {
+      win.webContents.debugger.attach('1.3');
+      dbgAttached = true;
+    } catch {
+      dbgAttached = false;
+    }
+    await win.loadURL(`${allowedOrigin}/index.html`);
+
+    const findings: ToolAuditFinding[] = [];
+    const seenContrastKeys = new Set<string>();
+    const viewports = [320, 390, 768, 1440] as const;
+
+    for (const vp of viewports) {
+      if (dbgAttached) {
+        await win.webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
+          width: vp,
+          height: 900,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+      } else {
+        win.setContentSize(vp, 900);
+      }
+
+      const probe = (await win.webContents.executeJavaScript(`
+        (async () => {
+          await new Promise((r) => setTimeout(r, 32));
+          function parseRgba(str) {
+            if (!str) return [0, 0, 0, 0];
+            const m = String(str).match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/i);
+            if (!m) return [0, 0, 0, 0];
+            return [
+              Math.max(0, Math.min(255, Number(m[1]))),
+              Math.max(0, Math.min(255, Number(m[2]))),
+              Math.max(0, Math.min(255, Number(m[3]))),
+              m[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(m[4]))),
+            ];
+          }
+          function blend(topRgba, baseRgb) {
+            const a = topRgba[3];
+            if (a <= 0) return baseRgb;
+            if (a >= 1) return [topRgba[0], topRgba[1], topRgba[2]];
+            return [
+              topRgba[0] * a + baseRgb[0] * (1 - a),
+              topRgba[1] * a + baseRgb[1] * (1 - a),
+              topRgba[2] * a + baseRgb[2] * (1 - a),
+            ];
+          }
+          function toHex(rgb) {
+            return (
+              '#' +
+              rgb
+                .map((n) => Math.round(Math.max(0, Math.min(255, n))).toString(16).padStart(2, '0'))
+                .join('')
+                .toUpperCase()
+            );
+          }
+          function describeEl(el) {
+            if (!el || !el.tagName) return 'body';
+            const tag = String(el.tagName).toLowerCase();
+            if (el.id) return tag + '#' + String(el.id).slice(0, 48);
+            const cls = typeof el.className === 'string' && el.className.trim()
+              ? '.' + el.className.trim().split(/\\s+/)[0].slice(0, 48)
+              : '';
+            return tag + cls;
+          }
+          function effectiveBgRgb(el) {
+            const layers = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const rgba = parseRgba(window.getComputedStyle(cur).backgroundColor);
+              if (rgba[3] > 0) layers.unshift(rgba);
+              cur = cur.parentElement;
+            }
+            let rgb = [255, 255, 255];
+            for (const layer of layers) {
+              rgb = blend(layer, rgb);
+            }
+            return rgb;
+          }
+
+          const innerWidth = window.innerWidth;
+          const docEl = document.documentElement;
+          const clientWidth = docEl ? docEl.clientWidth : innerWidth;
+          const scrollWidth = Math.max(
+            docEl ? docEl.scrollWidth : 0,
+            document.body ? document.body.scrollWidth : 0,
+          );
+
+          let overflowCulprit = null;
+          if (scrollWidth > clientWidth + 1 && document.body) {
+            const all = document.body.querySelectorAll('*');
+            for (const node of all) {
+              const st = window.getComputedStyle(node);
+              if (st.display === 'none' || st.visibility === 'hidden') continue;
+              const rect = node.getBoundingClientRect();
+              if (rect.width > 0 && rect.right > clientWidth + 1) {
+                overflowCulprit = {
+                  selector: describeEl(node),
+                  width: Math.round(rect.width),
+                  right: Math.round(rect.right),
+                };
+                break;
+              }
+            }
+          }
+
+          const h1 = document.querySelector('h1');
+          const h1Rect = h1 ? h1.getBoundingClientRect() : null;
+          const headingMissingOrClipped = Boolean(
+            !h1 ||
+              !String(h1.textContent || '').trim() ||
+              !h1Rect ||
+              h1Rect.width < 20 ||
+              h1Rect.height < 10,
+          );
+
+          const candidates = Array.from(
+            document.querySelectorAll('body, h1, h2, h3, p, li, a, button, .price-badge, .primary-btn'),
+          ).slice(0, 48);
+          const contrastSamples = [];
+          for (const el of candidates) {
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+            const txt = String(el.textContent || '').trim();
+            if (!txt) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width < 4 || rect.height < 4) continue;
+            const bgRgb = effectiveBgRgb(el);
+            const fgRgb = blend(parseRgba(st.color), bgRgb);
+            const fontSize = parseFloat(st.fontSize || '16') || 16;
+            const fontWeight = parseInt(st.fontWeight || '400', 10) || 400;
+            const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+            contrastSamples.push({
+              selector: describeEl(el),
+              fgHex: toHex(fgRgb),
+              bgHex: toHex(bgRgb),
+              isLargeText,
+            });
+          }
+
+          return {
+            innerWidth,
+            clientWidth,
+            scrollWidth,
+            overflowCulprit,
+            headingMissingOrClipped,
+            contrastSamples,
+          };
+        })()
+      `)) as BrowserViewportProbeResult;
+
+      if (probe.innerWidth !== vp) {
+        findings.push({
+          ruleId: 'browser-viewport-mismatch',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `window @${vp}px`,
+          measuredValue: `期望内部视口 ${vp}px，实测 ${probe.innerWidth}px`,
+          plainExplanation: `真实浏览器在切换至 ${vp}px 档位时未能取得精确视口宽度，无法将该档位判为已通过。`,
+          plainFix: '请检查预览窗口尺寸限制或设备视口模拟状态后重新运行排版检查。',
+        });
+      }
+
+      if (probe.scrollWidth > probe.clientWidth + 1) {
+        const culprit = probe.overflowCulprit;
+        findings.push({
+          ruleId: vp <= 390 ? 'mobile-320-overflow' : 'browser-responsive-overflow',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `${culprit ? culprit.selector : 'body'} @${vp}px`.slice(0, 160),
+          measuredValue: `视口 ${vp}px 下页面内容总宽 ${probe.scrollWidth}px（超出 ${probe.scrollWidth - probe.clientWidth}px）`,
+          plainExplanation: `真实 Chromium 在 ${vp}px 内部视口渲染时出现横向滚动溢出${culprit ? `（${culprit.selector} 实测右边界 ${culprit.right}px）` : ''}，访客浏览需要左右拖动。`,
+          plainFix: '请将该区域宽度改为 max-width: 100% 或在小屏断点下改为单列纵向换行排布。',
+        });
+      }
+
+      if (probe.headingMissingOrClipped) {
+        findings.push({
+          ruleId: 'browser-usability-heading',
+          severity: 'warn',
+          file: 'index.html',
+          line: 1,
+          selector: `h1 @${vp}px`,
+          measuredValue: `视口 ${vp}px 下主标题不可见或尺寸异常`,
+          plainExplanation: `在 ${vp}px 视口下未检测到清晰可见的页面主标题（h1），影响访客首屏识别。`,
+          plainFix: '请保留非空的 h1 主标题并避免在小屏样式中将其隐藏或裁切。',
+        });
+      }
+
+      for (const sample of probe.contrastSamples) {
+        const ratio = measureContrastRatio(sample.bgHex, sample.fgHex);
+        const minRequired = sample.isLargeText ? 3.0 : 4.5;
+        if (ratio < minRequired) {
+          const dedupeKey = `${sample.selector}|${sample.fgHex}|${sample.bgHex}`;
+          if (seenContrastKeys.has(dedupeKey)) continue;
+          seenContrastKeys.add(dedupeKey);
+          findings.push({
+            ruleId: sample.selector === 'body' ? 'wcag-body-contrast' : 'wcag-computed-contrast',
+            severity: 'warn',
+            file: 'styles.css',
+            line: 1,
+            selector: `${sample.selector} @${vp}px`.slice(0, 160),
+            measuredValue: `${ratio}:1（计算前景 ${sample.fgHex} / 背景 ${sample.bgHex}，最低要求 ${minRequired}:1）`,
+            plainExplanation: `真实浏览器在 ${vp}px 视口下计算出「${sample.selector}」的文字与背景对比度偏低（${ratio}:1），户外或弱光屏幕阅读吃力。`,
+            plainFix: '请加深文字颜色或调亮卡片底色，确保正文对比度不低于 4.5:1（大号标题不低于 3.0:1）。',
+          });
+        }
+      }
+    }
+
+    if (!findings.some((f) => f.severity === 'warn')) {
+      findings.push({
+        ruleId: 'browser-4vp-verified',
+        severity: 'info',
+        file: 'index.html',
+        line: 1,
+        selector: 'html @320/390/768/1440px',
+        measuredValue: '320 / 390 / 768 / 1440 四档真实视口零横向溢出且计算对比度达标',
+        plainExplanation: '已通过真实 Chromium 渲染引擎在 320px、390px、768px、1440px 四档精确内部视口完成布局可用性与计算样式对比度核验。',
+        plainFix: '当前四档响应式排版与可读性表现良好，无需调整。',
+      });
+    }
+    return findings;
+  } finally {
+    if (dbgAttached && !win.isDestroyed()) {
+      try {
+        win.webContents.debugger.detach();
+      } catch {
+        // ignore detach error on teardown
+      }
+    }
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+    if (ephemeralServer) {
+      await ephemeralServer.stop().catch(() => undefined);
+    }
+  }
+}
+
 async function createController(dir: string): Promise<TaskController> {
   const found = await resolveHostTools(TOOLS);
   setSupplementalPath(found.supplementalDirs);
@@ -619,6 +922,7 @@ async function createController(dir: string): Promise<TaskController> {
     },
     budgetGuard: getBudgetGuard(),
     globalInspirationStore: getGlobalInspirationStore(),
+    inspectSiteInRealBrowser: (targetRoot) => inspectSiteInRealBrowser(targetRoot),
     invokeContentTextModel: async ({ systemPrompt, userPrompt }) => {
       const profiles = await providerProfileStore().listProfiles();
       const ready = profiles.find((p) => p.available);
@@ -659,6 +963,14 @@ async function createController(dir: string): Promise<TaskController> {
         (p) => p.available && supportsVisionRecognition(p.presetId, p.model),
       );
       if (!readyVision) {
+        const codexAvail = await detectCodexAvailability(codexPath);
+        if (codexAvail.available) {
+          return new CodexThinker({ command: codexPath }).extractVisionJson({
+            systemPrompt,
+            userPrompt,
+            image,
+          });
+        }
         const textOnly = profiles.find((p) => p.available);
         if (textOnly) {
           throw new Error(

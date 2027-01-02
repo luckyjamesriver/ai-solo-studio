@@ -669,9 +669,20 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       { btnTestId: 'demo-viewport-desktop', labelWidth: 1440, shot: '05-alpha-demo-1440.png' },
     ] as const;
 
-    const viewportMetrics: Array<{ width: number; scrollWidth: number; clientWidth: number; priceVisible: boolean }> = [];
+    const viewportMetrics: Array<{
+      width: number;
+      innerWidth: number;
+      scrollWidth: number;
+      clientWidth: number;
+      priceVisible: boolean;
+    }> = [];
     for (const vc of viewportChecks) {
       await session2.page.getByTestId(vc.btnTestId).click();
+      await previewFrame!.waitForFunction(
+        (expectedW) => window.innerWidth === expectedW,
+        vc.labelWidth,
+        { timeout: 10_000 },
+      );
       if (vc.shot) {
         await saveShot(session2.page, vc.shot);
       }
@@ -680,12 +691,18 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         const priceEl = document.querySelector('[data-price-for="repair-01"]');
         const rect = priceEl?.getBoundingClientRect();
         return {
+          innerWidth: window.innerWidth,
           scrollWidth: docEl.scrollWidth,
           clientWidth: docEl.clientWidth,
           priceVisible: Boolean(rect && rect.width > 20 && rect.right <= window.innerWidth + 1),
         };
       });
       viewportMetrics.push({ width: vc.labelWidth, ...m });
+      expect(m.innerWidth, `视口 ${vc.labelWidth}px 真实内部宽度必须精确命中`).toBe(vc.labelWidth);
+      expect(m.clientWidth, `视口 ${vc.labelWidth}px 文档 clientWidth 应在扣除滚动条范围内`).toBeGreaterThanOrEqual(
+        vc.labelWidth - 20,
+      );
+      expect(m.clientWidth).toBeLessThanOrEqual(vc.labelWidth);
       expect(m.scrollWidth, `视口 ${vc.labelWidth}px 不得出现横向溢出`).toBeLessThanOrEqual(
         m.clientWidth + 1,
       );
@@ -1754,13 +1771,22 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
         });
         const findings = p3.trial?.toolFindings ?? [];
 
-        // 升级失败自动回退保留旧样式可用（APP-26 / M01：真实许可证不合规触发回退，无模拟标志）
+        // 升级检查仅认主进程唯一版本事实源（APP-26 / M01：无新版本绝不伪造成功；伪造自报 newVersion 在 IPC 边界即被 .strict() 拒绝）
+        let forgedCallerVersionRejected = false;
+        try {
+          await s.inspirationMutateProject(pid, {
+            action: 'trial_upgrade_pinned_resource',
+            category: 'editorial_notes',
+            candidateId: r14CandidateId,
+            newVersion: '9.9.9-forged',
+          });
+        } catch {
+          forgedCallerVersionRejected = true;
+        }
         const upg = await s.inspirationMutateProject(pid, {
           action: 'trial_upgrade_pinned_resource',
           category: 'editorial_notes',
           candidateId: r14CandidateId,
-          newVersion: '2.0.0-unlicensed',
-          newCodeLicense: 'unverified',
         });
 
         // 删除喜好记录
@@ -1787,6 +1813,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
           appliedP1Spacing: appliedP1.contentWorkspace?.record.styleOverrides.spacingScale,
           findingsCount: findings.length,
           hasExactFileLine: findings.some((f) => f.file === 'index.html' && f.line >= 1),
+          forgedCallerVersionRejected,
           upgradeRejectedAndRolledBack: upg.upgradeOutcome?.upgraded === false,
           styleStillAiryAfterFailedUpgrade:
             upg.contentWorkspace?.record.styleOverrides.spacingScale === 'airy',
@@ -1804,6 +1831,7 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     expect(digestAndIsolationResults.lockedBodyIntact).toBe(true);
     expect(digestAndIsolationResults.findingsCount).toBeGreaterThanOrEqual(1);
     expect(digestAndIsolationResults.hasExactFileLine).toBe(true);
+    expect(digestAndIsolationResults.forgedCallerVersionRejected).toBe(true);
     expect(digestAndIsolationResults.upgradeRejectedAndRolledBack).toBe(true);
     expect(digestAndIsolationResults.styleStillAiryAfterFailedUpgrade).toBe(true);
 
@@ -1952,12 +1980,22 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await session.page.getByTestId('demo-refresh-content-btn').click();
     await session.page.getByTestId('demo-notice').waitFor({ timeout: 20_000 });
 
-    // 9. 启动预览并纯 GUI 切换全部 4 个视口（320 / 390 / 768 / 1440），逐一核验视口宽度与页面零横向溢出，再验证独立详情页跳转
+    // 9. 启动预览并纯 GUI 切换全部 4 个视口（320 / 390 / 768 / 1440），对真实内部视口（innerWidth/clientWidth === 320/390/768/1440）、零横向溢出与页面核心元素可用性做精确断言，并校验主进程真实 Chromium 排版工具审查
     await session.page.getByTestId('demo-start-preview').click();
     await session.page.getByTestId('demo-preview-origin').waitFor({ timeout: 15_000 });
+    await expect
+      .poll(
+        async () =>
+          Number(
+            (await session.page.getByTestId('demo-preview-iframe').getAttribute('data-loaded-seq')) ??
+              '-1',
+          ),
+        { timeout: 15_000 },
+      )
+      .toBeGreaterThanOrEqual(0);
     const guiFrame = session.page.frameLocator('[data-testid="demo-preview-iframe"]');
     await guiFrame.locator('h1').first().waitFor({ timeout: 15_000 });
-    for (const [vpBtn, expectedMode, expectedMaxWidth] of [
+    for (const [vpBtn, expectedMode, expectedExactWidth] of [
       ['demo-viewport-320', 'mobile_320', 320],
       ['demo-viewport-mobile', 'mobile', 390],
       ['demo-viewport-768', 'tablet_768', 768],
@@ -1967,16 +2005,46 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
       await expect
         .poll(async () => await session.page.getByTestId('demo-preview-stage').getAttribute('data-viewport'))
         .toBe(expectedMode);
+      await expect
+        .poll(
+          async () => await guiFrame.locator('html').evaluate(() => window.innerWidth),
+          { timeout: 10_000 },
+        )
+        .toBe(expectedExactWidth);
       const iframeBox = await session.page.getByTestId('demo-preview-iframe').boundingBox();
       expect(iframeBox).not.toBeNull();
-      expect(iframeBox!.width).toBeGreaterThanOrEqual(Math.min(expectedMaxWidth - 2, 300));
-      expect(iframeBox!.width).toBeLessThanOrEqual(expectedMaxWidth + 2);
-      const overflowCheck = await guiFrame.locator('html').evaluate((el) => ({
-        clientWidth: el.clientWidth,
-        scrollWidth: el.scrollWidth,
-      }));
-      expect(overflowCheck.clientWidth).toBeGreaterThan(0);
-      expect(overflowCheck.scrollWidth).toBeLessThanOrEqual(overflowCheck.clientWidth + 1);
+      expect(Math.round(iframeBox!.width)).toBe(expectedExactWidth);
+      const usabilityCheck = await guiFrame.locator('html').evaluate((el) => {
+        const h1 = document.querySelector('h1');
+        const h1Rect = h1?.getBoundingClientRect();
+        const detailLink = document.querySelector('[data-detail-link="c41-std"]');
+        const linkRect = detailLink?.getBoundingClientRect();
+        return {
+          innerWidth: window.innerWidth,
+          clientWidth: el.clientWidth,
+          scrollWidth: el.scrollWidth,
+          headingUsable: Boolean(
+            h1 &&
+              (h1.textContent || '').trim().length > 0 &&
+              h1Rect &&
+              h1Rect.width >= 40 &&
+              h1Rect.right <= window.innerWidth + 1,
+          ),
+          actionLinkUsable: Boolean(
+            detailLink &&
+              linkRect &&
+              linkRect.width >= 20 &&
+              linkRect.height >= 16 &&
+              linkRect.right <= window.innerWidth + 1,
+          ),
+        };
+      });
+      expect(usabilityCheck.innerWidth).toBe(expectedExactWidth);
+      expect(usabilityCheck.clientWidth).toBeGreaterThanOrEqual(expectedExactWidth - 20);
+      expect(usabilityCheck.clientWidth).toBeLessThanOrEqual(expectedExactWidth);
+      expect(usabilityCheck.scrollWidth).toBeLessThanOrEqual(usabilityCheck.clientWidth + 1);
+      expect(usabilityCheck.headingUsable).toBe(true);
+      expect(usabilityCheck.actionLinkUsable).toBe(true);
     }
     await session.page.getByTestId('demo-viewport-mobile').click();
     await session.page.getByTestId('demo-preview-iframe').scrollIntoViewIfNeeded();
@@ -1986,8 +2054,9 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
     await guiFrame.locator('[data-testid="detail-price-badge"]').waitFor({ timeout: 15_000 });
     expect(await guiFrame.locator('[data-testid="detail-price-badge"]').innerText()).toContain('38 元');
     await guiFrame.locator('[data-testid="detail-back-home"]').click();
+    await guiFrame.locator('h1').first().waitFor({ timeout: 15_000 });
 
-    // 10. 模拟用户在项目磁盘手改 index.html 并提交 Git（校验退出码 0），随后在纯 GUI 连续点击两次「刷新站点内容」并绑定每次确定性完成序号（零固定 sleep）
+    // 10. 模拟用户在项目磁盘手改 index.html 并提交 Git（校验退出码 0），随后在纯 GUI 连续点击两次「刷新站点内容」，等待每次新文档实际 onLoad 完成并核验新 iframe DOM（零固定 sleep）
     const diskIndexPath = path.join(blankProjectDir, 'index.html');
     const beforeManualHtml = fs.readFileSync(diskIndexPath, 'utf8');
     const afterManualHtml = beforeManualHtml.replace(
@@ -2010,15 +2079,30 @@ describe('AISS-APP-V3 阶段 A：独立桌面应用全链路端到端验收', ()
 
     const readRefreshSeq = async () =>
       Number((await session.page.getByTestId('demo-preview-stage').getAttribute('data-refresh-seq')) ?? '0');
+    const readLoadedSeq = async () =>
+      Number(
+        (await session.page.getByTestId('demo-preview-iframe').getAttribute('data-loaded-seq')) ??
+          '-1',
+      );
 
     const seqBeforeRefresh1 = await readRefreshSeq();
     await session.page.getByTestId('demo-refresh-content-btn').click();
     await expect.poll(readRefreshSeq, { timeout: 20_000 }).toBeGreaterThan(seqBeforeRefresh1);
+    const targetSeq1 = await readRefreshSeq();
+    await expect.poll(readLoadedSeq, { timeout: 20_000 }).toBe(targetSeq1);
+    await expect
+      .poll(async () => await guiFrame.locator('h1').first().innerText(), { timeout: 15_000 })
+      .toContain('松风胶片冲扫社 · 手工暗房定制标题');
     await session.page.getByTestId('manual-conflicts-panel').waitFor({ timeout: 20_000 });
 
     const seqBeforeRefresh2 = await readRefreshSeq();
     await session.page.getByTestId('demo-refresh-content-btn').click();
     await expect.poll(readRefreshSeq, { timeout: 20_000 }).toBeGreaterThan(seqBeforeRefresh2);
+    const targetSeq2 = await readRefreshSeq();
+    await expect.poll(readLoadedSeq, { timeout: 20_000 }).toBe(targetSeq2);
+    await expect
+      .poll(async () => await guiFrame.locator('h1').first().innerText(), { timeout: 15_000 })
+      .toContain('松风胶片冲扫社 · 手工暗房定制标题');
     expect(fs.readFileSync(diskIndexPath, 'utf8')).toContain('松风胶片冲扫社 · 手工暗房定制标题');
     expect(await session.page.getByTestId('manual-conflicts-panel').isVisible()).toBe(true);
 

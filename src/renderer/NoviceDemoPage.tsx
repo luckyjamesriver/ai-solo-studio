@@ -185,6 +185,7 @@ export function NoviceDemoPage({
 
   const [viewport, setViewport] = useState<PreviewViewportMode>('desktop');
   const [previewReloadKey, setPreviewReloadKey] = useState(0);
+  const [iframeLoadedSeq, setIframeLoadedSeq] = useState(-1);
 
   // 点选批注模式（Pin & Edit）本地态
   const [pinMode, setPinMode] = useState(false);
@@ -566,6 +567,14 @@ export function NoviceDemoPage({
   const safePreviewUrl =
     state?.preview.active && isSafeLoopbackPreviewUrl(previewOrigin) ? previewOrigin : null;
   const unsafePreviewBlocked = Boolean(state?.preview.active && !safePreviewUrl);
+  const targetViewportPx =
+    viewport === 'mobile_320'
+      ? 320
+      : viewport === 'mobile'
+        ? 390
+        : viewport === 'tablet_768'
+          ? 768
+          : 1440;
 
   const nextAdvance = state ? resolveNextAdvanceStage(state.currentStage) : null;
   const pendingAnnotationCount =
@@ -957,21 +966,19 @@ export function NoviceDemoPage({
                 data-testid="demo-preview-stage"
                 data-viewport={viewport}
                 data-refresh-seq={previewReloadKey}
+                data-loaded-seq={iframeLoadedSeq}
               >
                 <div
                   className={`demo-preview-frame ${viewport === 'desktop' ? 'is-desktop' : 'is-mobile'}`}
-                  style={
-                    viewport === 'mobile_320'
-                      ? { width: '320px', maxWidth: '100%', margin: '0 auto' }
-                      : viewport === 'mobile'
-                        ? { width: '390px', maxWidth: '100%', margin: '0 auto' }
-                        : viewport === 'tablet_768'
-                          ? { width: '768px', maxWidth: '100%', margin: '0 auto' }
-                          : { width: '100%', maxWidth: '1440px', margin: '0 auto' }
-                  }
                 >
                   {safePreviewUrl ? (
-                    <div className="demo-iframe-shell">
+                    <div
+                      className="demo-iframe-shell"
+                      style={{
+                        width: `${targetViewportPx}px`,
+                        minWidth: `${targetViewportPx}px`,
+                      }}
+                    >
                       <iframe
                         ref={previewIframeRef}
                         key={`${safePreviewUrl}-${previewReloadKey}`}
@@ -980,6 +987,13 @@ export function NoviceDemoPage({
                         sandbox="allow-scripts allow-forms"
                         className="demo-preview-iframe"
                         data-testid="demo-preview-iframe"
+                        data-loaded-seq={iframeLoadedSeq}
+                        data-target-width={targetViewportPx}
+                        style={{
+                          width: `${targetViewportPx}px`,
+                          minWidth: `${targetViewportPx}px`,
+                        }}
+                        onLoad={() => setIframeLoadedSeq(previewReloadKey)}
                       />
 
                       {pinMode && (

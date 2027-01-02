@@ -34,6 +34,7 @@ import {
   evaluatePinnedResourceUpgrade,
   extractCandidatesFromPastedMaterial,
   fetchPublicInspirationPageSafely,
+  isVerifiedImmutableResourceVersion,
   measureContrastRatio,
   rankInspirationLeaderboard,
   runApprovedResponsiveAuditTool,
@@ -46,6 +47,7 @@ import {
   InspirationGlobalMutationInputSchema,
   InspirationProjectMutationInputSchema,
   ProjectInspirationRecordSchema,
+  TrialUpgradePinnedResourceOptionsSchema,
   type AestheticDimension,
   type AestheticPreferenceRule,
   type CrossProjectStylePreset,
@@ -60,6 +62,7 @@ import {
   type PreferenceScope,
   type ProjectInspirationRecord,
   type SerendipityFragment,
+  type ToolAuditFinding,
 } from './inspiration-schema.js';
 
 const GLOBAL_INSPIRATION_RECORD_ID = 'global-inspiration-library-v3';
@@ -211,43 +214,61 @@ export class GlobalInspirationStore {
   ): Promise<GlobalInspirationView> {
     const cat = InspirationCategorySchema.parse(category);
     const lib = await this.readLibrary(now);
-    const catSnap = [...lib.querySnapshots].reverse().find((s) => s.category === cat) ?? null;
+    const catSnap =
+      [...lib.querySnapshots]
+        .reverse()
+        .find((s) => s.category === cat && s.usableOnly === lib.usableOnlyFilter) ?? null;
 
-    // M06：若当前分类存在参数一致的最近查询快照，热门榜严格绑定该快照的候选 ID 集合：
-    // - 合法空快照（leaderboardIds === []）严格保持为空数组，绝不回退全库；
-    // - 若非空快照引用的候选已缺失，显式标记该快照为 expired_cache 失效，不静默混用其他历史候选集合。
-    let leaderboardItems: InspirationCandidate[];
+    // M06 机制级解耦：热门榜 100% 仅由当前分类与筛选条件对应的查询快照（DiscoveryQuerySnapshot）生成，
+    // 彻底删除对历史候选全库 lib.candidates 重新排名的回退分支，覆盖空结果、缓存命中、分类切换与自定义 Top-N。
+    let leaderboardItems: InspirationCandidate[] = [];
     let effectiveSnap: DiscoveryQuerySnapshot | null = catSnap;
-    if (
-      catSnap &&
-      catSnap.usableOnly === lib.usableOnlyFilter &&
-      catSnap.requestedTopN === lib.topN
-    ) {
-      if (catSnap.leaderboardIds.length === 0) {
+
+    if (catSnap) {
+      const snapPoolIds = catSnap.matchedCandidateIds ?? catSnap.leaderboardIds;
+      if (snapPoolIds.length === 0) {
         leaderboardItems = [];
       } else {
         const byId = new Map(lib.candidates.map((c) => [c.id, c]));
-        const allPresent = catSnap.leaderboardIds.every((id) => byId.has(id));
-        if (allPresent) {
-          leaderboardItems = catSnap.leaderboardIds.map((id) => byId.get(id)!);
-        } else {
+        const allPresent = snapPoolIds.every((id) => byId.has(id));
+        if (!allPresent) {
           leaderboardItems = [];
           effectiveSnap = {
             ...catSnap,
             completeness: 'expired_cache',
             completenessPlainNote:
               '原查询快照引用的部分候选条目已被清理失效，未静默混用其他历史缓存；请重新检索以刷新榜单。',
+            matchedCandidateIds: [],
             leaderboardIds: [],
           };
+        } else {
+          const slicedIds = snapPoolIds.slice(0, lib.topN);
+          leaderboardItems = slicedIds.map((id) => byId.get(id)!);
+          if (lib.topN !== catSnap.requestedTopN) {
+            const needsMorePages =
+              lib.topN > snapPoolIds.length &&
+              catSnap.completeness !== 'shortage' &&
+              catSnap.completeness !== 'offline' &&
+              catSnap.completeness !== 'rate_limited';
+            const adjustedCompleteness = needsMorePages
+              ? 'partial_results'
+              : slicedIds.length < lib.topN && catSnap.completeness === 'complete'
+                ? 'shortage'
+                : slicedIds.length === lib.topN && catSnap.completeness === 'shortage'
+                  ? 'complete'
+                  : catSnap.completeness;
+            effectiveSnap = {
+              ...catSnap,
+              requestedTopN: lib.topN,
+              completeness: adjustedCompleteness,
+              completenessPlainNote: needsMorePages
+                ? `当前快照仅缓存了前 ${snapPoolIds.length} 名结果（新设定 Top ${lib.topN}），未混入其他历史记录；点击检索即可分页补齐。`
+                : catSnap.completenessPlainNote,
+              leaderboardIds: slicedIds,
+            };
+          }
         }
       }
-    } else {
-      leaderboardItems = rankInspirationLeaderboard(lib.candidates, {
-        category: cat,
-        topN: lib.topN,
-        usableOnly: lib.usableOnlyFilter,
-        language: catSnap ? catSnap.languageFilter : null,
-      }).ranked;
     }
 
     const bookmarks = lib.candidates.filter((c) => c.bookmarked);
@@ -364,7 +385,10 @@ export class GlobalInspirationStore {
         curLib.onlineDiscoveryMode === 'consented_online' &&
         Boolean(curLib.inspirationOnlineConsentAt);
       if (!disclosureOk || !dedicatedInspirationConsentOk) {
-        const localRanked = rankInspirationLeaderboard(curLib.candidates, {
+        const offlinePool = curLib.candidates.filter(
+          (c) => c.originKind === 'local_curated' || c.originKind === 'test_fixture',
+        );
+        const localRanked = rankInspirationLeaderboard(offlinePool, {
           category: cat,
           topN: effectiveTopN,
           usableOnly: effectiveUsableOnly,
@@ -379,11 +403,12 @@ export class GlobalInspirationStore {
           languageFilter: lang,
           completeness: 'local_only',
           completenessPlainNote: !dedicatedInspirationConsentOk
-            ? '当前处于「仅本地库模式」（尚未开启灵感库公开检索授权），未发出任何外部网络请求，仅从本地库匹配。'
-            : '当前尚未确认应用外发告知，未发出任何外部请求，仅从本地灵感库检索。',
+            ? '当前处于「仅本地库模式」（尚未开启灵感库公开检索授权），未发出任何外部网络请求，仅从本地核准库匹配。'
+            : '当前尚未确认应用外发告知，未发出任何外部请求，仅从本地核准库检索。',
           originKind: 'local_curated',
           pagesFetched: 0,
           totalMatchedCount: localRanked.totalMatchedUniqueRepos,
+          matchedCandidateIds: localRanked.allDedupedIds,
           leaderboardIds: localRanked.ranked.map((c) => c.id),
           fetchedAt: iso,
           expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
@@ -402,26 +427,38 @@ export class GlobalInspirationStore {
         return this.getView(cat, now);
       }
 
+      const byExistingId = new Map(curLib.candidates.map((c) => [c.id, c]));
       const existingSnap = [...curLib.querySnapshots].reverse().find((s) => s.queryKey === queryKey);
+      const existingPoolIds = existingSnap
+        ? existingSnap.matchedCandidateIds ?? existingSnap.leaderboardIds
+        : [];
+      const existingCoversTopN =
+        existingSnap !== undefined &&
+        (existingPoolIds.length >= effectiveTopN ||
+          effectiveTopN <= existingSnap.requestedTopN ||
+          existingSnap.completeness === 'shortage' ||
+          existingSnap.totalMatchedCount === 0);
       const cacheFresh =
-        existingSnap &&
+        existingSnap !== undefined &&
         existingSnap.originKind !== 'local_curated' &&
-        Date.parse(existingSnap.expiresAt) > now.getTime();
+        Date.parse(existingSnap.expiresAt) > now.getTime() &&
+        existingPoolIds.every((id) => byExistingId.has(id)) &&
+        existingCoversTopN;
 
       if (cacheFresh && !opts.forceRefresh) {
-        const cachedRanked = rankInspirationLeaderboard(curLib.candidates, {
-          category: cat,
-          topN: effectiveTopN,
-          usableOnly: effectiveUsableOnly,
-          language: lang,
-        });
+        // M06：缓存复用严格仅从该次查询快照自身的 matchedCandidateIds 切片，绝不扫描或重排历史候选全库！
+        const slicedIds = existingPoolIds.slice(0, effectiveTopN);
+        const shortage = slicedIds.length < effectiveTopN;
+        const completeness = shortage ? 'shortage' : 'complete';
         const reusedSnap: DiscoveryQuerySnapshot = {
           ...existingSnap!,
           requestedTopN: effectiveTopN,
-          completeness: cachedRanked.completeness,
-          completenessPlainNote: `复用本地有效查询缓存（上次核查 ${existingSnap!.fetchedAt}，未重复发起网络请求）。${cachedRanked.completenessPlainNote}`,
-          originKind: 'cached_github_rest',
-          leaderboardIds: cachedRanked.ranked.map((c) => c.id),
+          completeness,
+          completenessPlainNote: `复用本地有效查询缓存（上次核查 ${existingSnap!.fetchedAt}，未重复发起网络请求，共命中 ${existingSnap!.totalMatchedCount} 项）。`,
+          originKind:
+            existingSnap!.originKind === 'test_fixture' ? 'test_fixture' : 'cached_github_rest',
+          matchedCandidateIds: existingPoolIds,
+          leaderboardIds: slicedIds,
         };
         await this.updateLibrary(
           (c) => ({
@@ -446,11 +483,14 @@ export class GlobalInspirationStore {
         now,
       });
 
-      // 若本次联网失败但之前有已过期的在线缓存，如实标注 expired_cache
       const fellBackToExpiredCache =
         (live.completeness === 'offline' || live.completeness === 'rate_limited') &&
         live.candidates.length === 0 &&
-        Boolean(existingSnap && existingSnap.originKind !== 'local_curated');
+        Boolean(
+          existingSnap &&
+            existingSnap.originKind !== 'local_curated' &&
+            existingPoolIds.every((id) => byExistingId.has(id)),
+        );
 
       await this.updateLibrary(
         (c) => {
@@ -469,12 +509,19 @@ export class GlobalInspirationStore {
             );
           }
           const mergedList = [...map.values()].slice(-400);
-          const finalRanked = rankInspirationLeaderboard(mergedList, {
+
+          // M06 核心不变量：在线查询快照严格只对本次真实返回的 live.candidates 排名（空结果即为 []），绝不用历史候选池污染当前查询快照！
+          const liveRanked = rankInspirationLeaderboard(live.candidates, {
             category: cat,
             topN: effectiveTopN,
             usableOnly: effectiveUsableOnly,
             language: lang,
           });
+          const snapPoolIds = fellBackToExpiredCache ? existingPoolIds : liveRanked.allDedupedIds;
+          const snapLeaderboardIds = fellBackToExpiredCache
+            ? existingPoolIds.slice(0, effectiveTopN)
+            : liveRanked.ranked.map((x) => x.id);
+
           const snap: DiscoveryQuerySnapshot = {
             queryKey,
             category: cat,
@@ -484,12 +531,15 @@ export class GlobalInspirationStore {
             languageFilter: lang,
             completeness: fellBackToExpiredCache ? 'expired_cache' : live.completeness,
             completenessPlainNote: fellBackToExpiredCache
-              ? `当前离线或接口限流，展示的是已过期历史缓存结果（上次获取于 ${existingSnap!.fetchedAt}），仅供临时参考。`
+              ? `当前离线或接口限流，展示的是上次同条件查询缓存结果（获取于 ${existingSnap!.fetchedAt}），仅供临时参考。`
               : live.completenessPlainNote,
             originKind: fellBackToExpiredCache ? 'cached_github_rest' : 'live_github_rest',
             pagesFetched: live.pagesFetched,
-            totalMatchedCount: finalRanked.totalMatchedUniqueRepos,
-            leaderboardIds: finalRanked.ranked.map((x) => x.id),
+            totalMatchedCount: fellBackToExpiredCache
+              ? existingSnap!.totalMatchedCount
+              : liveRanked.totalMatchedUniqueRepos,
+            matchedCandidateIds: snapPoolIds,
+            leaderboardIds: snapLeaderboardIds,
             fetchedAt: iso,
             expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
           };
@@ -510,13 +560,14 @@ export class GlobalInspirationStore {
   }
 
   /**
-   * 仅供测试或导入固定样本集（严格标记 `originKind: 'test_fixture'`，绝不冒充实时联网检索结果）。
+   * 仅供主进程验证或导入固定盲测样本集（严格标记 `originKind: 'test_fixture'`，仅依据本次传入样本生成对应快照，绝不混入其他历史缓存）。
    */
   async seedCandidatesForVerification(
     items: readonly InspirationCandidate[],
     category: InspirationCategory = 'service_pricing',
     now: Date = new Date(),
   ): Promise<GlobalInspirationView> {
+    const iso = now.toISOString();
     await this.gate.run(async () => {
       await this.updateLibrary(
         (cur) => {
@@ -524,10 +575,50 @@ export class GlobalInspirationStore {
           for (const it of items) {
             byId.set(it.id, it);
           }
+          const touchedCats = new Set<InspirationCategory>([
+            InspirationCategorySchema.parse(category),
+            ...items.map((i) => i.category),
+          ]);
+          const nextSnaps = [...cur.querySnapshots];
+          for (const tCat of touchedCats) {
+            const catSeeded = items.filter((i) => i.category === tCat);
+            if (catSeeded.length === 0) continue;
+            const purpose = buildPurposeDiscoveryQuery(tCat);
+            for (const usableFlag of [false, true]) {
+              const qKey = `${tCat}|usable:${usableFlag ? '1' : '0'}|lang:all`;
+              const ranked = rankInspirationLeaderboard(catSeeded, {
+                category: tCat,
+                topN: cur.topN,
+                usableOnly: usableFlag,
+                language: null,
+              });
+              const snap: DiscoveryQuerySnapshot = {
+                queryKey: qKey,
+                category: tCat,
+                purposeKeywords: purpose.purposeKeywords,
+                requestedTopN: cur.topN,
+                usableOnly: usableFlag,
+                languageFilter: null,
+                completeness: ranked.completeness,
+                completenessPlainNote: `固定验证样本快照（${ranked.completenessPlainNote}）`,
+                originKind: 'test_fixture',
+                pagesFetched: 1,
+                totalMatchedCount: ranked.totalMatchedUniqueRepos,
+                matchedCandidateIds: ranked.allDedupedIds,
+                leaderboardIds: ranked.ranked.map((c) => c.id),
+                fetchedAt: iso,
+                expiresAt: new Date(now.getTime() + DISCOVERY_CACHE_TTL_MS).toISOString(),
+              };
+              const filtered = nextSnaps.filter((s) => s.queryKey !== qKey);
+              nextSnaps.length = 0;
+              nextSnaps.push(...filtered, snap);
+            }
+          }
           return {
             ...cur,
             candidates: [...byId.values()].slice(-400),
-            updatedAt: now.toISOString(),
+            querySnapshots: nextSnaps.slice(-40),
+            updatedAt: iso,
           };
         },
         'inspiration_seed_candidates',
@@ -535,6 +626,57 @@ export class GlobalInspirationStore {
       );
     });
     return this.getView(category, now);
+  }
+
+  /**
+   * M01 主进程唯一可信更新登记入口（绝不暴露给 preload / 渲染层 IPC）：
+   * 仅由主进程受控目录同步或主进程远端提交校验写入候选的新版本、许可证与变更说明。
+   */
+  async recordVerifiedCandidateUpdate(
+    opts: {
+      candidateId: string;
+      availableUpdateVersion: string | null;
+      pendingUpdateCodeLicense?: string | null;
+      pendingUpdateStylePatch?: Partial<SiteStyleOverrides> | null;
+      pendingUpdateBreakingNote?: string | null;
+    },
+    now: Date = new Date(),
+  ): Promise<void> {
+    if (
+      opts.availableUpdateVersion !== null &&
+      !isVerifiedImmutableResourceVersion(opts.availableUpdateVersion)
+    ) {
+      throw new Error(
+        `拒绝登记不可核验的资源更新版本号（${opts.availableUpdateVersion}）；仅允许 40 位 commit:<sha> 或正式语义版本。`,
+      );
+    }
+    await this.gate.run(async () => {
+      await this.updateLibrary(
+        (cur) => ({
+          ...cur,
+          candidates: cur.candidates.map((c) =>
+            c.id === opts.candidateId
+              ? {
+                  ...c,
+                  availableUpdateVersion: opts.availableUpdateVersion,
+                  ...(opts.pendingUpdateCodeLicense !== undefined
+                    ? { pendingUpdateCodeLicense: opts.pendingUpdateCodeLicense }
+                    : {}),
+                  ...(opts.pendingUpdateStylePatch !== undefined
+                    ? { pendingUpdateStylePatch: opts.pendingUpdateStylePatch }
+                    : {}),
+                  ...(opts.pendingUpdateBreakingNote !== undefined
+                    ? { pendingUpdateBreakingNote: opts.pendingUpdateBreakingNote }
+                    : {}),
+                }
+              : c,
+          ),
+          updatedAt: now.toISOString(),
+        }),
+        'inspiration_record_verified_update',
+        now,
+      );
+    });
   }
 
   /**
@@ -1390,6 +1532,8 @@ export interface ProjectInspirationStoreOptions {
   budgetGuard?: ContentBudgetGuardLike;
   requireDisclosureAccepted?: () => Promise<void>;
   invokeTextModel?: (input: ModelTextGenerationInput) => Promise<{ modelLabel: string; rawJson: string }>;
+  /** M05 + M07：主进程真实 Chromium 四视口（320/390/768/1440）布局溢出与计算样式对比度核验器 */
+  inspectSiteInRealBrowser?: (projectRoot: string) => Promise<ToolAuditFinding[]>;
   recordId?: string;
 }
 
@@ -1463,6 +1607,7 @@ export class ProjectInspirationStore {
   private readonly budgetGuard: ContentBudgetGuardLike | undefined;
   private readonly requireDisclosureAccepted: (() => Promise<void>) | undefined;
   private readonly invokeTextModel: ProjectInspirationStoreOptions['invokeTextModel'];
+  private readonly inspectSiteInRealBrowser: ProjectInspirationStoreOptions['inspectSiteInRealBrowser'];
   private readonly recordId: string;
   private readonly gate = new SerialGate();
 
@@ -1475,6 +1620,7 @@ export class ProjectInspirationStore {
     this.budgetGuard = opts.budgetGuard;
     this.requireDisclosureAccepted = opts.requireDisclosureAccepted;
     this.invokeTextModel = opts.invokeTextModel;
+    this.inspectSiteInRealBrowser = opts.inspectSiteInRealBrowser;
     this.recordId = opts.recordId ?? DEFAULT_PROJECT_INSPIRATION_ID;
   }
 
@@ -2186,7 +2332,13 @@ export class ProjectInspirationStore {
         }
       }
 
-      const findings = runApprovedResponsiveAuditTool(trialFiles);
+      const staticFindings = runApprovedResponsiveAuditTool(trialFiles);
+      const hasDiskIndexHtml = Boolean(trialFiles['index.html'] && (await fs.stat(path.join(this.projectRoot, 'index.html')).catch(() => null)));
+      const browserFindings =
+        hasDiskIndexHtml && this.inspectSiteInRealBrowser
+          ? await this.inspectSiteInRealBrowser(this.projectRoot)
+          : [];
+      const findings = [...staticFindings, ...browserFindings].slice(0, 50);
       const warnCount = findings.filter((f) => f.severity === 'warn').length;
       const baseStyle = structuredClone(contentWs.record.styleOverrides);
       const contrast = measureContrastRatio(
@@ -2194,6 +2346,10 @@ export class ProjectInspirationStore {
         baseStyle.customPalette?.text ?? '#1F2328',
       );
       const iso = now.toISOString();
+      const modeDesc =
+        hasDiskIndexHtml && this.inspectSiteInRealBrowser
+          ? '确定性静态规则 + Chromium 真实浏览器 320/390/768/1440 四视口渲染核验'
+          : '确定性静态规则扫描';
 
       const trial: DigestTrialRecord = {
         id: makeInspirationId('trial-p3'),
@@ -2203,13 +2359,13 @@ export class ProjectInspirationStore {
         targetScope: 'whole_site',
         selectedDimension: null,
         cropBox: null,
-        summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：扫描 ${Object.keys(trialFiles).length} 个副本文件，定位 ${findings.length} 项结果`,
+        summaryTitle: `受控工具实测（${APPROVED_RESPONSIVE_AUDIT_TOOL_ID}）：${modeDesc}，定位 ${findings.length} 项结果`,
         preservedFactsNote: '只读测试副本体检，对正式站点文件与经营内容零修改。',
         changedFactsNote:
           warnCount > 0
-            ? `发现 ${warnCount} 项需要留意的窄屏或图说问题（已精确标注文件名与行号）`
-            : `全部 ${findings.length} 项检查均符合 320px 窄屏与可读对比度要求`,
-        tradeoffCostNote: '纯本地确定性适配器执行，零外部命令、零网络外发。',
+            ? `发现 ${warnCount} 项需要留意的窄屏溢出、可读对比度或图说问题`
+            : `全部 ${findings.length} 项检查均符合窄屏与可读对比度要求`,
+        tradeoffCostNote: '本机受控只读执行，零外部命令、零网络外发。',
         beforeStyle: baseStyle,
         afterStyle: baseStyle,
         beforeLayoutVariant: contentWs.record.layoutVariant,
@@ -2645,18 +2801,14 @@ export class ProjectInspirationStore {
   }
 
   /**
-   * APP-26 / M01：受控检查并试升级已固定版本的灵感资源。
-   * 严格区分四种真实状态：`no_update_available`（无新版本）、`rechecked_unchanged`（仅重新核验当前版本未变）、
-   * `update_detected_pending`（发现真实新版本待试排）、`succeeded` / `rolled_back_on_failure`（真实新版本升级成功或失败回退）。
-   * 绝不伪造 `-recheck` 版本号或将无更新宣告为升级成功。
+   * APP-26 / M01（机制级简化）：统一由主进程持有可信版本事实，取消调用方自报版本、许可证或样式补丁决定升级结果的能力。
+   * - 方法级强制 `TrialUpgradePinnedResourceOptionsSchema.parse`（.strict()），任何传入 `newVersion` / `newCodeLicense` 的调用直接拒绝；
+   * - 若当前固定版本或目标更新未绑定可核验的不可变版本（40 位 commit:<sha> 或正式语义版本），返回 `unverified_version` 且 `upgraded: false`，绝不报告虚假升级成功；
+   * - 用户始终可通过试排手动选择新方案并随时一键撤销或按范围恢复。
    */
   async trialUpgradePinnedResource(
-    opts: {
+    rawOpts: {
       candidateId: string;
-      newVersion?: string;
-      newCodeLicense?: string;
-      newStylePatch?: Partial<SiteStyleOverrides>;
-      breakingChangeNote?: string | null;
       mode?: 'upgrade_if_available' | 'detect_only' | 'recheck_only';
       category?: InspirationCategory;
     },
@@ -2666,6 +2818,7 @@ export class ProjectInspirationStore {
     checkStatus:
       | 'no_update_available'
       | 'rechecked_unchanged'
+      | 'unverified_version'
       | 'update_detected_pending'
       | 'succeeded'
       | 'rolled_back_on_failure';
@@ -2674,7 +2827,8 @@ export class ProjectInspirationStore {
     view: ProjectInspirationView;
     contentWorkspace: SiteContentWorkspaceView;
   }> {
-    const cat = InspirationCategorySchema.parse(opts.category ?? 'service_pricing');
+    const opts = TrialUpgradePinnedResourceOptionsSchema.parse(rawOpts);
+    const cat = opts.category ?? 'service_pricing';
     const mode = opts.mode ?? 'upgrade_if_available';
     return this.gate.runTracked(async () => {
       const { store, stored } = await this.loadOrCreateLocked(now);
@@ -2686,18 +2840,43 @@ export class ProjectInspirationStore {
       const globalLib = await this.globalStore.readLibrary(now);
       const cand = globalLib.candidates.find((c) => c.id === opts.candidateId) ?? null;
 
-      const explicitNew = opts.newVersion?.trim() || null;
-      const availableFromCand =
-        cand?.availableUpdateVersion?.trim() && cand.availableUpdateVersion.trim() !== existing.pinnedVersion
-          ? cand.availableUpdateVersion.trim()
-          : cand && cand.verifiedVersion !== existing.pinnedVersion
-            ? cand.verifiedVersion
-            : null;
-      const candidateTargetVersion =
-        explicitNew && explicitNew !== existing.pinnedVersion ? explicitNew : availableFromCand;
+      const pinnedIsVerified = isVerifiedImmutableResourceVersion(existing.pinnedVersion);
+      const candUpdateRaw = cand?.availableUpdateVersion?.trim() || null;
 
-      // 1) 仅重新核验当前已固定版本，或当前根本不存在任何新版本 → 绝不虚构 -recheck，upgraded 严格为 false，pinnedVersion 保持不变！
-      if (mode === 'recheck_only' || candidateTargetVersion === null) {
+      // 1) 当前资源本身未绑定可核验的不可变版本且主进程无已核实的不可变更新 → 诚实返回 unverified_version，严禁宣告升级成功
+      if (!pinnedIsVerified && !isVerifiedImmutableResourceVersion(candUpdateRaw)) {
+        const reason =
+          '该资源来自公开摘要或外部线索（未绑定不可变 40 位提交 SHA 或正式语义发布版），主进程拒绝报告虚假版本升级；你仍可手动重新试排或一键撤销恢复。';
+        const unverifiedBinding: PinnedResourceBinding = {
+          ...existing,
+          lastUpgradeAttemptVersion: null,
+          lastUpgradeStatus: 'unverified_version',
+          lastUpgradeFailureReason: reason,
+        };
+        const saved = await this.commitLocked(
+          store,
+          stored.revision,
+          {
+            ...cur,
+            pinnedResources: cur.pinnedResources.map((p) =>
+              p.candidateId === opts.candidateId ? unverifiedBinding : p,
+            ),
+            updatedAt: now.toISOString(),
+          },
+          'project_inspiration_unverified_version',
+        );
+        return {
+          upgraded: false,
+          checkStatus: 'unverified_version',
+          failureReason: reason,
+          binding: unverifiedBinding,
+          view: await this.buildViewFromStored(saved, cat, now),
+          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+        };
+      }
+
+      // 2) 仅重新核验当前已固定版本，或主进程记录中无可用更新
+      if (mode === 'recheck_only' || candUpdateRaw === null || candUpdateRaw === existing.pinnedVersion) {
         const statusTag = mode === 'recheck_only' ? 'rechecked_unchanged' : 'no_update_available';
         const unchangedBinding: PinnedResourceBinding = {
           ...existing,
@@ -2727,11 +2906,42 @@ export class ProjectInspirationStore {
         };
       }
 
-      // 2) 仅发现真实新版本但不自动应用（detect_only）
+      // 3) 若主进程候选上挂接的待升级版本本身未通过不可变格式校验，同样拒绝升级
+      if (!isVerifiedImmutableResourceVersion(candUpdateRaw)) {
+        const reason = `待核验更新标识（${candUpdateRaw}）不是不可变提交 SHA 或正式语义版本号，已拒绝升级并保留版本 ${existing.pinnedVersion}。`;
+        const rejectedBinding: PinnedResourceBinding = {
+          ...existing,
+          lastUpgradeAttemptVersion: candUpdateRaw,
+          lastUpgradeStatus: 'unverified_version',
+          lastUpgradeFailureReason: reason,
+        };
+        const saved = await this.commitLocked(
+          store,
+          stored.revision,
+          {
+            ...cur,
+            pinnedResources: cur.pinnedResources.map((p) =>
+              p.candidateId === opts.candidateId ? rejectedBinding : p,
+            ),
+            updatedAt: now.toISOString(),
+          },
+          'project_inspiration_reject_unverified_target',
+        );
+        return {
+          upgraded: false,
+          checkStatus: 'unverified_version',
+          failureReason: reason,
+          binding: rejectedBinding,
+          view: await this.buildViewFromStored(saved, cat, now),
+          contentWorkspace: await this.siteContentStore.getWorkspace(now),
+        };
+      }
+
+      // 4) 仅发现可信新版本但不自动应用（detect_only）
       if (mode === 'detect_only') {
         const detectedBinding: PinnedResourceBinding = {
           ...existing,
-          lastUpgradeAttemptVersion: candidateTargetVersion,
+          lastUpgradeAttemptVersion: candUpdateRaw,
           lastUpgradeStatus: 'update_detected_pending',
           lastUpgradeFailureReason: null,
         };
@@ -2757,18 +2967,17 @@ export class ProjectInspirationStore {
         };
       }
 
-      // 3) 存在真实新版本，执行兼容性、许可证、用色锁与手机端对比度试升级校验
+      // 5) 存在主进程持有的可信新版本，全部升级事实（许可证、建议样式、破坏性变更说明）仅取自全球库候选记录本身
       const resolvedLicense =
-        opts.newCodeLicense?.trim() || cand?.licenseAndCost.codeLicense || existing.pinnedCodeLicense;
-      const resolvedStylePatch = opts.newStylePatch ?? cand?.suggestedStylePatch ?? undefined;
-      const resolvedBreakingNote =
-        opts.breakingChangeNote !== undefined
-          ? opts.breakingChangeNote
-          : cand?.pendingUpdateBreakingNote ?? null;
+        cand?.pendingUpdateCodeLicense?.trim() ||
+        cand?.licenseAndCost.codeLicense ||
+        existing.pinnedCodeLicense;
+      const resolvedStylePatch = cand?.pendingUpdateStylePatch ?? undefined;
+      const resolvedBreakingNote = cand?.pendingUpdateBreakingNote ?? null;
 
       const evaluated = evaluatePinnedResourceUpgrade({
         binding: existing,
-        newVersion: candidateTargetVersion,
+        newVersion: candUpdateRaw,
         newCodeLicense: resolvedLicense,
         ...(resolvedStylePatch ? { newStylePatch: resolvedStylePatch } : {}),
         breakingChangeNote: resolvedBreakingNote,
@@ -2819,6 +3028,7 @@ export class ProjectInspirationStore {
       checkStatus:
         | 'no_update_available'
         | 'rechecked_unchanged'
+        | 'unverified_version'
         | 'update_detected_pending'
         | 'succeeded'
         | 'rolled_back_on_failure';
@@ -2826,7 +3036,7 @@ export class ProjectInspirationStore {
     };
     contentWorkspace?: SiteContentWorkspaceView;
   }> {
-    // B04 / 6.1：运行时强制 .strict() 校验，拒绝任何未声明或已删除字段（如 simulateIncompatibleBreakingChange）
+    // B04 / 6.1 / M01：运行时强制 .strict() 校验，拒绝任何未声明或已删除字段（如 newVersion / newCodeLicense / simulateIncompatibleBreakingChange）
     const obj = InspirationProjectMutationInputSchema.parse(rawInput);
     const action = obj.action;
     const cat = obj.category ?? 'service_pricing';
@@ -3018,16 +3228,6 @@ export class ProjectInspirationStore {
         const res = await this.trialUpgradePinnedResource(
           {
             candidateId: String(obj.candidateId ?? ''),
-            ...(typeof obj.newVersion === 'string' && obj.newVersion.trim()
-              ? { newVersion: obj.newVersion.trim() }
-              : {}),
-            ...(typeof obj.newCodeLicense === 'string' && obj.newCodeLicense.trim()
-              ? { newCodeLicense: obj.newCodeLicense.trim() }
-              : {}),
-            ...(obj.newStylePatch && typeof obj.newStylePatch === 'object'
-              ? { newStylePatch: obj.newStylePatch as Partial<SiteStyleOverrides> }
-              : {}),
-            ...(obj.breakingChangeNote !== undefined ? { breakingChangeNote: obj.breakingChangeNote } : {}),
             ...(obj.upgradeCheckMode ? { mode: obj.upgradeCheckMode } : {}),
             category: cat,
           },

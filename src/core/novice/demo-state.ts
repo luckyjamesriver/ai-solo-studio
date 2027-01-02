@@ -5,6 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { CheckResult, ProjectChecksOutcome } from '../checks/scripts.js';
 import { containsDotGit, isInsideRoot } from '../executor/path-guard.js';
+import { MAX_SITE_TEXT_FILE_BYTES } from '../persistence/project-assets.js';
 
 export const HEX40_SHA_RE = /^[a-f0-9]{40}$/;
 export const DEMO_ENTITY_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
@@ -846,7 +847,7 @@ export function translateFailureToPlainLanguage(signal: RawFailureSignal): Plain
 
 // ───────────────────────── 轻量确定性静态检查（A11y + 敏感凭证防泄漏扫描） ─────────────────────────
 
-const MAX_STATIC_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_STATIC_SCAN_FILE_BYTES = MAX_SITE_TEXT_FILE_BYTES;
 const MAX_STATIC_SCAN_DEPTH = 5;
 const MAX_STATIC_SCAN_FILES = 200;
 const SKIP_SCAN_DIRS = new Set(['.git', '.studio', 'node_modules', '.worktrees', '.review', 'docs', 'tests', 'e2e']);
